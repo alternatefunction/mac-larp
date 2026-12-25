@@ -1,4 +1,4 @@
-# <img src="assets/maclarp.png" width="36" align="center" alt=""> mac larp
+# <img src="assets/maclarp.png" width="36" align="absmiddle" alt=""> mac larp
 
 this is entirely vibecoded, since this is something im doing for my own use and for fun. please dont come after me for this thanks.
 
