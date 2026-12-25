@@ -1,0 +1,71 @@
+[workspace]
+members = ["installer"]
+
+[workspace.package]
+version = "0.7.0"
+edition = "2024"
+license = "MIT"
+
+[package]
+name = "maclarp"
+version.workspace = true
+license.workspace = true
+readme = "README.md"
+publish = false
+edition.workspace = true
+description = "macOS-style menu bar, dock, Start menu and search for Windows 11"
+
+[lints]
+workspace = true
+
+[features]
+# Lets tests move a pretend mouse; never on in normal builds.
+drive = []
+# Lets the full test (`cargo test --features offscreen everything -- --ignored`) run the whole app beside the screen.
+offscreen = []
+
+[dependencies]
+liquid-rust = "0.2.6"
+egui = "0.38.1"
+egui-wgpu = { version = "0.38.1", default-features = false }
+egui-winit = { version = "0.38.1", default-features = false, features = ["clipboard"] }
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
+wgpu = { version = "30.0.1", default-features = false, features = ["dx12", "wgsl", "std"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp", "webp", "ico"] }
+pollster = "1.0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+memchr = "2"
+windows-collections = "0.3"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+[dependencies.windows]
+version = "0.62.2"
+features = [
+  "ApplicationModel", "UI_Notifications", "UI_Notifications_Management", "Win32_Globalization", "Win32_UI_HiDpi",
+  "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_Shell", "Win32_UI_Controls", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_System_Com", "Win32_System_Ole", "Win32_System_Diagnostics_Debug", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_Threading", "Win32_System_SystemInformation",
+  "Win32_System_Power", "Win32_System_Performance", "Win32_System_Registry", "Win32_System_Shutdown", "Win32_System_LibraryLoader",
+  "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis",
+  "Win32_Networking_WinSock", "Win32_Storage_FileSystem", "Win32_Storage_EnhancedStorage", "Win32_Storage_Packaging_Appx", "Win32_Storage_Xps", "Win32_System_IO", "Win32_System_Diagnostics_ToolHelp", "Win32_Security",
+  "Win32_Devices_Display", "Foundation", "Foundation_Collections", "Devices_Radios", "Devices_Enumeration", "Devices_Bluetooth", "Win32_NetworkManagement_WiFi", "Win32_Media_KernelStreaming", "Win32_System_Memory", "Media", "Media_Control", "Networking_Connectivity", "Storage_Streams",
+  "Graphics", "Graphics_Capture", "Graphics_DirectX", "Graphics_DirectX_Direct3D11", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_DirectComposition", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common",
+  "Win32_System_WinRT", "Win32_UI_Accessibility", "Win32_System_DataExchange", "Win32_System_WinRT_Direct3D11", "Win32_System_WinRT_Graphics_Capture",
+]
+
+[workspace.lints.clippy]
+# Drawing takes many values, rows of pixels read best as chunks, and tests change a few settings of many.
+chunks_exact_to_as_chunks = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+field_reassign_with_default = "allow"
+
+[profile.release]
+lto = "thin"
+
+[profile.quick]
+inherits = "release"
+lto = false
+incremental = true
+codegen-units = 16

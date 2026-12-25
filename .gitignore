@@ -1,0 +1,6 @@
+/target
+/dist
+/claude-archive
+*.exe
+*.pdb
+*.log

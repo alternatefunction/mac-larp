@@ -1,0 +1,3 @@
+# Builds the C runtime in, so that the programs start on a PC without Visual C++'s redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

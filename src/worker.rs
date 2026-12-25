@@ -1,0 +1,1095 @@
+//! Background threads: watching windows and status, loading icons and wallpaper, live capture.
+//! The UI thread never waits on the shell.
+use crate::config::Art;
+use crate::win::{self, App, Status, Win};
+use egui::ColorImage;
+use image::{RgbaImage, imageops};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use winit::event_loop::EventLoopProxy;
+
+#[derive(Clone, Default, PartialEq)]
+pub struct Snapshot {
+    pub windows: Vec<Win>,
+    pub foreground: isize,
+    pub fullscreen: bool,
+    /// The monitors a game or video covers.
+    pub full: Vec<Area>,
+    pub displays: Vec<win::Display>,
+    pub status: Status,
+    pub dark: bool,
+    pub screen: (i32, i32, i32, i32),
+}
+
+/// Left, top, right and bottom.
+pub type Area = (i32, i32, i32, i32);
+fn shared(a: Area, b: Area) -> i64 {
+    ((a.2.min(b.2) - a.0.max(b.0)).max(0) as i64) * ((a.3.min(b.3) - a.1.max(b.1)).max(0) as i64)
+}
+/// The monitors whose foremost window of any size covers them completely.
+fn full(displays: &[win::Display], windows: &[Win], fills: impl Fn(isize, Area) -> bool) -> Vec<Area> {
+    displays
+        .iter()
+        .map(|d| d.rect)
+        .filter(|r| {
+            // A small one that stays on top, like a player in a corner, says nothing.
+            let large = |w: &&Win| w.frame.is_some_and(|f| shared(f, *r) * 5 > shared(*r, *r) * 2);
+            windows
+                .iter()
+                .filter(large)
+                .min_by_key(|w| w.z)
+                .is_some_and(|w| fills(w.hwnd, *r))
+        })
+        .collect()
+}
+
+impl Snapshot {
+    /// The monitor most of a window is on.
+    pub fn home(&self, f: Area) -> Area {
+        self.displays
+            .iter()
+            .map(|d| d.rect)
+            .max_by_key(|r| shared(*r, f))
+            .filter(|r| shared(*r, f) > 0)
+            .or(self.displays.first().map(|d| d.rect))
+            .unwrap_or(self.screen)
+    }
+    /// A window reaches into this part of the screen (left, top, right, bottom). A maximized
+    /// one always does, unless the space was reserved.
+    pub fn covers(&self, area: (i32, i32, i32, i32)) -> bool {
+        !self.over(area).is_empty()
+    }
+    /// The windows that do, from the back to the front, without those another one hides there.
+    pub fn over(&self, area: (i32, i32, i32, i32)) -> Vec<Place> {
+        let mut v: Vec<&Win> = self
+            .windows
+            .iter()
+            .filter(|w| {
+                w.frame
+                    .is_some_and(|f| f.0 < area.2 && f.2 > area.0 && f.1 < area.3 && f.3 > area.1)
+            })
+            .collect();
+        v.sort_by_key(|w| w.z);
+        let full = v.iter().position(|w| {
+            w.frame
+                .is_some_and(|f| f.0 <= area.0 && f.1 <= area.1 && f.2 >= area.2 && f.3 >= area.3)
+        });
+        v.truncate(full.map_or(v.len(), |i| i + 1));
+        v.reverse();
+        v.into_iter().filter_map(|w| Some((w.hwnd, w.frame?))).collect()
+    }
+}
+
+/// A window and its frame.
+pub type Place = (isize, (i32, i32, i32, i32));
+
+/// Puts one more window among those over an area, right behind the first of `above`.
+pub fn among(mut w: Vec<Place>, new: Place, above: &[isize], a: Area) -> Vec<Place> {
+    let full = |f: Area| f.0 <= a.0 && f.1 <= a.1 && f.2 >= a.2 && f.3 >= a.3;
+    let at = w.iter().position(|p| above.contains(&p.0)).unwrap_or(w.len());
+    // One in front of it that covers everything hides it.
+    if w[at..].iter().any(|p| full(p.1)) {
+        return w;
+    }
+    w.insert(at, new);
+    if full(new.1) {
+        w.drain(..at);
+    }
+    w
+}
+
+/// What the live backdrop copies right now. The dock itself must never be in it, and it can't be
+/// kept out of a copy of the screen without vanishing from everyone's screenshots too.
+#[derive(Clone, PartialEq, Default)]
+pub enum Live {
+    #[default]
+    Off,
+    /// Part of the wallpaper: left, top, width and height.
+    Wallpaper((i32, i32, i32, i32)),
+    /// The same with these windows over it, from the back to the front.
+    Windows((i32, i32, i32, i32), Vec<Place>),
+}
+
+/// Whose backdrop it is. Menus and the Control Center are never open together.
+/// The number is that of the monitor; 0 is the main one.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Glass {
+    Dock(u8),
+    Bar(u8),
+    Popup,
+    /// The menu beside a menu.
+    Side,
+    /// New notifications.
+    Notes,
+}
+
+/// One icon at 64, 128 and 256 px, so it stays sharp at every magnification.
+pub struct Icon {
+    pub art: [Arc<ColorImage>; 3],
+    /// The glass under it (see `clear::artwork`).
+    pub glass: Option<[RgbaImage; 3]>,
+}
+pub const TRASH: &str = "::trash";
+pub const TRASH_FULL: &str = "::trash-full";
+
+/// The moving wallpaper alone, as it last was behind a bar. Copying it afresh takes Windows up to
+/// 200 ms, far too long for the thread that draws; what moves on comes with the next live picture.
+#[derive(Default)]
+pub struct Plain {
+    px: Option<(Vec<u8>, (i32, i32, i32, i32), Instant)>,
+    covered: Option<Instant>,
+}
+impl Plain {
+    /// A window is behind the bar right now.
+    pub fn covered(&mut self) {
+        self.covered = Some(Instant::now());
+    }
+    pub fn keep(&mut self, px: Option<&[u8]>, area: (i32, i32, i32, i32)) {
+        let Some(px) = px else {
+            self.px = None;
+            return;
+        };
+        // Pictures on their way may still show a window that has just left.
+        if self.covered.is_some_and(|t| t.elapsed() < Duration::from_millis(500))
+            || self
+                .px
+                .as_ref()
+                .is_some_and(|p| p.1 == area && p.2.elapsed() < Duration::from_secs(1))
+        {
+            return;
+        }
+        self.px = Some((px.to_vec(), area, Instant::now()));
+    }
+    pub fn get(&self, area: (i32, i32, i32, i32)) -> Option<&[u8]> {
+        self.px.as_ref().filter(|p| p.1 == area).map(|p| &p.0[..])
+    }
+}
+
+pub enum Event {
+    Snapshot(Snapshot),
+    Apps(Vec<App>),
+    Icon(String, Art, Option<Icon>),
+    /// The desktop picture of a monitor, sized to it.
+    Wallpaper(Area, Arc<RgbaImage>),
+    /// A picture of what is behind the dock; None when the still wallpaper is all there is.
+    Live(Glass, Option<Vec<u8>>, (i32, i32, i32, i32)),
+    /// A picture was chosen for the menu bar.
+    Logo(String),
+    /// What the Control Center shows changed.
+    Controls(crate::system::State),
+    /// Networks and Bluetooth devices around.
+    Links(crate::links::Links),
+    /// The menus of a window that draws its own.
+    Menus(isize, crate::uimenu::Seen),
+    /// One of them, read while it was open for a moment.
+    Grabbed(isize, usize, crate::uimenu::Got),
+    /// The tray icons there are now.
+    Tray(Vec<crate::tray::Icon>),
+    OpenSettings,
+    /// The search shortcut was pressed.
+    Search,
+    /// The Windows key was pressed.
+    Start,
+    /// Windows' own Start menu has opened all the same.
+    OtherStart,
+    /// Alt + Tab.
+    Switch(crate::keys::Switch),
+    Notes(crate::notes::Notes),
+    /// New notifications.
+    Popup(Vec<crate::notes::Note>),
+    /// The names of the user's files have been read.
+    Files,
+}
+
+pub struct Worker {
+    proxy: EventLoopProxy<Event>,
+    icons: Sender<(String, Art)>,
+    /// One for every piece of glass that has ever needed a live picture.
+    slots: Mutex<HashMap<Glass, Slot>>,
+    quiet: bool,
+}
+#[derive(Default)]
+struct Slot {
+    live: Arc<Mutex<Live>>,
+    /// A picture is on its way to the UI.
+    busy: Arc<AtomicBool>,
+    /// The picture that is up was lost, so the same one has to come again.
+    again: Arc<AtomicBool>,
+}
+
+impl Worker {
+    pub fn start(proxy: EventLoopProxy<Event>, instance: isize) -> Self {
+        let (icons, rx) = channel();
+        let p = proxy.clone();
+        std::thread::spawn(move || watch(p, instance));
+        let p = proxy.clone();
+        std::thread::spawn(move || load_icons(p, rx));
+        Self {
+            proxy,
+            icons,
+            slots: Default::default(),
+            quiet: false,
+        }
+    }
+    /// Starts listening for tray icons, if it hasn't yet.
+    pub fn tray(&self) {
+        if cfg!(feature = "offscreen") {
+            return;
+        }
+        crate::tray::start(self.proxy.clone());
+    }
+    /// That picture has arrived; the next one may come.
+    pub fn taken(&self, who: Glass) {
+        if let Some(s) = self.slots.lock().unwrap().get(&who) {
+            s.busy.store(false, Ordering::Release);
+        }
+    }
+    /// Has the live picture sent once more, even if nothing in it moves.
+    pub fn again(&self, who: Glass) {
+        if let Some(s) = self.slots.lock().unwrap().get(&who) {
+            s.again.store(true, Ordering::Release);
+        }
+    }
+    /// Says what the live picture behind a piece of glass should show from now on.
+    pub fn watch(&self, who: Glass, want: Live) {
+        let mut slots = self.slots.lock().unwrap();
+        if want == Live::Off && !slots.contains_key(&who) {
+            return;
+        }
+        let s = slots.entry(who).or_insert_with(|| {
+            let s = Slot::default();
+            let (p, l, b, a) = (self.proxy.clone(), s.live.clone(), s.busy.clone(), s.again.clone());
+            if !self.quiet {
+                std::thread::spawn(move || {
+                    crate::live::run(l, b, a, move |px, area| {
+                        p.send_event(Event::Live(who, px, area)).is_ok()
+                    })
+                });
+            }
+            s
+        });
+        let mut live = s.live.lock().unwrap();
+        if *live != want {
+            *live = want;
+        }
+    }
+    pub fn pick_logo(&self, owner: isize) {
+        if cfg!(feature = "offscreen") {
+            println!("would ask for a picture");
+            return;
+        }
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            win::com_init();
+            let Some(path) = win::pick_picture(owner) else { return };
+            if read_picture(&path).is_some() {
+                let _ = proxy.send_event(Event::Logo(path));
+            } else {
+                win::complain(owner, "mac larp can't read that picture. Try a PNG or JPG.");
+            }
+        });
+    }
+    /// Full test only: loads icons, but looks at nothing on this PC.
+    #[cfg(feature = "offscreen")]
+    pub fn quiet(proxy: EventLoopProxy<Event>) -> Self {
+        let (icons, rx) = channel();
+        let p = proxy.clone();
+        std::thread::spawn(move || load_icons(p, rx));
+        Self {
+            proxy,
+            icons,
+            slots: Default::default(),
+            quiet: true,
+        }
+    }
+    #[cfg(feature = "offscreen")]
+    pub fn wanted(&self, who: Glass) -> Live {
+        self.slots
+            .lock()
+            .unwrap()
+            .get(&who)
+            .map_or(Live::Off, |s| s.live.lock().unwrap().clone())
+    }
+    pub fn proxy(&self) -> &EventLoopProxy<Event> {
+        &self.proxy
+    }
+    pub fn request_icon(&self, id: &str, art: Art) {
+        let _ = self.icons.send((id.into(), art));
+    }
+}
+
+fn watch(proxy: EventLoopProxy<Event>, instance: isize) {
+    win::com_init();
+    let mut apps = win::installed_apps();
+    if proxy.send_event(Event::Apps(apps.clone())).is_err() {
+        return;
+    }
+    let (mut known, mut last) = (HashMap::new(), None);
+    // What each monitor's picture was made from, and when each was last asked for.
+    type Made = (Area, (String, Option<std::time::SystemTime>, Area));
+    let (mut walls, mut displays, mut paths): (Vec<Made>, Vec<win::Display>, (String, Vec<String>, Option<Instant>)) =
+        Default::default();
+    // Sound, network and the recycle bin can take a while to answer, and windows can't wait for them.
+    let status = Arc::new(Mutex::new(win::Status::default()));
+    let to = status.clone();
+    std::thread::spawn(move || {
+        win::com_init();
+        loop {
+            let s = win::status();
+            *to.lock().unwrap() = s;
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    });
+    let (ring, rings) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || win::window_changes(ring));
+    let mut scan = Instant::now();
+    let (mut dark, mut rare) = (false, None::<Instant>);
+    // The window in front, and since when there has been none.
+    let (mut front, mut nothing) = (0, None::<Instant>);
+    loop {
+        if scan.elapsed() > Duration::from_secs(300) {
+            scan = Instant::now();
+            let now = win::installed_apps();
+            if now != apps {
+                apps = now;
+                known.clear();
+                let _ = proxy.send_event(Event::Apps(apps.clone()));
+            }
+        }
+        if let Some(now) = crate::search::new_apps()
+            && now != apps
+        {
+            apps = now;
+            known.clear();
+            let _ = proxy.send_event(Event::Apps(apps.clone()));
+        }
+        // Windows are followed closely, for the glass and for hiding; the rest hardly ever changes.
+        if rare.is_none_or(|t| t.elapsed() > Duration::from_millis(250)) {
+            rare = Some(Instant::now());
+            dark = win::system_dark();
+            let now = win::displays(&displays);
+            let path = win::wallpaper_path();
+            if now != displays || path != paths.0 || paths.2.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+                let each = if now.len() > 1 {
+                    now.iter()
+                        .map(|d| win::wallpaper_of(d.rect).unwrap_or_else(|| path.clone()))
+                        .collect()
+                } else {
+                    vec![path.clone(); now.len()]
+                };
+                paths = (path, each, Some(Instant::now()));
+            }
+            displays = now;
+            let all = win::whole();
+            walls.retain(|w| displays.iter().any(|d| d.rect == w.0));
+            for (d, path) in displays.iter().zip(&paths.1) {
+                let made = (
+                    path.clone(),
+                    std::fs::metadata(path).and_then(|m| m.modified()).ok(),
+                    all,
+                );
+                if walls.iter().any(|w| w.0 == d.rect && w.1 == made) {
+                    continue;
+                }
+                walls.retain(|w| w.0 != d.rect);
+                walls.push((d.rect, made));
+                let _ = proxy.send_event(Event::Wallpaper(d.rect, Arc::new(wallpaper(path, d.rect, all))));
+            }
+            if win::signalled(instance) {
+                let _ = proxy.send_event(Event::OpenSettings);
+            }
+        }
+        let s = win::screen();
+        let screen = (s.left, s.top, s.right, s.bottom);
+        #[allow(unused_mut)]
+        let mut foreground = win::foreground();
+        // For a moment between two windows nothing is in front; the one before counts until the next is there.
+        if foreground != 0 {
+            (front, nothing) = (foreground, None);
+        } else if nothing.get_or_insert_with(Instant::now).elapsed() < Duration::from_millis(300) {
+            foreground = front;
+        }
+        // Test builds can pretend that one of their own windows is in front.
+        #[cfg(feature = "drive")]
+        if let Some(h) = std::env::var("FRONT").ok().and_then(|h| h.parse().ok()) {
+            foreground = h;
+        }
+        let windows = win::list_windows(&apps, &mut known);
+        // With several monitors a game may go on while something on another one is in front.
+        let full = if displays.len() > 1 {
+            full(&displays, &windows, win::fills)
+        } else {
+            vec![]
+        };
+        let snap = Snapshot {
+            windows,
+            foreground,
+            fullscreen: full.contains(&screen) || win::fullscreen(crate::search::in_front(foreground)),
+            full,
+            displays: displays.clone(),
+            status: status.lock().unwrap().clone(),
+            dark,
+            screen,
+        };
+        if last.as_ref() != Some(&snap) {
+            last = Some(snap.clone());
+            if proxy.send_event(Event::Snapshot(snap)).is_err() {
+                return;
+            }
+        }
+        // Windows says when a window comes, goes or moves; a look now and then catches the rest.
+        std::thread::sleep(Duration::from_millis(4));
+        let _ = rings.recv_timeout(Duration::from_millis(40));
+    }
+}
+
+fn load_icons(proxy: EventLoopProxy<Event>, rx: Receiver<(String, Art)>) {
+    win::com_init();
+    loop {
+        match rx.recv_timeout(Duration::from_secs(60)) {
+            Ok((id, art)) => {
+                let raw = match id.as_str() {
+                    TRASH => win::trash_icon(false),
+                    TRASH_FULL => win::trash_icon(true),
+                    _ => win::app_icon(&id),
+                };
+                let free = id.starts_with("::");
+                if proxy
+                    .send_event(Event::Icon(id, art, raw.map(|i| build_icon(&i, art, free))))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(_) => return,
+        }
+    }
+}
+
+/// The desktop picture as Windows lays it out on a `w` x `h` screen, alpha 0.
+fn wallpaper(path: &str, screen: (i32, i32, i32, i32), all: (i32, i32, i32, i32)) -> RgbaImage {
+    let size = |r: (i32, i32, i32, i32)| ((r.2 - r.0).max(1) as u32, (r.3 - r.1).max(1) as u32);
+    let (w, h) = size(screen);
+    use windows::core::w as wide;
+    let desk = wide!("Control Panel\\Desktop");
+    let style = win::reg_string(desk, wide!("WallpaperStyle")).unwrap_or_default();
+    let tile = win::reg_string(desk, wide!("TileWallpaper")).as_deref() == Some("1");
+    let rgb: Vec<u8> = win::reg_string(wide!("Control Panel\\Colors"), wide!("Background"))
+        .unwrap_or_default()
+        .split(' ')
+        .filter_map(|c| c.parse().ok())
+        .collect();
+    let color = if let [r, g, b] = rgb[..] {
+        image::Rgba([r, g, b, 255])
+    } else {
+        image::Rgba([0, 0, 0, 255])
+    };
+    let mut out = RgbaImage::from_pixel(w, h, color);
+    // Guess the type from the bytes: Windows keeps wallpapers under names without an extension.
+    if let Some(img) = std::fs::read(path).ok().and_then(|b| image::load_from_memory(&b).ok()) {
+        // Spanned: one picture over all displays, of which this one shows a part.
+        if style == "22" && !tile {
+            out = part(
+                &img.to_rgba8(),
+                size(all),
+                (screen.0 - all.0, screen.1 - all.1),
+                (w, h),
+                color,
+            );
+        } else {
+            lay_out(&img.to_rgba8(), &mut out, &style, tile);
+        }
+    }
+    out.pixels_mut().for_each(|p| p.0[3] = 0);
+    out
+}
+
+fn part(img: &RgbaImage, all: (u32, u32), (x, y): (i32, i32), (w, h): (u32, u32), color: image::Rgba<u8>) -> RgbaImage {
+    let mut whole = RgbaImage::from_pixel(all.0, all.1, color);
+    lay_out(img, &mut whole, "10", false);
+    let mut out = RgbaImage::from_pixel(w, h, color);
+    imageops::overlay(&mut out, &whole, -x as i64, -y as i64);
+    out
+}
+fn lay_out(img: &RgbaImage, out: &mut RgbaImage, style: &str, tile: bool) {
+    let ((iw, ih), (w, h)) = (img.dimensions(), out.dimensions());
+    if tile {
+        imageops::tile(out, img);
+        return;
+    }
+    let (fx, fy) = (w as f32 / iw as f32, h as f32 / ih as f32);
+    let (sx, sy) = match style {
+        "0" => (1.0, 1.0),
+        "2" => (fx, fy),
+        "6" => (fx.min(fy), fx.min(fy)),
+        _ => (fx.max(fy), fx.max(fy)),
+    };
+    let (nw, nh) = (
+        ((iw as f32 * sx).round() as u32).max(1),
+        ((ih as f32 * sy).round() as u32).max(1),
+    );
+    let scaled = if (nw, nh) == (iw, ih) {
+        img.clone()
+    } else {
+        imageops::resize(img, nw, nh, imageops::FilterType::Triangle)
+    };
+    imageops::overlay(out, &scaled, (w as i64 - nw as i64) / 2, (h as i64 - nh as i64) / 2);
+}
+
+/// The picture behind glass that carries text: the same, except that nothing in it is too bright
+/// for white text (`dark`), or too dark for black text.
+pub fn readable(px: &[u8], dark: bool) -> Vec<u8> {
+    const FROM: f32 = 80.0;
+    // Brightness beyond `FROM` is squeezed, up to 105.
+    let limit: Vec<f32> = (0..256)
+        .map(|l| {
+            let l = l as f32;
+            if l <= FROM { 1.0 } else { (FROM + (l - FROM) / 7.0) / l }
+        })
+        .collect();
+    let flip = if dark { 0 } else { 255 };
+    let mut out = px.to_vec();
+    crate::gpu::in_bands(px, &mut out, 4, |px, out| {
+        for (p, o) in px.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+            let c = [p[0] ^ flip, p[1] ^ flip, p[2] ^ flip];
+            let k = limit[(c[0] as usize * 54 + c[1] as usize * 183 + c[2] as usize * 19) / 256];
+            for i in 0..3 {
+                o[i] = (c[i] as f32 * k) as u8 ^ flip;
+            }
+        }
+    });
+    out
+}
+
+pub fn crop(img: &RgbaImage, x: i32, y: i32, w: u32, h: u32) -> Vec<u8> {
+    let (iw, ih) = (img.width() as i32, img.height() as i32);
+    let mut v = Vec::with_capacity((w * h * 4) as usize);
+    for j in 0..h as i32 {
+        let row = ((y + j).clamp(0, ih - 1) * iw * 4) as usize;
+        if x >= 0 && x + w as i32 <= iw {
+            let a = row + x as usize * 4;
+            v.extend_from_slice(&img.as_raw()[a..a + w as usize * 4]);
+        } else {
+            for i in 0..w as i32 {
+                let a = row + ((x + i).clamp(0, iw - 1) * 4) as usize;
+                v.extend_from_slice(&img.as_raw()[a..a + 4]);
+            }
+        }
+    }
+    v
+}
+
+/// Gives every icon the same rounded tile, the way macOS does. Icons that already are a
+/// filled square keep their own background and only get the corners.
+/// `free` icons stand on the dock without a tile.
+fn build_icon(src: &ColorImage, art: Art, free: bool) -> Icon {
+    let tile = art == Art::Tile && !free;
+    let clear = matches!(art, Art::Clear | Art::Glass);
+    let mut glass = None;
+    const S: u32 = 256;
+    let raw: Vec<u8> = src.pixels().iter().flat_map(|c| c.to_array()).collect();
+    let img = RgbaImage::from_raw(src.resolution()[0] as u32, src.resolution()[1] as u32, raw)
+        .unwrap_or_else(|| RgbaImage::new(1, 1));
+    let img = if tile { trim(&img) } else { img };
+    let n = (img.width() * img.height()) as f32;
+    let solid: Vec<_> = img.pixels().filter(|p| p.0[3] > 230).collect();
+    let mut out = RgbaImage::new(S, S);
+    if clear {
+        (out, glass) = crate::clear::artwork(&img, S, free, art);
+    } else if art == Art::Mac {
+        out = crate::mac::artwork(&img, S, free);
+    } else if art == Art::MacGlass {
+        (out, glass) = crate::mac::glass(&img, S, free);
+    } else if !tile {
+        imageops::overlay(&mut out, &fit(&img, S), 0, 0);
+    } else {
+        let inner = (S as f32 * 0.94) as u32;
+        let off = ((S - inner) / 2) as i64;
+        let square = img.width().min(img.height()) as f32 / img.width().max(img.height()) as f32 > 0.94;
+        if square && solid.len() as f32 / n > 0.80 {
+            imageops::overlay(&mut out, &fit(&img, inner), off, off);
+        } else {
+            // White glyphs vanish on a white tile.
+            let pale = solid.iter().filter(|p| p.0[..3].iter().all(|&c| c > 200)).count() as f32
+                / solid.len().max(1) as f32
+                > 0.6;
+            let (top, bottom) = if pale { (78.0, 34.0) } else { (255.0, 226.0) };
+            for (_, y, p) in out.enumerate_pixels_mut() {
+                let c = (top + (bottom - top) * y as f32 / S as f32) as u8;
+                *p = image::Rgba([c, c, c, 255]);
+            }
+            let g = (S as f32 * 0.68) as u32;
+            over(&mut out, &fit(&img, g), (S - g) / 2);
+        }
+        for (x, y, p) in out.enumerate_pixels_mut() {
+            let half = inner as f32 / 2.0;
+            let f = |v: u32| ((v as f32 + 0.5 - S as f32 / 2.0) / half).abs().powi(5);
+            let d = ((f(x) + f(y)).powf(0.2) - 1.0) * half;
+            let m = (0.5 - d).clamp(0.0, 1.0);
+            p.0 = p.0.map(|c| (c as f32 * m) as u8);
+        }
+    }
+    let glass = glass.map(|g| {
+        [64, 128, 256].map(|s| {
+            if s == S {
+                g.clone()
+            } else {
+                imageops::resize(&g, s, s, imageops::FilterType::Triangle)
+            }
+        })
+    });
+    let art = [64, 128, 256].map(|s| {
+        let i = if s == S {
+            out.clone()
+        } else {
+            imageops::resize(&out, s, s, imageops::FilterType::CatmullRom)
+        };
+        // Sharpening can push a colour above its alpha, which premultiplied colours can't have.
+        let px: Vec<u8> = i
+            .pixels()
+            .flat_map(|p| {
+                let a = p.0[3];
+                [p.0[0].min(a), p.0[1].min(a), p.0[2].min(a), a]
+            })
+            .collect();
+        Arc::new(ColorImage::from_rgba_premultiplied([s as usize, s as usize], &px))
+    });
+    Icon { art, glass }
+}
+
+/// Reads a picture whatever its file name says.
+fn read_picture(path: &str) -> Option<RgbaImage> {
+    Some(image::load_from_memory(&std::fs::read(path).ok()?).ok()?.to_rgba8())
+}
+
+/// The menu bar's logo from a picture of any size, `px` x `px`.
+pub fn logo(path: &str, white: bool, px: u32) -> Option<ColorImage> {
+    let img = read_picture(path)?;
+    let img = if img.width().max(img.height()) > 512 {
+        imageops::resize(
+            &img,
+            (img.width() * 512 / img.width().max(img.height())).max(1),
+            (img.height() * 512 / img.width().max(img.height())).max(1),
+            imageops::FilterType::Triangle,
+        )
+    } else {
+        img
+    };
+    let mut img = img;
+    img.pixels_mut().for_each(|p| {
+        let a = p.0[3] as u32;
+        for c in &mut p.0[..3] {
+            *c = (*c as u32 * a / 255) as u8;
+        }
+    });
+    let out = trim(&if white {
+        crate::clear::artwork(&img, 256, false, Art::Clear).0
+    } else {
+        img
+    });
+    Some(ColorImage::from_rgba_premultiplied(
+        [px as usize; 2],
+        fit(&out, px).as_raw(),
+    ))
+}
+
+/// The part of a picture that isn't see-through: x, y, width and height.
+pub fn bounds(img: &RgbaImage) -> (u32, u32, u32, u32) {
+    let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
+    for (x, y, p) in img.enumerate_pixels() {
+        if p.0[3] > 12 {
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+        }
+    }
+    if x0 > x1 {
+        (0, 0, img.width(), img.height())
+    } else {
+        (x0, y0, x1 - x0 + 1, y1 - y0 + 1)
+    }
+}
+
+/// Cuts transparent borders so every glyph is the same size on its tile.
+fn trim(img: &RgbaImage) -> RgbaImage {
+    let (x, y, w, h) = bounds(img);
+    imageops::crop_imm(img, x, y, w, h).to_image()
+}
+
+/// Scales into an `s` x `s` square, keeping proportions.
+pub fn fit(img: &RgbaImage, s: u32) -> RgbaImage {
+    let k = s as f32 / img.width().max(img.height()) as f32;
+    let (w, h) = (
+        ((img.width() as f32 * k) as u32).clamp(1, s),
+        ((img.height() as f32 * k) as u32).clamp(1, s),
+    );
+    let mut out = RgbaImage::new(s, s);
+    imageops::replace(
+        &mut out,
+        &imageops::resize(img, w, h, imageops::FilterType::Triangle),
+        ((s - w) / 2) as i64,
+        ((s - h) / 2) as i64,
+    );
+    out
+}
+
+/// Premultiplied source-over; `imageops::overlay` expects straight alpha.
+fn over(dst: &mut RgbaImage, src: &RgbaImage, off: u32) {
+    for (x, y, s) in src.enumerate_pixels() {
+        let d = dst.get_pixel_mut(x + off, y + off);
+        let k = 255 - s.0[3] as u32;
+        for i in 0..4 {
+            d.0[i] = (s.0[i] as u32 + d.0[i] as u32 * k / 255).min(255) as u8;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn windows_belong_to_the_monitor_most_of_them_is_on() {
+        let d = |main, rect| win::Display {
+            id: String::new(),
+            name: String::new(),
+            rect,
+            main,
+            scale: 1.0,
+            hz: 60.0,
+        };
+        let (one, two) = ((0, 0, 1920, 1080), (-2880, 0, 0, 1800));
+        let displays = vec![d(true, one), d(false, two)];
+        let s = Snapshot {
+            screen: one,
+            displays: displays.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            (
+                s.home((-500, 100, 300, 600)),
+                s.home((-300, 100, 500, 600)),
+                s.home((9000, 0, 9100, 50))
+            ),
+            (two, one, one)
+        );
+        let w = |hwnd, z, frame| Win {
+            hwnd,
+            title: String::new(),
+            app: String::new(),
+            name: String::new(),
+            z,
+            frame: Some(frame),
+        };
+        let fills = |h: isize, _| h == 2;
+        // A video on the second one, while something small floats over it and another window is in front.
+        assert_eq!(
+            full(
+                &displays,
+                &[
+                    w(1, 0, (100, 100, 900, 900)),
+                    w(3, 1, (-400, 1400, -100, 1600)),
+                    w(2, 2, two)
+                ],
+                fills
+            ),
+            [two]
+        );
+        assert!(
+            full(&displays, &[w(1, 0, (-2700, 100, -200, 1500)), w(2, 1, two)], fills).is_empty(),
+            "a window over it"
+        );
+    }
+    #[test]
+    fn our_own_settings_are_behind_the_glass_too() {
+        let a = (0, 0, 100, 100);
+        let (part, all) = ((10, 10, 50, 50), (0, 0, 100, 100));
+        let ids = |v: Vec<Place>| v.iter().map(|p| p.0).collect::<Vec<_>>();
+        assert_eq!(ids(among(vec![], (9, part), &[], a)), [9]);
+        assert_eq!(ids(among(vec![(1, all), (2, part)], (9, part), &[2, 7], a)), [1, 9, 2]);
+        assert_eq!(ids(among(vec![(1, all), (2, part)], (9, part), &[], a)), [1, 2, 9]);
+        assert_eq!(
+            ids(among(vec![(1, all), (2, part)], (9, part), &[2, 1], a)),
+            [1, 2],
+            "behind one that covers all"
+        );
+        assert_eq!(
+            ids(among(vec![(1, all), (2, part)], (9, all), &[2], a)),
+            [9, 2],
+            "covering all itself"
+        );
+    }
+    #[test]
+    fn only_windows_over_the_area_cover_it() {
+        let covers = |frame| {
+            Snapshot {
+                windows: vec![Win {
+                    hwnd: 1,
+                    title: String::new(),
+                    app: String::new(),
+                    name: String::new(),
+                    z: 0,
+                    frame,
+                }],
+                ..Default::default()
+            }
+            .covers((500, 1020, 1400, 1080))
+        };
+        assert!(covers(Some((0, 0, 1920, 1080))), "maximized");
+        assert!(covers(Some((1300, 700, 1800, 1030))), "overlapping a corner");
+        assert!(!covers(Some((0, 0, 1920, 1020))), "ending right above it");
+        assert!(!covers(Some((0, 300, 500, 1080))), "right beside it");
+        assert!(!covers(Some((-1920, 0, 0, 1080))), "maximized on another screen");
+        assert!(!covers(None), "minimized");
+    }
+    #[test]
+    fn a_logo_loses_its_white_background_and_gets_its_size() {
+        // Four blue squares on white, as large pictures of the Windows logo come.
+        let img = RgbaImage::from_fn(1200, 1200, |x, y| {
+            let on = |v: u32| (150..575).contains(&v) || (625..1050).contains(&v);
+            if on(x) && on(y) {
+                image::Rgba([27, 118, 212, 255])
+            } else {
+                image::Rgba([255; 4])
+            }
+        });
+        let path = std::env::temp_dir().join("maclarp-logo-test.png");
+        img.save(&path).unwrap();
+        let l = logo(path.to_str().unwrap(), true, 32).unwrap();
+        assert_eq!(l.resolution(), [32, 32]);
+        let at = |x: usize, y: usize| l.pixels()[y * 32 + x];
+        assert!(at(8, 8).r() > 230 && at(24, 24).r() > 230, "white squares");
+        assert!(at(16, 8).a() < at(8, 8).a(), "a gap between them");
+        assert_eq!(logo(path.to_str().unwrap(), false, 32).unwrap().pixels()[0].r(), 255);
+        let _ = std::fs::remove_file(path);
+        assert!(logo("no such file", true, 32).is_none());
+    }
+    #[test]
+    fn large_pictures_come_out_the_same_in_parts() {
+        let (w, h) = (411, 503);
+        let px: Vec<u8> = (0..w * h * 4)
+            .map(|i| (i * 7 + i / 977 * 31 + i * i % 251) as u8)
+            .collect();
+        for (n, whole, each) in [
+            (
+                "readable",
+                readable(&px, true),
+                px.chunks(w * 4).flat_map(|r| readable(r, true)).collect::<Vec<_>>(),
+            ),
+            (
+                "plain text",
+                crate::gpu::plain_text(&px, w),
+                px.chunks(w * 4).flat_map(|r| crate::gpu::plain_text(r, w)).collect(),
+            ),
+        ] {
+            assert!(whole == each, "{n}");
+        }
+    }
+    /// What the pictures behind the glass cost the thread that draws.
+    #[test]
+    #[ignore]
+    fn cost_of_pictures() {
+        for (n, w, h) in [
+            ("bar", 1920usize, 60usize),
+            ("dock", 1000, 110),
+            ("panel", 420, 560),
+            ("big panel", 640, 960),
+        ] {
+            let px = vec![90u8; w * h * 4];
+            let time = |f: &dyn Fn() -> Vec<u8>| {
+                let t = Instant::now();
+                for _ in 0..50 {
+                    std::hint::black_box(f());
+                }
+                t.elapsed().as_secs_f32() * 20.0
+            };
+            println!(
+                "COST {n}: readable {:.2} ms, plain_text {:.2} ms",
+                time(&|| readable(&px, true)),
+                time(&|| crate::gpu::plain_text(&px, w))
+            );
+        }
+    }
+    #[test]
+    fn text_stays_readable_on_any_backdrop() {
+        let one = |v: u8, dark| readable(&[v, v, v, 0], dark)[0];
+        assert!(one(255, true) <= 106 && one(40, true) == 40 && one(0, false) >= 149 && one(230, false) == 230);
+        assert!(
+            (0..255).all(|v| one(v, true) <= one(v + 1, true) && one(v, false) <= one(v + 1, false)),
+            "no bands"
+        );
+        let red = readable(&[255, 60, 60, 0], true);
+        assert!(red[0] > 3 * red[1], "colours stay: {red:?}");
+    }
+    #[test]
+    fn windows_behind_a_full_one_dont_count() {
+        let win = |hwnd, z, frame| Win {
+            hwnd,
+            title: String::new(),
+            app: String::new(),
+            name: String::new(),
+            z,
+            frame: Some(frame),
+        };
+        let (full, corner) = ((0, 0, 1920, 1080), (0, 900, 600, 1080));
+        let over = |v: Vec<Win>| {
+            Snapshot {
+                windows: v,
+                ..Default::default()
+            }
+            .over((500, 1020, 1400, 1080))
+            .iter()
+            .map(|p| p.0)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(over(vec![win(1, 0, corner), win(2, 1, full), win(3, 2, full)]), [2, 1]);
+        assert_eq!(over(vec![win(1, 1, corner), win(2, 0, full)]), [2]);
+    }
+    #[test]
+    fn crop_past_the_edge_repeats_it() {
+        let mut i = RgbaImage::new(4, 4);
+        i.put_pixel(3, 3, image::Rgba([9, 9, 9, 0]));
+        assert_eq!(crop(&i, 2, 2, 4, 4).len(), 64);
+        assert_eq!(&crop(&i, 2, 2, 4, 4)[60..], &[9, 9, 9, 0]);
+        assert_eq!(crop(&i, 0, 0, 4, 4), *i.as_raw());
+    }
+    #[test]
+    fn tiles_are_opaque_inside_and_clear_at_the_corners() {
+        let mut dot = ColorImage::filled([256, 256], egui::Color32::TRANSPARENT);
+        for y in 100..150 {
+            for x in 100..140 {
+                dot[(x, y)] = egui::Color32::RED;
+            }
+        }
+        for i in build_icon(&dot, Art::Tile, false).art {
+            let s = i.resolution()[0];
+            assert_eq!(i[(0, 0)].a(), 0);
+            assert!(i[(s / 2, s / 8)].a() > 250);
+            assert!(i[(s / 2, s / 2)].r() > 250 && i[(s / 2, s / 2)].g() < 10);
+        }
+    }
+    /// IDS=a|b…, SHEET=file: every app in three styles, on a dark and a bright background.
+    #[test]
+    fn a_picture_over_two_displays_is_cut_where_this_one_is() {
+        // A large display on the left and this one beside it; the left half red, this one's part green, black below it.
+        let (l, t, n) = (
+            image::Rgba([200, 0, 0, 255]),
+            image::Rgba([0, 200, 0, 255]),
+            image::Rgba([0, 0, 0, 255]),
+        );
+        let img = RgbaImage::from_fn(480, 180, |x, y| {
+            if x < 288 {
+                l
+            } else if y < 108 {
+                t
+            } else {
+                n
+            }
+        });
+        let out = part(&img, (480, 180), (288, 0), (192, 108), n);
+        assert!(out.dimensions() == (192, 108) && out.pixels().all(|p| *p == t));
+        // The same picture at another size.
+        let out = part(
+            &imageops::resize(&img, 960, 360, imageops::FilterType::Nearest),
+            (480, 180),
+            (288, 0),
+            (192, 108),
+            n,
+        );
+        assert!(out.get_pixel(5, 5) == &t && out.get_pixel(190, 104) == &t);
+    }
+    #[test]
+    fn a_display_only_gets_its_own_part_however_they_are_arranged() {
+        // Every display in its own colour, in one picture as Windows puts them together; black where there is none.
+        let red = image::Rgba([200, 0, 0, 255]);
+        let black = image::Rgba([0, 0, 0, 255]);
+        let main = (0, 0, 192, 108);
+        for other in [
+            (-288, 0, 0, 180),
+            (192, 0, 480, 180),
+            (192, -90, 480, 90),
+            (-256, 60, 0, 204),
+            (0, -144, 256, 0),
+            (-40, 108, 216, 252),
+            (-108, -50, 0, 142),
+            (192, 0, 384, 108),
+        ] {
+            let all = (
+                main.0.min(other.0),
+                main.1.min(other.1),
+                main.2.max(other.2),
+                main.3.max(other.3),
+            );
+            let size = ((all.2 - all.0) as u32, (all.3 - all.1) as u32);
+            let within = |r: (i32, i32, i32, i32), x: i32, y: i32| x >= r.0 && x < r.2 && y >= r.1 && y < r.3;
+            // Every dot of the main display says where on it it belongs.
+            let img = RgbaImage::from_fn(size.0, size.1, |x, y| {
+                let (x, y) = (x as i32 + all.0, y as i32 + all.1);
+                if within(main, x, y) {
+                    image::Rgba([x as u8, y as u8, 255, 255])
+                } else if within(other, x, y) {
+                    red
+                } else {
+                    black
+                }
+            });
+            let cut = |r: (i32, i32, i32, i32)| {
+                part(
+                    &img,
+                    size,
+                    (r.0 - all.0, r.1 - all.1),
+                    ((r.2 - r.0) as u32, (r.3 - r.1) as u32),
+                    black,
+                )
+            };
+            assert!(
+                cut(main)
+                    .enumerate_pixels()
+                    .all(|(x, y, p)| p.0 == [x as u8, y as u8, 255, 255]),
+                "main beside {other:?}"
+            );
+            assert!(cut(other).pixels().all(|p| *p == red), "other at {other:?}");
+        }
+    }
+    #[test]
+    #[ignore]
+    fn styles() {
+        win::com_init();
+        let ids: Vec<String> = std::env::var("IDS").unwrap().split('|').map(String::from).collect();
+        let mut o = RgbaImage::from_fn(8 + 104 * ids.len() as u32, 4 * 112, |x, y| {
+            let k = if y < 336 { 0.35 } else { 1.0 };
+            image::Rgba([
+                (150.0 * k) as u8,
+                (175.0 * k) as u8,
+                ((190 + x % 40) as f32 * k) as u8,
+                255,
+            ])
+        });
+        for (i, id) in ids.iter().enumerate() {
+            let raw = match id.as_str() {
+                TRASH => win::trash_icon(false),
+                _ => win::app_icon(id),
+            };
+            let Some(raw) = raw else {
+                println!("no icon for {id}");
+                continue;
+            };
+            for (r, art) in [Art::Mac, Art::MacGlass, Art::Mac, Art::MacGlass]
+                .into_iter()
+                .enumerate()
+            {
+                let a = build_icon(&raw, art, id.starts_with("::")).art[2].clone();
+                let a = RgbaImage::from_raw(256, 256, a.pixels().iter().flat_map(|c| c.to_array()).collect()).unwrap();
+                let a = imageops::resize(&a, 96, 96, imageops::FilterType::CatmullRom);
+                let mut part = imageops::crop_imm(&o, 8 + 104 * i as u32, 8 + 112 * r as u32, 96, 96).to_image();
+                over(&mut part, &a, 0);
+                imageops::replace(&mut o, &part, 8 + 104 * i as i64, 8 + 112 * r as i64);
+            }
+        }
+        o.save(std::env::var("SHEET").unwrap()).unwrap();
+    }
+}
