@@ -1,3 +1,4 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! Icon, version and manifest, and the programs that `maclarp-setup.exe` carries.
 #[path = "../tools/resources.rs"]
 mod resources;

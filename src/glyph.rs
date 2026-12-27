@@ -1,5 +1,6 @@
-//! Wi-Fi and microphone symbols in the style of macOS, drawn from their geometry so that they are
-//! sharp at every size. All other symbols come from Windows' icon font.
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
+//! Wi-Fi and microphone symbols in the style of macOS and the logo of Windows, drawn from their geometry so that
+//! they are sharp at every size. All other symbols come from Windows' icon font.
 use crate::gpu;
 use egui::{Align2, Color32, ColorImage, Painter, Pos2, Rect, TextureHandle, TextureOptions, pos2, vec2};
 
@@ -10,6 +11,8 @@ pub const WIFI_LOW: &str = "wifi low";
 pub const WIFI_MID: &str = "wifi mid";
 pub const MIC: &str = "\u{E720}";
 pub const NO_MIC: &str = "\u{F781}";
+/// The icon font has none.
+pub const WINDOWS: &str = "windows";
 
 /// How wide a symbol of ours looks, for a font size of 1.
 pub fn width(symbol: &str) -> Option<f32> {
@@ -17,6 +20,7 @@ pub fn width(symbol: &str) -> Option<f32> {
         WIFI | NO_WIFI | WIFI_LOW | WIFI_MID => Some(1.0),
         MIC => Some(0.7),
         NO_MIC => Some(0.84),
+        WINDOWS => Some(0.88),
         _ => None,
     }
 }
@@ -64,6 +68,8 @@ fn outside(symbol: &str, p: (f32, f32)) -> f32 {
         WIFI => wifi(),
         NO_WIFI => struck(wifi()),
         MIC => mic(),
+        // Four tiles.
+        WINDOWS => (p.0.abs() - 3.5).abs().max((p.1.abs() - 3.5).abs()) - 3.0,
         _ => struck(mic()),
     }
 }

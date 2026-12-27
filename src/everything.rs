@@ -1,3 +1,4 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! The full test: the whole app, its windows beside the screen and nothing of this PC touched.
 //! `tools/full-test.sh`
 use super::*;
@@ -90,6 +91,11 @@ impl Rig {
                 links: links::start(el.create_proxy()),
                 wallpaper: None,
                 tray: vec![],
+                badges: vec![],
+                song: None,
+                pinned: false,
+                leaves: None,
+                quiet: false,
                 bars: vec![],
             },
             ui: None,
@@ -106,6 +112,10 @@ impl Rig {
             sort: true,
             walls: vec![],
             homes: Default::default(),
+            follows: false,
+            front: String::new(),
+            ask_at: Instant::now() + Duration::from_secs(3600),
+            sides: Default::default(),
             taps: Default::default(),
         };
         let mut r = Self {
@@ -206,6 +216,8 @@ impl Rig {
         u.control.close(sh);
         u.notes.close();
         u.popups.close();
+        u.level.float.close();
+        u.tile.float.close();
         u.peek.close();
         u.search.close();
         u.switch.close();
@@ -294,13 +306,16 @@ impl Rig {
         {
             let (u, sh) = self.ui();
             match on {
-                On::Control => u.control.toggle(&u.gpu, sh, 1900, 40, None),
+                On::Control => u.control.toggle(&u.gpu, sh, 1900, 40, control::Show::Tiles),
                 On::Center => u.notes.toggle(&u.gpu, sh),
                 On::Search => {
-                    u.search.toggle(&u.gpu, sh, false);
+                    u.search.toggle(&u.gpu, sh);
                     u.search.write("no");
                 }
-                On::Start => u.search.toggle(&u.gpu, sh, true),
+                On::Start => {
+                    u.search.toggle(&u.gpu, sh);
+                    u.search.unfold();
+                }
                 On::Switch => {
                     u.switch.key(sh, keys::Switch::Step(1));
                 }
@@ -442,6 +457,144 @@ fn bar_looks() {
 fn panel_looks() {
     part("panels", looks_panels);
 }
+/// The live picture behind the bar and the dock changes all day.
+#[test]
+#[ignore]
+fn memory() {
+    part("memory", |r| {
+        r.run(1500);
+        let size = |r: &Rig, h| {
+            let p = r.shot(h);
+            (p.width() as i32, p.height() as i32)
+        };
+        gpu::shots::ON.store(true, std::sync::atomic::Ordering::Relaxed);
+        r.show(On::Control);
+        r.run(300);
+        let rect = r.look().control.place();
+        let _ = size(r, r.window(On::Control));
+        gpu::shots::ON.store(false, std::sync::atomic::Ordering::Relaxed);
+        let mut sizes = vec![];
+        for round in 0..6 {
+            for i in 0..600u32 {
+                let px = vec![(i % 200) as u8; (rect.2 * rect.3 * 4) as usize];
+                let (u, sh) = r.ui();
+                // Only one of the two, to tell which it is that grows.
+                match std::env::var("ONLY").as_deref() {
+                    Ok("draw") => u.control.mark(),
+                    Ok("nothing") => {}
+                    _ => u.control.live(&u.gpu, Some(&px), rect),
+                }
+                sh.leaves = None;
+                r.run(4);
+            }
+            let now = win::memory();
+            println!("     MEMORY after {} pictures: {now} KB", (round + 1) * 600);
+            sizes.push(now as i64);
+        }
+        // Windows and the driver take a larger block at some point, once. What is lost with every picture grows all the time.
+        let mut more: Vec<i64> = sizes[1..].windows(2).map(|w| w[1] - w[0]).collect();
+        more.sort_unstable();
+        let (usual, all) = ((more[1] + more[2]) / 2, sizes[5] - sizes[1]);
+        r.check(
+            usual < 600 && all < 30_000,
+            format!("600 pictures usually take {usual} KB for good, and 2400 took {all}"),
+        );
+    });
+}
+/// How busy live pictures keep the graphics card, in percent.
+#[test]
+#[ignore]
+fn load_of_live_pictures() {
+    part("load", |r| {
+        (r.app.shared.cfg.bar.text, r.app.shared.cfg.bar.surface) = (TextColor::Light, Surface::Clear);
+        r.app.apply();
+        r.run(1500);
+        gpu::shots::ON.store(false, std::sync::atomic::Ordering::Relaxed);
+        for (name, dock, top, apart) in [
+            ("dock", true, false, false),
+            ("together", true, true, false),
+            ("apart", true, true, true),
+            ("dock", true, false, false),
+            ("together", true, true, false),
+            ("apart", true, true, true),
+        ] {
+            let ask = format!(
+                "((Get-Counter '\\GPU Engine(pid_{}_*engtype_3D)\\Utilization Percentage' -SampleInterval 4).CounterSamples | Measure-Object CookedValue -Sum).Sum",
+                std::process::id()
+            );
+            let mut c = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-Command", &ask])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut i = 0u32;
+            while c.try_wait().unwrap().is_none() {
+                i += 1;
+                let px =
+                    |r: Rect4| -> Vec<u8> { (0..r.2 * r.3 * 4).map(|k| 200 | (k as u32 / 9 + i * 3) as u8).collect() };
+                let (a, b) = (r.look().dock.rect, r.look().bar.strip());
+                if dock {
+                    r.send(Event::Live(worker::Glass::Dock(0), Some(px(a)), a));
+                }
+                if apart {
+                    r.run(8);
+                }
+                if top {
+                    r.send(Event::Live(worker::Glass::Top(0), Some(px(b)), b));
+                }
+                r.run(if apart { 8 } else { 16 });
+            }
+            let mut said = String::new();
+            std::io::Read::read_to_string(&mut c.stdout.take().unwrap(), &mut said).unwrap();
+            println!("LOAD {name}: {} after {i} pictures", said.trim());
+        }
+    });
+}
+/// What a new live picture costs the thread that draws, in millions of cycles.
+#[test]
+#[ignore]
+fn cost_of_a_picture() {
+    use windows::Win32::System::{Threading::GetCurrentThread, WindowsProgramming::QueryThreadCycleTime};
+    part("cost", |r| {
+        r.run(1500);
+        let now = || {
+            let mut c = 0;
+            let _ = unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut c) };
+            c as f64 / 1e6
+        };
+        let mut sum = [0.0; 5];
+        for i in 0..400u32 {
+            let (u, sh) = r.ui();
+            let (a, b) = (u.dock.rect, u.bar.rect);
+            let px = |r: Rect4| -> Vec<u8> { (0..r.2 * r.3 * 4).map(|k| (k as u32 / 9 + i * 3) as u8).collect() };
+            let (pa, pb) = (px(a), px(b));
+            if i == 0 {
+                gpu::shots::ON.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+            let t0 = now();
+            u.dock.live(&u.gpu, sh, Some(&pa), a);
+            let t1 = now();
+            u.dock.tick(&u.gpu, sh, 0.005, (0, 0), false);
+            let t2 = now();
+            u.bar.live(&u.gpu, sh, Some(&pb), b);
+            let t3 = now();
+            u.bar.tick(&u.gpu, sh, 0.005, (0, 0), None);
+            let t4 = now();
+            u.dock.tick(&u.gpu, sh, 0.005, (0, 0), false);
+            u.bar.tick(&u.gpu, sh, 0.005, (0, 0), None);
+            let t5 = now();
+            for (s, d) in sum.iter_mut().zip([t1 - t0, t2 - t1, t3 - t2, t4 - t3, t5 - t4]) {
+                *s += d / 400.0;
+            }
+            std::thread::sleep(Duration::from_millis(6));
+        }
+        println!(
+            "COST dock picture {:.2} draw {:.2}, bar picture {:.2} draw {:.2}, both at rest {:.3}",
+            sum[0], sum[1], sum[2], sum[3], sum[4]
+        );
+        r.check(sum[0] < 100.0, "it is quick enough");
+    });
+}
 #[test]
 #[ignore]
 fn times_and_triggers() {
@@ -501,6 +654,37 @@ impl Rig {
             unsafe { PostMessageW(Some(win::hwnd(h)), m, WPARAM(0), LPARAM(0)) }.unwrap();
             self.run(60);
         }
+        self.run(120);
+    }
+    fn right_click(&mut self, h: isize, at: (i32, i32)) {
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{PostMessageW, WM_RBUTTONDOWN, WM_RBUTTONUP},
+        };
+        *POINTER.lock().unwrap() = at;
+        self.run(60);
+        for m in [WM_RBUTTONDOWN, WM_RBUTTONUP] {
+            unsafe { PostMessageW(Some(win::hwnd(h)), m, WPARAM(0), LPARAM(0)) }.unwrap();
+            self.run(60);
+        }
+        self.run(120);
+    }
+    /// Drags from one place to another with the left button.
+    fn drag(&mut self, h: isize, from: (i32, i32), to: (i32, i32)) {
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{PostMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP},
+        };
+        let send = |m| unsafe { PostMessageW(Some(win::hwnd(h)), m, WPARAM(0), LPARAM(0)) }.unwrap();
+        *POINTER.lock().unwrap() = from;
+        self.run(60);
+        send(WM_LBUTTONDOWN);
+        self.run(60);
+        for k in 1..=8 {
+            *POINTER.lock().unwrap() = (from.0 + (to.0 - from.0) * k / 8, from.1 + (to.1 - from.1) * k / 8);
+            self.run(40);
+        }
+        send(WM_LBUTTONUP);
         self.run(120);
     }
     /// Plugs in these monitors, with a window in front on one of them.
@@ -579,10 +763,15 @@ fn monitors(r: &mut Rig) {
             format!("{}: dock at {k:?} on {:?}", d.name, d.rect),
         );
         r.check(
-            r.names(Some(i)) == ["logo", "clock", "control"] || {
-                let mut v = r.names(Some(i));
-                v.sort();
-                v == ["clock", "control", "logo"]
+            {
+                // The icons are those of the main one.
+                let on = |i| {
+                    let mut v = r.names(i);
+                    v.retain(|n| !["app", "menu"].contains(&n.as_str()));
+                    v.sort();
+                    v
+                };
+                on(Some(i)) == on(None) && on(None).contains(&"control".into())
             },
             format!("{}: on the bar are {:?}", d.name, r.names(Some(i))),
         );
@@ -937,6 +1126,65 @@ fn monitors(r: &mut Rig) {
         "Control Center off on the others only",
     );
     r.reset();
+
+    // The icons: as on the main one, until something else is chosen here.
+    let icons = |r: &Rig, i: Option<usize>| {
+        let v = r.names(i);
+        ["search", "tray", "wifi", "mic"].map(|n| v.iter().any(|x| x == n))
+    };
+    {
+        let b = &mut r.app.shared.cfg.bar;
+        (b.search, b.tray, b.network) = (true, true, true);
+    }
+    r.run(150);
+    let main_has = icons(r, None);
+    r.check(
+        main_has[..3] == [true; 3] && (0..3).all(|i| icons(r, Some(i)) == main_has),
+        format!("icons as on the main one: {main_has:?}, {:?}", icons(r, Some(0))),
+    );
+    {
+        let m = &mut r.app.shared.cfg.monitors;
+        (m.search, m.tray, m.network) = (Some(false), Some(false), Some(false));
+    }
+    r.run(150);
+    r.check(
+        icons(r, None) == main_has && (0..3).all(|i| icons(r, Some(i))[..3] == [false; 3]),
+        format!("icons off on the others only: {:?}", icons(r, Some(0))),
+    );
+    {
+        let c = &mut r.app.shared.cfg;
+        c.monitors = Default::default();
+        (c.monitors.tray, c.bar.tray) = (Some(true), false);
+    }
+    r.run(150);
+    r.check(
+        !icons(r, None)[1] && (0..3).all(|i| icons(r, Some(i))[1]),
+        "tray icons on the others only",
+    );
+    // One dragged there stays where it was put, on all of them.
+    r.app.shared.cfg.bar.tray = true;
+    r.app.shared.cfg.bar.tray_order = vec![];
+    r.run(150);
+    let trays = |r: &Rig| {
+        let mut v = r.look().extras[0].bar.things();
+        v.retain(|t| t.0 == "tray");
+        v
+    };
+    let v = trays(r);
+    r.check(v.len() == 4, format!("{} tray icons on the left one", v.len()));
+    if v.len() == 4 {
+        let bar = r.look().extras[0].bar.hwnd;
+        let to = (v[2].1 - 4, v[2].2);
+        r.drag(bar, (v[0].1, v[0].2), to);
+        r.run(300);
+        let order = r.app.shared.cfg.bar.tray_order.clone();
+        r.check(
+            order.first().is_some_and(|n| n != "red.exe") && order.contains(&"red.exe".into()),
+            format!("dragged on another monitor: {order:?}"),
+        );
+        r.check(r.app.applied.bar.tray_order == order, "the new order is kept");
+    }
+    r.reset();
     r.app.shared.cfg.monitors.off = vec!["above".into()];
     r.run(200);
     r.check(
@@ -1013,6 +1261,50 @@ fn monitors(r: &mut Rig) {
 
 fn looks_dock(r: &mut Rig) {
     use On::*;
+    // A badge comes with a window and goes again, and stays with a pinned app whose window is hidden.
+    r.reset();
+    r.show(Dock);
+    let w = r.app.shared.snap.windows[0].clone();
+    let art = Arc::new(egui::ColorImage::filled([32, 32], egui::Color32::from_rgb(240, 40, 60)));
+    let red = |i: &RgbaImage| {
+        i.pixels()
+            .filter(|p| p.0[0] > 225 && (25..60).contains(&p.0[1]) && (45..80).contains(&p.0[2]))
+            .count()
+    };
+    // As it comes with coloured icons, and in the icons' own colour with those that have only one.
+    let mut sheet = vec![];
+    for (look, own) in [(Look::Default, false), (Look::Mono, true), (Look::MonoTinted, true)] {
+        let d = &mut r.app.shared.cfg.dock;
+        (d.look, d.icon_accent, d.icon_tint) = (look, false, [70, 220, 120]);
+        r.show(Dock);
+        r.run(400);
+        // The wallpaper has some of that color too.
+        let before = r.shot(r.window(Dock));
+        for (art, there) in [(Some(art.clone()), true), (None, false)] {
+            r.send(Event::Badge(w.hwnd, String::new(), art));
+            r.run(200);
+            let now = r.shot(r.window(Dock));
+            let more = red(&now).saturating_sub(red(&before));
+            let other = now
+                .pixels()
+                .zip(before.pixels())
+                .filter(|(a, b)| (0..3).any(|i| a.0[i].abs_diff(b.0[i]) > 40));
+            let other = other.count();
+            r.check(
+                if there {
+                    (more > 100) != own && other > 100
+                } else {
+                    more < 20 && other < 60
+                },
+                format!(
+                    "badge of {} with {look:?}: {more} dots more red, {other} changed, there {there}",
+                    w.name
+                ),
+            );
+            sheet.push(now);
+        }
+    }
+    save(&sheet, &r.out.join("Dock-badge.png"));
     let flat = |c: &mut Config| c.dock.surface = Surface::Tinted;
     // The dock.
     r.vary(
@@ -1051,6 +1343,7 @@ fn looks_dock(r: &mut Rig) {
             dock.look = [
                 Look::Default,
                 Look::Mono,
+                Look::MonoTinted,
                 Look::MacOs,
                 Look::MacGlass,
                 Look::MacTinted,
@@ -1063,6 +1356,18 @@ fn looks_dock(r: &mut Rig) {
         "icon color",
         |c| c.dock.look = Look::MacTinted,
         set!(dock.icon_tint = [[255, 60, 60], [60, 255, 60]]),
+    );
+    r.vary(
+        Dock,
+        "color of Tinted",
+        |c| (c.dock.look, c.dock.icon_accent) = (Look::MonoTinted, false),
+        set!(dock.icon_tint = [[255, 60, 60], [60, 255, 60]]),
+    );
+    r.vary(
+        Dock,
+        "Tinted in the accent color",
+        |c| (c.dock.look, c.accent) = (Look::MonoTinted, config::Accent::Manual),
+        set!(accent_rgb = [[230, 40, 40], [40, 190, 60]]),
     );
     r.vary(Dock, "dots", none, set!(dock.indicators = [false, true]));
     r.vary(Dock, "open apps", none, set!(dock.show_running = [false, true]));
@@ -1130,6 +1435,200 @@ fn looks_glass(r: &mut Rig) {
     );
 }
 
+/// What is playing, in the bar and in the player that opens under it.
+fn whats_playing(r: &mut Rig) {
+    use On::*;
+    let cover = |c| Arc::new(egui::ColorImage::filled([96, 96], c));
+    let blue = [
+        cover(egui::Color32::from_rgb(40, 90, 250)),
+        cover(egui::Color32::from_rgb(40, 90, 250)),
+    ];
+    let media = |title: &str, song: bool, playing: bool, art: bool| {
+        Event::Controls(Box::new(crate::system::State {
+            media: Some(crate::system::Media {
+                title: title.into(),
+                artist: "Some Band".into(),
+                song,
+                wide: None,
+                playing,
+                art: art.then(|| blue.clone()),
+                id: CALC.into(),
+                players: vec![CALC.into()],
+                length: Duration::from_secs(200),
+                at: (Duration::from_secs(20), Instant::now()),
+                seek: true,
+                next: true,
+                previous: true,
+                shuffle: None,
+                repeat: None,
+                looks: 0,
+                seen: 0,
+                album: String::new(),
+            }),
+            ..Default::default()
+        }))
+    };
+    let says = |r: &Rig| r.app.shared.song.as_ref().map_or(String::new(), |s| s.text.clone());
+    r.reset();
+    r.send(media("A Song", true, true, true));
+    r.run(100);
+    r.check(
+        says(r) == "Some Band – A Song",
+        format!("a song in the bar says {:?}", says(r)),
+    );
+    r.vary(Bar, "what is playing", none, set!(bar.playing = [false, true]));
+    // Up to some 34 letters a name is there to its end; a longer one takes no more room than that.
+    let wide = |r: &mut Rig, title: &str| {
+        r.send(media(title, true, true, true));
+        r.run(100);
+        let at = r
+            .ui()
+            .0
+            .bar
+            .things()
+            .iter()
+            .find(|t| t.0 == "playing")
+            .map_or(0, |t| t.1);
+        (at, r.shot(r.window(Bar)))
+    };
+    let names = [
+        "A short one",
+        "A bit longer one",
+        "Longer than that one",
+        "Twenty-one letters in it, and so many more that it is cut",
+    ];
+    let usual = std::mem::replace(&mut r.app.shared.cfg.bar.song, 1.0);
+    let (at, shots): (Vec<i32>, Vec<_>) = names.iter().map(|n| wide(r, n)).unzip();
+    r.app.shared.cfg.bar.song = usual;
+    r.check(
+        at.windows(2).all(|w| w[0] > w[1]) && at[0] - at[3] < 120,
+        format!("how wide names are: {at:?}"),
+    );
+    let mut shots = shots;
+    r.send(media(
+        "USHER – DJ Got Us Fallin' In Love (feat. Pitbull)",
+        false,
+        true,
+        true,
+    ));
+    r.run(100);
+    shots.push(r.shot(r.window(Bar)));
+    save(&shots, &r.out.join("Bar-names.png"));
+    r.send(media("A Song", true, false, true));
+    r.run(100);
+    r.vary(Bar, "also while paused", none, set!(bar.paused = [false, true]));
+    // As the tray opens and closes, it stays right beside the icons and never jumps.
+    r.send(media("A Song", true, true, true));
+    let names: Vec<String> = r.app.shared.tray.iter().map(|t| t.name.clone()).collect();
+    r.app.shared.cfg.bar.tray_hidden = names.into_iter().skip(1).collect();
+    r.run(200);
+    for open in [true, false] {
+        r.ui().0.bar.dots();
+        let (mut ends, mut apart) = (vec![], 0f32);
+        for _ in 0..40 {
+            r.run(14);
+            if let Some((icons, song)) = r.look().bar.beside() {
+                apart = apart.max((icons - song).abs());
+                ends.push(song);
+            }
+        }
+        let way = (ends[0] - ends[ends.len() - 1]).abs();
+        let back = ends
+            .windows(2)
+            .any(|w| if open { w[1] > w[0] + 0.1 } else { w[1] < w[0] - 0.1 });
+        r.check(
+            apart < 5.0 && way > 10.0 && !back,
+            format!("tray opens {open}: the song is up to {apart:.1} from the icons, went {way:.0}, back {back}"),
+        );
+    }
+    r.app.shared.cfg.bar.tray_hidden = r.base.bar.tray_hidden.clone();
+    r.run(100);
+    let mut sheet = vec![];
+    for (title, song, playing, art) in [
+        ("A Song", true, true, true),
+        ("A Song", true, false, true),
+        (
+            "A video with a rather long title that goes on and on for longer than there is room",
+            false,
+            true,
+            false,
+        ),
+        ("", false, true, false),
+    ] {
+        r.send(media(title, song, playing, art));
+        r.run(150);
+        sheet.push(r.shot(r.window(Bar)));
+        let there = r.ui().0.bar.things().iter().any(|t| t.0 == "playing");
+        r.check(there, format!("{title:?} shows in the bar"));
+    }
+    r.check(
+        sheet.windows(2).all(|w| differ(&w[0], &w[1]) > 25),
+        "each thing that plays looks its own in the bar",
+    );
+    let name = says(r);
+    r.check(
+        !name.is_empty() && name != "Some Band",
+        format!("without a title it is the app: {name:?}"),
+    );
+    save(&sheet, &r.out.join("Bar-playing.png"));
+
+    // A click opens the player around it, another closes it, and there are no tiles to go back to.
+    r.send(media("A Song", true, true, true));
+    r.run(150);
+    let place = |r: &mut Rig| {
+        let (u, _) = r.ui();
+        u.bar
+            .things()
+            .into_iter()
+            .find(|t| t.0 == "playing")
+            .map(|t| (t.1, t.2))
+    };
+    let Some(at) = place(r) else {
+        return r.check(false, "what is playing has a place in the bar");
+    };
+    let bar = r.ui().0.bar.hwnd;
+    r.click(bar, at);
+    r.run(300);
+    let (open, owner, card) = {
+        let (u, _) = r.ui();
+        (u.control.open, u.control.owner(), u.control.place())
+    };
+    r.check(
+        open && owner == Some(Owner::Playing),
+        format!("a click opens the player: {open}, {owner:?}"),
+    );
+    r.check(
+        (card.0 + card.2 / 2 - at.0).abs() < 4,
+        format!("the player opens under it: {card:?} for {at:?}"),
+    );
+    save(&[r.shot(r.window(Control))], &r.out.join("Bar-player.png"));
+    r.click(bar, at);
+    r.run(100);
+    let open = r.ui().0.control.open;
+    r.check(!open, "a second click closes the player");
+    r.run(300);
+    // Straight from the player to the tiles.
+    r.click(bar, at);
+    r.run(100);
+    let (u, sh) = r.ui();
+    u.control.toggle(&u.gpu, sh, 1900, 40, control::Show::Tiles);
+    let owner = u.control.owner();
+    r.check(
+        owner == Some(Owner::Control),
+        format!("from the player to the tiles: {owner:?}"),
+    );
+    // Opening it has asked what really plays here, and that answer must not come after ours.
+    let (u, sh) = r.ui();
+    u.control.close(sh);
+    r.run(1500);
+    r.send(Event::Controls(Default::default()));
+    r.run(100);
+    let left = place(r);
+    r.check(left.is_none(), "nothing plays, nothing shows");
+    let (u, sh) = r.ui();
+    u.control.close(sh);
+    r.run(300);
+}
 fn looks_bar(r: &mut Rig) {
     use On::*;
     r.vary(
@@ -1187,6 +1686,76 @@ fn looks_bar(r: &mut Rig) {
         |c| c.bar.surface = Surface::Liquid,
         set!(theme = [Theme::Light, Theme::Dark]),
     );
+    for (name, surface) in [
+        ("text color", Surface::Clear),
+        ("text color on glass", Surface::Liquid),
+        ("text color on opaque", Surface::Opaque),
+    ] {
+        r.vary(
+            Bar,
+            name,
+            |c| c.bar.surface = surface,
+            set!(bar.text = [config::TextColor::Light, config::TextColor::Dark]),
+        );
+    }
+    // Light text gets a darker top of the screen on a bright wallpaper, and nothing on a dark one.
+    r.reset();
+    r.app.shared.cfg.bar.text = config::TextColor::Light;
+    let s = r.app.shared.snap.screen;
+    for (name, grey) in [("bright", 250), ("dark", 40)] {
+        r.send(Event::Wallpaper(
+            s,
+            Arc::new(RgbaImage::from_pixel(
+                (s.2 - s.0) as u32,
+                (s.3 - s.1) as u32,
+                image::Rgba([grey, grey, grey, 0]),
+            )),
+        ));
+        // It fades over.
+        r.run(900);
+        r.show(Bar);
+        let fade = r.look().bar.fade.window();
+        let (bar, below) = (r.shot(r.window(Bar)), r.shot(fade));
+        let _ = bar.save(r.out.join(format!("light text {name}.png")));
+        let shown = unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(win::hwnd(fade)) }.as_bool();
+        if grey == 40 {
+            r.check(!shown, "a dark wallpaper gets no fade");
+            let empty = bar.pixels().filter(|p| p.0[3] == 0).count();
+            r.check(
+                empty > 20000,
+                format!("the bar darkens a dark wallpaper ({empty} clear dots)"),
+            );
+            continue;
+        }
+        let _ = below.save(r.out.join("fade.png"));
+        let keep = r.app.shared.cfg.clone();
+        let mut tops = vec![];
+        for shade in [0.2, 0.5, 0.8] {
+            r.app.shared.cfg.bar.shade = shade;
+            r.app.apply();
+            r.run(200);
+            tops.push(r.shot(fade).get_pixel(1, 1).0[1]);
+        }
+        r.check(
+            tops.windows(2).all(|w| w[0] > w[1] + 30),
+            format!("the setting for the darker top: {tops:?}"),
+        );
+        r.app.shared.cfg = keep;
+        // The bar itself is clear; what is behind it is solid, dark at the top, and ends without an edge.
+        r.check(bar.get_pixel(1, 1).0[3] == 0, "the bar darkens the wallpaper itself");
+        r.check(below.pixels().all(|p| p.0[3] == 255), "the darker top isn't solid");
+        let a: Vec<u8> = (0..below.height()).map(|y| below.get_pixel(1, y).0[1]).collect();
+        println!("fade: {a:?}");
+        r.check(shown && a[0] < 205 && a[a.len() / 5] < 210, "the fade is too weak");
+        // What is drawn is dithered, by one step at most, so that soft colours show no stripes.
+        r.check(
+            a.windows(2).all(|w| w[0] <= w[1] + 1 && w[1] <= w[0] + 2),
+            "the fade has an edge",
+        );
+        r.check(*a.last().unwrap() >= 246, "the fade doesn't end");
+    }
+    r.wallpaper();
+    r.run(200);
     r.vary(Bar, "date", none, set!(bar.date = [false, true]));
     r.vary(Bar, "24 hours", none, set!(bar.clock_24h = [false, true]));
     r.vary(Bar, "seconds", none, set!(bar.seconds = [false, true]));
@@ -1210,13 +1779,69 @@ fn looks_bar(r: &mut Rig) {
         |c| c.bar.tray_look = config::TrayLook::Tint,
         set!(bar.tray_rgb = [[255, 60, 60], [60, 255, 60], [60, 60, 255]]),
     );
+    whats_playing(r);
     r.vary(Bar, "network", none, set!(bar.network = [false, true]));
     r.vary(Bar, "microphone", none, set!(bar.mic = [false, true]));
     r.vary(Bar, "volume", none, set!(bar.volume = [false, true]));
     r.vary(Bar, "battery", none, set!(bar.battery = [false, true]));
+    r.vary(
+        Bar,
+        "battery percentage",
+        |c| c.bar.battery = true,
+        set!(bar.battery_look = [BatteryLook::Beside, BatteryLook::Inside, BatteryLook::Hidden]),
+    );
+    // Nearly empty, half, full, and charging, in every look.
+    r.reset();
+    r.app.shared.cfg.bar.battery = true;
+    let mut sheet = vec![];
+    let real = r.app.shared.snap.status.battery;
+    for look in [BatteryLook::Beside, BatteryLook::Inside, BatteryLook::Hidden] {
+        r.app.shared.cfg.bar.battery_look = look;
+        for b in [(9, false), (50, false), (100, false), (35, true), (100, true)] {
+            r.app.shared.snap.status.battery = Some(b);
+            r.app.apply();
+            r.ui().0.bar.mark();
+            r.run(120);
+            sheet.push(r.shot(r.window(Bar)));
+        }
+    }
+    r.app.shared.snap.status.battery = real;
+    save(&sheet, &r.out.join("Bar-batteries.png"));
+    r.check(
+        sheet.windows(2).all(|w| differ(&w[0], &w[1]) > 4),
+        "every state of the battery looks its own",
+    );
     r.vary(Bar, "app menus", none, set!(bar.menus = [false, true]));
     r.vary(Bar, "control center icon", none, set!(control.enabled = [false, true]));
+    r.vary(
+        Search,
+        "highlight of the chosen one",
+        none,
+        &[
+            &|_| skin::STRONGER.store(0, Relaxed),
+            &|_| skin::STRONGER.store(200, Relaxed),
+            &|_| skin::STRONGER.store(600, Relaxed),
+        ],
+    );
+    // What is open and what is pointed at have highlights of their own in the bar.
+    r.reset();
+    r.show(On::Control);
+    let mut seen = vec![];
+    for much in [0, 100, 430] {
+        skin::STRONGER.store(much, Relaxed);
+        r.app.apply();
+        r.ui().0.bar.mark();
+        r.run(120);
+        seen.push(r.shot(r.window(Bar)));
+    }
+    r.check(
+        seen.windows(2).all(|w| differ(&w[0], &w[1]) > 100),
+        "the highlight of what is open in the bar",
+    );
+    skin::STRONGER.store(100, Relaxed);
+    r.reset();
     r.vary(Bar, "text size", none, set!(text.bar = [0.7, 1.0, 1.6]));
+    r.vary(Bar, "logo size", none, set!(bar.logo_size = [0.7, 1.0, 1.6]));
     r.vary(
         Bar,
         "tray hidden",
@@ -1262,8 +1887,311 @@ fn looks_bar(r: &mut Rig) {
     );
 }
 
+/// The popup for volume and brightness: every look of it, that it glides, stays as long as it should and goes.
+fn levels(r: &mut Rig) {
+    let say = |r: &mut Rig, device: Option<&str>, value: f32, muted: bool| {
+        r.send(Event::Level(level::Level {
+            device: device.map(Into::into),
+            value,
+            muted,
+            end: value >= 1.0,
+        }))
+    };
+    let (mut sheet, mut last): (Vec<RgbaImage>, Option<RgbaImage>) = (vec![], None);
+    for theme in [Theme::Light, Theme::Dark] {
+        r.reset();
+        r.app.shared.cfg.theme = theme;
+        for (device, value, muted) in [
+            (Some("Speakers"), 0.0, false),
+            (Some("Speakers"), 0.02, false),
+            (Some("Headphones with a very long name that has no room"), 0.5, false),
+            (Some("Speakers"), 1.0, false),
+            (Some("Speakers"), 0.5, true),
+            (None, 0.7, false),
+        ] {
+            say(r, device, value, muted);
+            r.run(450);
+            let (h, open) = (r.look().level.float.hwnd, r.look().level.float.open);
+            let now = r.shot(h);
+            let new = last.as_ref().is_none_or(|l| differ(l, &now) > 25);
+            r.check(
+                open && new,
+                format!("the popup at {value}, silent: {muted}, {device:?}"),
+            );
+            sheet.push(now.clone());
+            last = Some(now);
+        }
+    }
+    save(&sheet, &r.out.join("Level.png"));
+    // The bar and the popup as they are on the screen, one under the other.
+    {
+        let (bar, popup, at) = (
+            r.look().bar.hwnd,
+            r.look().level.float.hwnd,
+            r.look().level.float.place(),
+        );
+        let (bar, popup, left) = (r.shot(bar), r.shot(popup), win::screen().left);
+        let mut both = RgbaImage::from_pixel(bar.width(), 140, image::Rgba([70, 90, 110, 255]));
+        image::imageops::overlay(&mut both, &bar, 0, 0);
+        image::imageops::overlay(&mut both, &popup, (at.0 - left) as i64, at.1 as i64);
+        let part = image::imageops::crop_imm(&both, both.width() - 640, 0, 640, 140).to_image();
+        save(&[part], &r.out.join("Level-place.png"));
+    }
+    let (f, under) = (&r.look().level.float, r.look().bar.hour_left());
+    // Without the room around the glass that its shadow needs.
+    let ends = f.place().0 + f.place().2 - (crate::float::MARGIN * f.scale) as i32;
+    r.check(
+        under.is_some_and(|u| u.abs_diff(ends) <= 2),
+        format!("the popup ends at {ends}, the hour begins at {under:?}"),
+    );
+    // It is on its way at first, and there a little later.
+    r.reset();
+    r.app.shared.cfg.level.seconds = 1.0;
+    say(r, Some("Speakers"), 0.2, false);
+    r.run(200);
+    say(r, Some("Speakers"), 0.8, false);
+    r.run(30);
+    let half = r.look().level.drawn();
+    r.run(400);
+    let there = r.look().level.drawn();
+    r.check(half < 0.75 && there == 0.8, format!("it glides: {half}, then {there}"));
+    r.run(1100);
+    let f = &r.look().level.float;
+    let gone = !f.open && !f.fading();
+    r.check(gone, "the popup goes by itself");
+    // Not beside the same slider, and not when it is turned off.
+    r.show(On::Control);
+    say(r, Some("Speakers"), 0.5, false);
+    r.run(100);
+    let over = r.look().level.float.open;
+    r.check(!over, "the popup over the Control Center");
+    r.reset();
+    r.app.shared.cfg.level.enabled = false;
+    say(r, Some("Speakers"), 0.6, false);
+    r.run(100);
+    let off = r.look().level.float.open;
+    r.check(!off, "the popup although it is off");
+    r.reset();
+}
+fn h_of(r: &mut Rig) -> isize {
+    r.look().tile.float.hwnd
+}
+/// Where a dragged window would go: a pane of glass, exactly there, that goes again.
+fn tiles(r: &mut Rig) {
+    let mut last: Option<RgbaImage> = None;
+    for theme in [Theme::Light, Theme::Dark] {
+        r.reset();
+        r.app.shared.cfg.theme = theme;
+        for (s, opacity, brightness) in [
+            (tile::Spot::Left, 0.2, 0.5),
+            (tile::Spot::TopRight, 0.3, 0.0),
+            (tile::Spot::Fill, 0.2, 1.0),
+        ] {
+            r.app.shared.cfg.tiling.opacity = opacity;
+            r.app.shared.cfg.tiling.brightness = brightness;
+            let a = s.place((5, 30, 1915, 1020), 5);
+            r.send(Event::Tile(Some((a, 1))));
+            r.run(30);
+            // A picture with a pattern as fine as text.
+            let at = r.look().tile.float.place();
+            let px: Vec<u8> = (0..at.3)
+                .flat_map(|y| {
+                    (0..at.2).flat_map(move |x| {
+                        if (x / 2 + y / 2) % 2 == 0 {
+                            [250, 90, 40, 0]
+                        } else {
+                            [20, 60, 120, 0]
+                        }
+                    })
+                })
+                .collect();
+            r.send(Event::Live(worker::Glass::Tile, Some(px.clone()), at));
+            r.run(25);
+            // Solid from the start: half transparent the graphics card would mix it, and does that wrong.
+            let h = h_of(r);
+            let first = r.shot(h);
+            let p = first.get_pixel(first.width() / 2, first.height() / 2).0;
+            r.check(
+                p[3] == 255,
+                format!("the pane for {s:?} is solid while it appears: {p:?}"),
+            );
+            r.run(300);
+            r.send(Event::Live(worker::Glass::Tile, Some(px.clone()), at));
+            r.run(40);
+            let f = &r.look().tile.float;
+            let (open, at, h) = (f.open, f.on_screen(f.pane()), f.hwnd);
+            r.check(open && at == a, format!("the pane for {s:?} is at {at:?}, not {a:?}"));
+            let now = r.shot(h);
+            // Solid in the middle, or the monitor could show something else than a screenshot does.
+            let p = now.get_pixel(now.width() / 2, now.height() / 2).0;
+            r.check(p[3] == 255, format!("the pane for {s:?} is solid: {p:?}"));
+            // Clear and only a bit lighter or darker, neither blurred nor bent.
+            let off = (now.height() / 3..now.height() / 3 + 40)
+                .flat_map(|y| (now.width() / 3..now.width() / 3 + 40).map(move |x| (x, y)))
+                .map(|(x, y)| {
+                    let i = ((y * now.width() + x) * 4) as usize;
+                    (0..3)
+                        .map(|c| {
+                            (px[i + c] as f32 * (1.0 - opacity) + tile::tone(brightness).0 as f32 * opacity
+                                - now.get_pixel(x, y).0[c] as f32)
+                                .abs()
+                        })
+                        .fold(0.0, f32::max)
+                })
+                .fold(0.0, f32::max);
+            r.check(off < 4.0, format!("the pane for {s:?} is clear, off by {off}"));
+            save(
+                std::slice::from_ref(&now),
+                &r.out.join(format!("Tile-{s:?}-{theme:?}.png")),
+            );
+            let new = last
+                .as_ref()
+                .is_none_or(|l| l.dimensions() != now.dimensions() || differ(l, &now) > 1000);
+            r.check(new, format!("the pane for {s:?} looks like the one before"));
+            last = Some(now);
+        }
+        r.send(Event::Tile(None));
+        r.run(20);
+        if r.look().tile.float.fading() {
+            let h = h_of(r);
+            let now = r.shot(h);
+            let p = now.get_pixel(now.width() / 2, now.height() / 2).0;
+            r.check(p[3] == 255, format!("the pane is solid while it goes: {p:?}"));
+        }
+        r.run(400);
+        let f = &r.look().tile.float;
+        let gone = !f.open && !f.fading() && f.place().2 == 1;
+        r.check(gone, "the pane goes when the window is let go of");
+    }
+    r.reset();
+}
+/// The right sun on the brightness opens a page with a slider for every display, and each only sets its own.
+fn every_display(r: &mut Rig) {
+    for n in [1, 3] {
+        r.reset();
+        let mut s = r.snap.clone();
+        s.displays = [
+            display("1", (0, 0, 1920, 1080), true, 1.0, 60.0),
+            display("2", (1920, 0, 3840, 1080), false, 1.0, 60.0),
+            display("3", (3840, 0, 5760, 1080), false, 1.0, 60.0),
+        ][..n]
+            .to_vec();
+        r.send(Event::Snapshot(s));
+        r.run(100);
+        r.show(On::Control);
+        let state = crate::system::State {
+            brightness: Some(0.8),
+            others: [("2".to_string(), 0.3), ("3".to_string(), 0.6)].into(),
+            ..Default::default()
+        };
+        let tap = |r: &mut Rig, at| {
+            let (u, sh) = r.ui();
+            u.control.press(sh, at);
+            let _ = u.control.release(sh, at);
+        };
+        let sun = r.look().control.suns().0.expect("a sun");
+        tap(r, sun);
+        r.run(400);
+        r.send(Event::Controls(Box::new(state.clone())));
+        r.run(60);
+        let _ = r
+            .shot(r.window(On::Control))
+            .save(r.out.join(format!("Displays {n}.png")));
+        let (_, all, back) = r.look().control.suns();
+        r.check(all.len() == n, format!("{} sliders for {n} displays", all.len()));
+        for (i, at) in all.into_iter().enumerate() {
+            r.send(Event::Controls(Box::new(state.clone())));
+            r.run(20);
+            tap(r, at);
+            let k = r.look().control.known();
+            let got = [k.brightness, k.others.get("2").copied(), k.others.get("3").copied()];
+            let mut want = [Some(0.8), Some(0.3), Some(0.6)];
+            want[i] = Some(0.5);
+            let good = got
+                .iter()
+                .zip(want)
+                .all(|(a, b)| (a.unwrap_or(9.0) - b.unwrap()).abs() < 0.02);
+            r.check(good, format!("slider {i} of {n} leads to {got:?}"));
+            // Readings from before don't move it again for a moment.
+            r.run(950);
+        }
+        tap(r, back);
+        r.run(100);
+        let gone = r.look().control.suns().1.is_empty() && r.look().control.open;
+        r.check(gone, "back from the displays to the controls");
+    }
+    r.reset();
+    r.send(Event::Snapshot(r.snap.clone()));
+    r.run(100);
+}
+/// A picture of every page of the settings, light and dark; no two are the same.
+fn settings_pages(r: &mut Rig) {
+    for theme in [Theme::Light, Theme::Dark] {
+        r.reset();
+        r.app.shared.cfg.theme = theme;
+        r.app.shared.cfg.bar.text = config::TextColor::Light;
+        r.send(Event::OpenSettings);
+        r.run(400);
+        let mut last: Option<RgbaImage> = None;
+        for n in 0.. {
+            let Some(s) = &mut r.ui().0.settings else {
+                return r.check(false, "the settings don't open");
+            };
+            let _ = s.window.request_inner_size(winit::dpi::PhysicalSize::new(1000, 1500));
+            let Some(name) = s.turn_to(n) else { break };
+            let h = crate::handle(&s.window);
+            r.run(500);
+            let now = r.shot(h);
+            let same = last.as_ref().is_some_and(|l| differ(l, &now) < 2000);
+            r.check(!same, format!("{name} looks like the page before it"));
+            let _ = now.save(r.out.join(format!("Settings-{theme:?}-{}.png", name.replace(' ', "-"))));
+            last = Some(now);
+        }
+        // In a small window the list of pages goes on below it, and the wheel brings the rest.
+        use winit::event::{DeviceId, MouseScrollDelta, TouchPhase, WindowEvent};
+        let of = |r: &mut Rig, e: &WindowEvent| {
+            if let Some(s) = &mut r.ui().0.settings {
+                s.event(e);
+            }
+        };
+        let s = r.ui().0.settings.as_ref().unwrap();
+        let _ = s.window.request_inner_size(winit::dpi::PhysicalSize::new(1000, 420));
+        let h = crate::handle(&s.window);
+        r.run(500);
+        let list = |r: &Rig| image::imageops::crop_imm(&r.shot(h), 0, 110, 250, 280).to_image();
+        let first = list(r);
+        let device_id = DeviceId::dummy();
+        let position = winit::dpi::PhysicalPosition::new(120.0, 250.0);
+        for (lines, moves) in [(-20.0, true), (20.0, false)] {
+            of(r, &WindowEvent::CursorMoved { device_id, position });
+            r.run(60);
+            let (delta, phase) = (MouseScrollDelta::LineDelta(0.0, lines), TouchPhase::Moved);
+            of(
+                r,
+                &WindowEvent::MouseWheel {
+                    device_id,
+                    delta,
+                    phase,
+                },
+            );
+            r.run(700);
+            let far = differ(&first, &list(r));
+            r.check(
+                (far > 1500) == moves,
+                format!("the list of pages, scrolled by {lines}: {far} dots differ"),
+            );
+        }
+        r.ui().0.settings = None;
+        r.app.shared.settings = 0;
+        r.run(200);
+    }
+    r.reset();
+}
 fn looks_panels(r: &mut Rig) {
     use On::*;
+    settings_pages(r);
+    levels(r);
+    tiles(r);
     for on in [Menu, Control, Popups, Center, Search, Peek] {
         r.vary(
             on,
@@ -1274,6 +2202,79 @@ fn looks_panels(r: &mut Rig) {
         r.vary(on, "theme", none, set!(theme = [Theme::Light, Theme::Dark]));
     }
     r.vary(Menu, "text size", none, set!(text.menus = [0.7, 1.0, 2.0]));
+    // The clock lights up under the pointer, and more so while its panel is open.
+    r.reset();
+    r.run(400);
+    let plain = r.shot(r.window(Bar));
+    let at = r
+        .ui()
+        .0
+        .bar
+        .things()
+        .iter()
+        .find(|t| t.0 == "clock")
+        .map(|t| (t.1, t.2));
+    *POINTER.lock().unwrap() = at.expect("the bar has a clock");
+    r.run(200);
+    let under = r.shot(r.window(Bar));
+    let (u, sh) = r.ui();
+    u.notes.toggle(&u.gpu, sh);
+    r.run(400);
+    let open = r.shot(r.window(Bar));
+    // So faint that `differ` would miss it.
+    let faint = |x: &RgbaImage, y: &RgbaImage| x.pixels().zip(y.pixels()).filter(|(x, y)| x != y).count();
+    let (a, b) = (faint(&plain, &under), faint(&under, &open));
+    r.check(
+        a > 1000 && b > 1000,
+        format!("the clock lights up: {a} dots under the pointer, {b} more once open"),
+    );
+    save(&[plain, under, open], &r.out.join("Bar-clock.png"));
+    r.reset();
+    r.run(400);
+    // The accent colour, and the dot that tells of a new version.
+    let manual = |c: &mut Config| {
+        c.accent = config::Accent::Manual;
+        c.notes.calendar = true;
+    };
+    for on in [Control, Center] {
+        r.vary(
+            on,
+            "accent color",
+            manual,
+            set!(accent_rgb = [[230, 40, 40], [40, 190, 60]]),
+        );
+    }
+    r.reset();
+    crate::update::pretend(None);
+    r.show(Menu);
+    r.run(400);
+    let without = r.shot(r.window(Menu));
+    crate::update::pretend(Some("9.9.9"));
+    r.show(Menu);
+    r.run(700);
+    let with = r.shot(r.window(Menu));
+    r.check(differ(&without, &with) > 25, "a new version puts a dot in the menu");
+    save(&[without, with], &r.out.join("Menu-update.png"));
+    crate::update::pretend(None);
+    // White text over a bright wallpaper.
+    let s = r.app.shared.snap.screen;
+    r.send(Event::Wallpaper(
+        s,
+        Arc::new(RgbaImage::from_pixel(
+            (s.2 - s.0) as u32,
+            (s.3 - s.1) as u32,
+            image::Rgba([240, 240, 240, 0]),
+        )),
+    ));
+    r.run(300);
+    r.vary(
+        Control,
+        "darken bright wallpapers",
+        |c| c.glass.backdrop = Backdrop::Wallpaper,
+        set!(glass.darken = [0.0, 0.5, 0.75, 1.0]),
+    );
+    r.wallpaper();
+    r.run(200);
     r.vary(Control, "size", none, set!(control.size = [0.7, 1.0, 1.6]));
     r.vary(
         Control,
@@ -1298,9 +2299,84 @@ fn looks_panels(r: &mut Rig) {
     r.vary(Switch, "size", none, set!(switch.size = [0.6, 1.0, 1.6]));
     r.vary(Switch, "theme", none, set!(theme = [Theme::Light, Theme::Dark]));
     r.vary(Peek, "size", none, set!(dock.peek_size = [0.6, 1.0, 1.8]));
+    // An app whose last window closes while the pointer rests on its icon has nothing to preview.
+    r.reset();
+    r.app.shared.cfg.dock.peek_delay = 0.0;
+    for _ in 0..3 {
+        let (u, sh) = r.ui();
+        let icon = Some(("just closed".to_string(), 900, 1000));
+        u.peek.tick(&u.gpu, sh, 0.016, icon, (900, 1010), false);
+    }
+    let open = r.look().peek.float.open;
+    r.check(!open, "previews of an app without windows");
 }
 
-/// The Windows key's menu, by keyboard and mouse.
+/// The way out of a full-screen app: the Windows key brings out the menu bar and the dock, and sends them back.
+fn windows_key(r: &mut Rig) {
+    let there = |r: &Rig| {
+        let u = r.look();
+        [
+            u.bar.look().1 && u.bar.look().0 < 0.1,
+            u.dock.look().2 && !u.dock.unseen(&r.app.shared),
+        ]
+    };
+    for round in 0..2 {
+        r.check(
+            there(r) == [false; 2],
+            format!("{round}: hidden by the full-screen app"),
+        );
+        r.app.summon();
+        r.run(1200);
+        r.check(
+            there(r) == [true; 2],
+            format!("{round}: the Windows key brings both out: {:?}", there(r)),
+        );
+        // They stay, and what opens from them works.
+        r.run(1500);
+        r.check(there(r) == [true; 2], format!("{round}: they stay out: {:?}", there(r)));
+        r.show(On::Control);
+        r.run(300);
+        r.check(
+            r.look().control.open,
+            format!("{round}: Control Center opens over a full-screen app"),
+        );
+        r.app.close_all();
+        // The search is a way out, even where it isn't to open over full-screen apps by itself.
+        let old = std::mem::replace(&mut r.app.shared.cfg.search.fullscreen, false);
+        r.check(r.app.search_may(), format!("{round}: the search has no shortcut"));
+        r.app.show_search();
+        r.run(300);
+        r.check(
+            r.look().search.open,
+            format!("{round}: the search doesn't open after the Windows key"),
+        );
+        r.ui().0.search.close();
+        r.run(300);
+        r.check(
+            there(r) == [true; 2],
+            format!("{round}: the bar and the dock went with the search"),
+        );
+        r.app.summon();
+        r.run(50);
+        let sliding = r.look().bar.look();
+        r.check(
+            sliding.1 && sliding.0 > 0.0,
+            format!("{round}: the menu bar slides away: {sliding:?}"),
+        );
+        r.run(900);
+        r.check(
+            there(r) == [false; 2],
+            format!("{round}: the next press hides both: {:?}", there(r)),
+        );
+        r.check(
+            !r.app.search_may(),
+            format!("{round}: the search keeps the game's keys"),
+        );
+        r.app.shared.cfg.search.fullscreen = old;
+    }
+}
+
+/// The search and its list of apps, by keyboard and mouse.
 fn start_menu(r: &mut Rig) {
     r.reset();
     r.show(On::Start);
@@ -1329,17 +2405,18 @@ fn start_menu(r: &mut Rig) {
     let again = r.shot(r.window(On::Start));
     r.check(differ(&again, &typed) > 500, "Start doesn't show the apps again");
     // Pressed again it leaves.
-    let press = |r: &mut Rig, start| {
+    let press = |r: &mut Rig| {
         let (u, sh) = r.ui();
-        u.search.toggle(&u.gpu, sh, start);
+        u.search.elsewhere();
+        u.search.toggle(&u.gpu, sh);
     };
-    press(r, true);
+    press(r);
     r.check(!r.look().search.open, "a second press doesn't close Start");
     r.run(300);
     // The same key again and again, however quickly.
     for open in [true, false, true, false] {
         r.ui().0.search.elsewhere();
-        press(r, false);
+        press(r);
         r.run(50);
         r.check(
             r.look().search.open == open,
@@ -1347,17 +2424,100 @@ fn start_menu(r: &mut Rig) {
         );
     }
     r.run(300);
-    // Over an open search only the list comes, and the field with its text stays where it is.
-    press(r, false);
+    // The right button opens a menu with what Windows offers for the app, over the results and over the list.
+    let labels = |r: &Rig| -> Vec<String> {
+        r.look()
+            .popup
+            .entries
+            .iter()
+            .filter_map(|e| match e {
+                Entry::Item { label, .. } => Some(label.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    for (what, admin, file) in [("calc", false, false), ("notepad", true, true), ("", false, false)] {
+        r.show(if what.is_empty() { On::Start } else { On::Search });
+        r.ui().0.search.write(what);
+        r.run(400);
+        let at = r.look().search.row(0);
+        r.ui().0.search.tap_right(at);
+        let came = r
+            .until(3.0, |m| {
+                m.ui.as_ref().is_some_and(|u| u.popup.owner == Some(Owner::Search))
+            })
+            .is_some();
+        r.run(300);
+        let has = labels(r);
+        let there = |l: &str| has.iter().any(|h| h == l);
+        // Its picture of what is behind it has the search in it, not only the wallpaper.
+        let under = r.app.shared.worker.wanted(Glass::Side);
+        let search = r.look().search.hwnd;
+        r.check(
+            matches!(&under, Live::Windows(_, w) if w.last().is_some_and(|p| p.0 == search)),
+            "the search behind its menu",
+        );
+        r.check(
+            came && r.look().search.open && there("Open") && (there("Keep in Dock") || there("Remove from Dock")),
+            format!("the menu of an app in the search, for {what:?}: {has:?}"),
+        );
+        if !what.is_empty() {
+            r.check(
+                there("Run as administrator") == admin && there("Show in File Explorer") == file,
+                format!("the menu of {what:?} has what fits: {has:?}"),
+            );
+            let menu = r.shot(r.window(On::Menu));
+            save(&[menu], &r.out.join(format!("Search-menu-{what}.png")));
+        }
+        // It doesn't outlive the search.
+        r.ui().0.search.close();
+        r.run(400);
+        r.check(r.look().popup.owner.is_none(), "the menu goes with the search");
+    }
+    r.reset();
+    r.run(300);
+    // The list grows out of the button below the empty search, and the field stays where it is.
+    r.app.shared.cfg.search.apps = false;
+    press(r);
+    r.run(600);
+    let (none, plain) = (r.shot(r.window(On::Search)), {
+        let (u, sh) = r.ui();
+        u.search.button(sh)
+    });
+    r.check(plain.is_none(), "the button shows though it is switched off");
+    press(r);
+    r.run(400);
+    r.app.shared.cfg.search.apps = true;
+    press(r);
     r.run(1000);
+    let shown = r.shot(r.window(On::Search));
+    r.check(differ(&none, &shown) > 200, "no button below the empty search");
+    save(&[none, shown], &r.out.join("Search-button.png"));
+    // It is only there while nothing is typed.
+    r.ui().0.search.write("calc");
+    r.run(300);
+    let typing = {
+        let (u, sh) = r.ui();
+        u.search.button(sh)
+    };
+    r.check(typing.is_none(), "the button stays while one types");
+    r.ui().0.search.write("");
+    r.run(600);
     let place = r.look().search.place();
     let alone = r.shot(r.window(On::Search));
     let field = |i: &RgbaImage| image::imageops::crop_imm(i, 0, 0, i.width(), i.height() / 8).to_image();
-    press(r, true);
-    r.run(16);
-    let part = r.look().search.unfolded();
-    r.check(part > 0.0 && part < 1.0, format!("the list unfolds, but is at {part}"));
+    let at = {
+        let (u, sh) = r.ui();
+        u.search.button(sh)
+    };
+    let Some(at) = at else {
+        return r.check(false, "the button is back after the text is gone");
+    };
+    r.ui().0.search.tap(at);
+    r.run(100);
+    r.check(r.look().search.start, "a click on the button doesn't open the list");
     r.run(700);
+    r.check(r.look().search.unfolded() == 1.0, "the list doesn't unfold all the way");
     let both = r.shot(r.window(On::Start));
     r.check(
         r.look().search.start && place == r.look().search.place() && r.look().search.unfolded() == 1.0,
@@ -1377,32 +2537,40 @@ fn start_menu(r: &mut Rig) {
     );
     r.ui().0.search.write("calc");
     r.run(300);
-    press(r, false);
-    r.run(500);
     let found = r.look().search.found();
     r.check(
-        r.look().search.open && !r.look().search.start && r.look().search.unfolded() == 0.0,
-        "Start didn't turn into the search",
-    );
-    r.check(
         found.first().is_some_and(|f| f.contains("Calculator")),
-        format!("what was typed is lost: {found:?}"),
+        format!("the open list finds {found:?}"),
     );
-    press(r, true);
-    r.run(300);
-    press(r, true);
+    // Either key closes it, however it was opened, and the next time the list is folded again.
+    press(r);
+    r.check(!r.look().search.open, "a second press doesn't close the open list");
+    r.run(400);
+    press(r);
+    r.run(200);
     r.check(
-        !r.look().search.open,
-        "the second press doesn't close Start over the search",
+        r.look().search.open && !r.look().search.start && r.look().search.unfolded() == 0.0,
+        "the list is still open the next time",
     );
+    // By keyboard, step by step.
+    r.ui().0.search.unfold();
+    r.run(16);
+    let part = r.look().search.unfolded();
+    r.check(part > 0.0 && part < 1.0, format!("the list unfolds, but is at {part}"));
+    r.run(300);
+    press(r);
+    r.check(!r.look().search.open, "a press doesn't close the list on its way");
     // Both fade out, and nothing is left afterwards.
     for start in [true, false] {
         r.run(400);
-        press(r, start);
+        press(r);
+        if start {
+            r.ui().0.search.unfold();
+        }
         r.run(600);
         let strong = |i: &RgbaImage| i.pixels().map(|p| p.0[3] as u64).sum::<u64>();
         let before = strong(&r.shot(r.window(On::Start)));
-        press(r, start);
+        press(r);
         let (mut last, mut steps, since) = (before, 0, Instant::now());
         for _ in 0..40 {
             r.run(16);
@@ -1426,11 +2594,11 @@ fn start_menu(r: &mut Rig) {
         );
     }
     // Opened again in the middle of it, it is all there.
-    press(r, true);
+    press(r);
     r.run(500);
-    press(r, true);
+    press(r);
     r.run(50);
-    press(r, true);
+    press(r);
     r.run(600);
     r.check(
         r.look().search.open && !r.look().search.fading(),
@@ -1448,6 +2616,22 @@ fn center(r: &mut Rig) {
         u.notes.fill(sh, notes::sample());
     }
     r.run(500);
+    // Its title lies on the wallpaper itself, which may be white.
+    let all = r.shot(r.window(On::Center));
+    let _ = all.save(r.out.join("center.png"));
+    let (t, k) = (notes::Center::title(), r.look().notes.float.scale);
+    let px = |v: f32| (v * k) as u32;
+    let title = image::imageops::crop_imm(&all, px(t.left()), px(t.top()), px(t.width()), px(t.height())).to_image();
+    let _ = title.save(r.out.join("center title.png"));
+    let dark = title
+        .pixels()
+        .filter(|p| p.0[1] as u32 + 255 - (p.0[3] as u32) < 215)
+        .count();
+    println!("the title of the notification center over white: {dark} dark dots");
+    r.check(
+        dark > 400,
+        format!("its title can't be read over white ({dark} dark dots)"),
+    );
     let left = r.ui().0.notes.clear(false);
     r.run(800);
     r.check(
@@ -1488,6 +2672,73 @@ fn center(r: &mut Rig) {
         steps >= 4 && !r.look().notes.float.fading() && last < before / 2,
         format!("the notification center fades from {before} to {last} in {steps} steps"),
     );
+    // All others go the same way.
+    for on in [On::Menu, On::Control, On::Peek] {
+        let fading = |r: &mut Rig| {
+            let u = r.look();
+            match on {
+                On::Menu => u.popup.fading(),
+                On::Control => u.control.fading(),
+                _ => u.peek.float.fading(),
+            }
+        };
+        r.reset();
+        r.run(400);
+        r.show(on);
+        r.run(400);
+        let open = match on {
+            On::Menu => r.look().popup.owner.is_some(),
+            On::Control => r.look().control.open,
+            _ => r.look().peek.float.open,
+        };
+        r.check(
+            open,
+            format!("{on:?} is open before it fades, the dock is {:?}", r.look().dock.look()),
+        );
+        let before = strong(&r.shot(r.window(on)));
+        *POINTER.lock().unwrap() = (-9000, -9000);
+        let (u, sh) = r.ui();
+        match on {
+            On::Menu => u.popup.close(),
+            On::Control => u.control.close(sh),
+            // It goes by itself once the pointer has left.
+            _ => {
+                r.until(2.0, |m| m.ui.as_ref().unwrap().peek.float.fading());
+            }
+        }
+        let (mut last, mut steps, mut sheet) = (before, 0, vec![r.shot(r.window(on))]);
+        for _ in 0..40 {
+            r.run(16);
+            if !fading(r) {
+                break;
+            }
+            let shot = r.shot(r.window(on));
+            let now = strong(&shot);
+            sheet.push(shot);
+            r.check(
+                now <= last + before / 50,
+                format!("{on:?} fading out went from {last} to {now}"),
+            );
+            (last, steps) = (now, steps + 1);
+        }
+        save(&sheet, &r.out.join(format!("{on:?}-fades.png")));
+        let still = !fading(r);
+        r.check(
+            steps >= 4 && still && last < before / 2,
+            format!("{on:?} fades from {before} to {last} in {steps} steps"),
+        );
+        // Opened again in the middle of it, it is all there.
+        r.show(on);
+        r.run(400);
+        let again = strong(&r.shot(r.window(on)));
+        let whole = !fading(r);
+        r.check(
+            whole && again > before / 10 * 9,
+            format!("{on:?} opened again: {again} of {before}"),
+        );
+    }
+    r.reset();
+    r.run(400);
     // Opened again in the middle of it, it is all there.
     r.show(On::Center);
     r.run(500);
@@ -1498,6 +2749,118 @@ fn center(r: &mut Rig) {
     );
     r.ui().0.notes.close();
     r.run(300);
+}
+/// Clicks on the clock open what the settings say, with either button.
+fn the_clock(r: &mut Rig) {
+    use config::ClockClick::*;
+    let bar = r.look().bar.hwnd;
+    let at = r
+        .ui()
+        .0
+        .bar
+        .things()
+        .iter()
+        .find(|t| t.0 == "clock")
+        .map(|t| (t.1, t.2));
+    let at = at.expect("the bar has a clock");
+    for (left, right) in [(Notes, Calendar), (Calendar, Notes), (Nothing, Nothing)] {
+        let n = &mut r.app.shared.cfg.notes;
+        (n.clock_left, n.clock_right) = (left, right);
+        r.run(60);
+        for (button, opens) in [("left", left), ("right", right)] {
+            // The second click closes it again.
+            for again in [false, true] {
+                if button == "left" {
+                    r.click(bar, at);
+                } else {
+                    r.right_click(bar, at);
+                }
+                r.run(400);
+                let (open, only) = (r.look().notes.float.open, r.look().notes.only_days());
+                let want = opens != Nothing && !again;
+                r.check(
+                    open == want && (!open || only == (opens == Calendar)),
+                    format!("a {button} click on the clock for {opens:?}, again {again}: open {open}, calendar {only}"),
+                );
+                if open && only {
+                    let now = r.shot(r.window(On::Center));
+                    save(&[now], &r.out.join("Calendar.png"));
+                }
+            }
+        }
+        // One takes the other's place.
+        if left != right {
+            r.click(bar, at);
+            r.run(60);
+            r.right_click(bar, at);
+            r.run(400);
+            let (open, only) = (r.look().notes.float.open, r.look().notes.only_days());
+            r.check(
+                open && only == (right == Calendar),
+                "the other button changes what is open",
+            );
+            r.ui().0.notes.close();
+            r.run(400);
+        }
+    }
+    let n = &mut r.app.shared.cfg.notes;
+    (n.clock_left, n.clock_right) = (Notes, Calendar);
+    r.run(60);
+}
+
+/// The other windows are offered for the free half.
+fn beside(r: &mut Rig) {
+    use keys::Switch::*;
+    use tile::Spot;
+    r.reset();
+    let at = Spot::Right.place((5, 30, 1915, 1020), 5);
+    let middle = ((at.0 + at.2) / 2, (at.1 + at.3) / 2);
+    let offer = |r: &mut Rig| {
+        let (u, sh) = r.ui();
+        u.switch.beside(sh, 900_001, Spot::Left, Some((Spot::Right, at)));
+        r.run(700);
+    };
+    offer(r);
+    let f = &r.look().switch.float;
+    let (open, pane, h) = (f.open, f.on_screen(f.pane()), f.hwnd);
+    let inside = pane.0 >= at.0 && pane.1 >= at.1 && pane.2 <= at.2 && pane.3 <= at.3;
+    r.check(
+        open && inside,
+        format!("what goes beside: open {open}, {pane:?} in {at:?}"),
+    );
+    save(&[r.shot(h)], &r.out.join("Beside.png"));
+    let (all, pick) = r.look().switch.list();
+    r.check(
+        all == [900_002, 900_003] && pick == 0,
+        format!("offered beside it: {all:?}, at {pick}"),
+    );
+    let key = |r: &mut Rig, k| {
+        let (u, sh) = r.ui();
+        u.switch.key(sh, k)
+    };
+    key(r, Step(1));
+    let to = key(r, Go);
+    r.check(
+        to == Some(Act::Beside(900_003, Spot::Right, middle)),
+        format!("the second one goes beside it: {to:?}"),
+    );
+    offer(r);
+    key(r, Cancel);
+    r.run(60);
+    let left = r.look().switch.on || r.look().switch.float.open;
+    r.check(!left, "Esc leaves the offer open");
+    // Alt + Tab is just as before afterwards.
+    key(r, Step(1));
+    let to = key(r, Go);
+    r.check(
+        to == Some(Act::Activate(900_002)),
+        format!("Alt + Tab after that: {to:?}"),
+    );
+    r.app.shared.cfg.beside = false;
+    offer(r);
+    let on = r.look().switch.on;
+    r.check(!on, "windows are offered although that is off");
+    r.reset();
 }
 /// Alt + Tab.
 fn switcher(r: &mut Rig) {
@@ -1634,7 +2997,9 @@ fn behaviour(r: &mut Rig) {
     // Shown, hidden, and what is copied off the screen for it meanwhile.
     r.reset();
     r.show(On::Dock);
-    let live = |r: &Rig| [Glass::Dock(0), Glass::Bar(0)].map(|g| r.app.shared.worker.wanted(g) != Live::Off);
+    let live = |r: &Rig| {
+        [Glass::Dock(0), Glass::Bar(0)].map(|g| !matches!(r.app.shared.worker.wanted(g), Live::Off | Live::Glance(_)))
+    };
     r.check(
         live(r) == [true, false],
         format!("live glass in the dock only, got {:?}", live(r)),
@@ -1668,6 +3033,189 @@ fn behaviour(r: &mut Rig) {
                 "{name}: copies the screen for dock and bar: {:?}, not {want:?}",
                 live(r)
             ),
+        );
+    }
+    // Without glass the bar only glances at the wallpaper, and only if that makes a difference.
+    let cases: [(&str, fn(&mut Config), bool); 4] = [
+        ("light text", |c| c.bar.text = TextColor::Light, true),
+        (
+            "light text without the darker top",
+            |c| (c.bar.text, c.bar.shade) = (TextColor::Light, 0.0),
+            false,
+        ),
+        ("dark text", |c| c.bar.text = TextColor::Dark, false),
+        ("no bar", |c| c.bar.enabled = false, false),
+    ];
+    for (name, f, want) in cases {
+        r.reset();
+        r.app.shared.cfg.bar.surface = Surface::Clear;
+        f(&mut r.app.shared.cfg);
+        r.run(150);
+        let now = matches!(r.app.shared.worker.wanted(Glass::Bar(0)), Live::Glance(_));
+        r.check(now == want, format!("{name}: glances at the wallpaper: {now}"));
+    }
+    // While the darker top gets pictures the bar needs none of its own to know how bright it is.
+    r.reset();
+    (r.app.shared.cfg.bar.surface, r.app.shared.cfg.bar.text) = (Surface::Clear, TextColor::Light);
+    let (at, bar) = (r.look().bar.strip(), r.look().bar.rect);
+    for (v, dark) in [(250u8, true), (20, false)] {
+        for _ in 0..2 {
+            r.send(Event::Live(
+                Glass::Top(0),
+                Some(vec![v; (at.2 * at.3 * 4) as usize]),
+                at,
+            ));
+            r.run(900);
+        }
+        let of = |r: &Rig, g| r.app.shared.worker.wanted(g);
+        let (top, own) = (of(r, Glass::Top(0)), of(r, Glass::Bar(0)));
+        r.check(
+            matches!(top, Live::Wallpaper(_)) == dark && matches!(own, Live::Glance(_)) != dark,
+            format!("{v}: the darker top is followed and the bar isn't: {dark}"),
+        );
+        if dark {
+            r.send(Event::Live(
+                Glass::Bar(0),
+                Some(vec![v; (bar.2 * bar.3 * 4) as usize]),
+                bar,
+            ));
+        }
+    }
+    // Over any window, and any app that has the whole screen, the top is the same as on the wallpaper.
+    for full in [false, true] {
+        r.reset();
+        (r.app.shared.cfg.bar.surface, r.app.shared.cfg.bar.text) = (Surface::Clear, TextColor::Light);
+        r.app.shared.cfg.bar.hide = config::Hide::Covered;
+        let mut s = r.snap.clone();
+        s.windows[0].frame = Some((0, 0, 1920, 1080));
+        s.fullscreen = full;
+        r.send(Event::Snapshot(s));
+        r.run(700);
+        r.app.summon();
+        if full {
+            // Not before there is a picture of the app: a copy of the screen may still show the desktop.
+            r.run(100);
+            let away = |r: &Rig| (r.look().bar.look().0, r.look().dock.look().0);
+            r.check(
+                away(r) == (1.0, 1.0),
+                format!("out before the app's picture is there: {:?}", away(r)),
+            );
+            let at = r.look().bar.strip();
+            let px = vec![250; (at.2 * at.3 * 4) as usize];
+            r.send(Event::Live(Glass::Top(0), Some(px), at));
+            r.run(50);
+            r.check(
+                away(r).0 < 1.0,
+                format!("still away with the picture there: {:?}", away(r)),
+            );
+        }
+        r.run(700);
+        let (at, bar) = (r.look().bar.strip(), r.look().bar.rect);
+        // As far down as on the wallpaper over a game, so that nobody sees where it ends.
+        let high = if full {
+            (bar.3 as f32 * crate::fade::REACH) as i32
+        } else {
+            bar.3
+        };
+        r.check(
+            at == (bar.0, bar.1, bar.2, high),
+            format!("full {full}: the darker top is at {at:?}"),
+        );
+        for v in [250u8, 20] {
+            for _ in 0..2 {
+                let px = vec![v; (at.2 * at.3 * 4) as usize];
+                r.send(Event::Live(Glass::Top(0), Some(px), at));
+                r.run(900);
+            }
+            let top = r.app.shared.worker.wanted(Glass::Top(0));
+            r.check(
+                matches!(top, Live::Windows(..)),
+                format!("full {full}, {v}: the top isn't a picture of the app: {top:?}"),
+            );
+            let fade = r.look().bar.fade.window();
+            let shown = win::is_shown(fade);
+            r.check(shown == (v == 250), format!("full {full}, {v}: a darker top: {shown}"));
+            if shown {
+                let p = r.shot(fade).get_pixel(1, 1).0;
+                r.check(
+                    p[3] == 255 && p[1] < 205,
+                    format!("full {full}: the darker top is {p:?}"),
+                );
+            }
+            let p = r.shot(r.window(On::Bar)).get_pixel(1, 1).0;
+            r.check(
+                p[3] == 0,
+                format!("full {full}, {v}: the bar has a ground of its own: {p:?}"),
+            );
+        }
+        r.app.shared.pinned = false;
+        r.send(Event::Snapshot(r.snap.clone()));
+        r.run(700);
+    }
+    // A window that reaches into a bar that always stays changes nothing about it.
+    r.reset();
+    (r.app.shared.cfg.bar.surface, r.app.shared.cfg.bar.text) = (Surface::Clear, TextColor::Light);
+    r.app.shared.cfg.bar.hide = config::Hide::Never;
+    r.run(300);
+    let before = r.look().bar.strip();
+    let mut s = r.snap.clone();
+    s.windows[0].frame = Some((300, 10, 1500, 800));
+    r.send(Event::Snapshot(s));
+    r.run(300);
+    let (now, top) = (r.look().bar.strip(), r.app.shared.worker.wanted(Glass::Top(0)));
+    r.check(
+        now == before && !matches!(top, Live::Windows(..)),
+        format!("a window in the bar: the darker top was at {before:?} and is at {now:?}, {top:?}"),
+    );
+    // A game behind the window in front: the dark top is that of the game, and only of that.
+    let mut s = r.snap.clone();
+    let mut game = s.windows[0].clone();
+    (game.hwnd, game.z, game.frame) = (900_077, 90, Some(s.screen));
+    s.windows[0].frame = Some((300, 60, 1500, 800));
+    s.windows.push(game);
+    r.send(Event::Snapshot(s));
+    r.run(300);
+    let (at, bar) = (r.look().bar.strip(), r.look().bar.rect);
+    let top = r.app.shared.worker.wanted(Glass::Top(0));
+    r.check(
+        at.3 == (bar.3 as f32 * crate::fade::REACH) as i32
+            && matches!(&top, Live::Windows(_, w) if w.iter().map(|w| w.0).eq([900_077])),
+        format!("a game behind a window: the darker top is at {at:?} and shows {top:?}"),
+    );
+    let px = vec![250; (at.2 * at.3 * 4) as usize];
+    r.send(Event::Live(Glass::Top(0), Some(px), at));
+    r.run(900);
+    let shown = win::is_shown(r.look().bar.fade.window());
+    r.check(
+        shown && r.look().bar.look().0 == 0.0,
+        format!("a game behind a window: a darker top: {shown}"),
+    );
+    r.send(Event::Snapshot(r.snap.clone()));
+    // A moving wallpaper that changes darkens the top by itself; its still picture comes late.
+    r.reset();
+    (r.app.shared.cfg.bar.surface, r.app.shared.cfg.bar.text) = (Surface::Clear, TextColor::Light);
+    r.run(150);
+    for (v, want) in [(250u8, 1.0), (20, 0.0), (250, 1.0)] {
+        let (u, sh) = r.ui();
+        let at = u.bar.rect;
+        let before = u.bar.dimmed();
+        u.bar.live(&u.gpu, sh, Some(&vec![v; (at.2 * at.3 * 4) as usize]), at);
+        r.check(
+            r.look().bar.dimmed() == before,
+            format!("wallpaper of {v}: the top jumps"),
+        );
+        r.run(900);
+        let now = r.look().bar.dimmed();
+        r.check(
+            now == want,
+            format!("wallpaper of {v}: the top is {now} dark, not {want}"),
+        );
+        r.wallpaper();
+        r.run(300);
+        let now = r.look().bar.dimmed();
+        r.check(
+            now == want,
+            format!("wallpaper of {v}: a late still picture makes it {now}"),
         );
     }
     r.reset();
@@ -1718,7 +3266,8 @@ fn behaviour(r: &mut Rig) {
         u.popup.close();
         u.side.close();
         u.popups.close();
-        r.run(60);
+        // They fade out over what is behind them.
+        r.run(400);
         r.check(
             [Glass::Popup, Glass::Side, Glass::Notes]
                 .iter()
@@ -1739,18 +3288,11 @@ fn behaviour(r: &mut Rig) {
     for may in [false, true] {
         r.app.shared.cfg.search.fullscreen = may;
         r.run(30);
-        r.app.show_search(false);
+        r.app.show_search();
         r.run(100);
         r.check(
             r.look().search.open == may,
             format!("search over full-screen apps, allowed: {may}"),
-        );
-        r.ui().0.search.close();
-        r.app.show_search(true);
-        r.run(60);
-        r.check(
-            r.look().search.open,
-            "the Start menu doesn't open over a full-screen app",
         );
         r.ui().0.search.close();
         r.run(260);
@@ -1767,8 +3309,48 @@ fn behaviour(r: &mut Rig) {
         r.ui().0.popups.close();
         r.run(260);
     }
+    windows_key(r);
+    let quiet = |r: &Rig| r.app.shared.quiet;
+    r.check(quiet(r), "a full-screen app: do not disturb stays off");
+    r.app.shared.cfg.notes.quiet = false;
+    r.run(60);
+    r.check(!quiet(r), "do not disturb goes on although it is switched off");
+    r.app.shared.cfg.notes.quiet = true;
     r.send(Event::Snapshot(r.snap.clone()));
     r.run(100);
+    r.check(!quiet(r), "do not disturb stays on without a full-screen app");
+    // One on another monitor counts as well, and our own popups keep quiet with it.
+    let mut other = r.snap.clone();
+    other.full = vec![(1920, 0, 3840, 1080)];
+    r.send(Event::Snapshot(other));
+    r.run(100);
+    for may in [true, false] {
+        r.app.shared.cfg.notes.fullscreen = may;
+        let (u, sh) = r.ui();
+        u.popups.add(&u.gpu, sh, notes::sample());
+        r.run(100);
+        let showing = r.look().popups.showing();
+        r.check(
+            quiet(r) && (showing > 0) == may,
+            format!("popups with a full-screen app on another monitor, allowed {may}: {showing}"),
+        );
+        r.ui().0.popups.close();
+        r.run(260);
+    }
+    r.send(Event::Snapshot(r.snap.clone()));
+    r.run(300);
+    // Win + N opens and closes ours.
+    for open in [true, false] {
+        r.send(Event::Center);
+        r.run(400);
+        r.check(r.look().notes.float.open == open, format!("Win + N: open {open}"));
+    }
+    the_clock(r);
+    r.app.summon();
+    r.check(
+        !r.app.shared.pinned,
+        "the Windows key does something though nothing is hidden",
+    );
 
     // Hiding, and how fast.
     let mut over = r.snap.clone();
@@ -1956,10 +3538,10 @@ fn behaviour(r: &mut Rig) {
         r.app.shared.cfg.control.dim = dim;
         r.app.shared.cfg.control.items = vec![config::Control::Brightness, config::Control::Dim];
         r.show(On::Control);
-        r.send(Event::Controls(crate::system::State {
+        r.send(Event::Controls(Box::new(crate::system::State {
             brightness: Some(0.8),
             ..Default::default()
-        }));
+        })));
         r.run(30);
         let at = r.look().control.spots()[1].1;
         let tap = |r: &mut Rig| {
@@ -1975,8 +3557,10 @@ fn behaviour(r: &mut Rig) {
         );
     }
 
+    every_display(r);
     start_menu(r);
     switcher(r);
+    beside(r);
     center(r);
 
     // The search.
@@ -1998,6 +3582,37 @@ fn behaviour(r: &mut Rig) {
         let v = ask(r, t);
         r.check(v.iter().any(|x| x.contains(want)), format!("searching {t} finds {v:?}"));
     }
+    // Apps on top, five at most, and one in the dock is found by any word of its name.
+    let some = [
+        "Claude",
+        "ChatGPT",
+        "Corestrap",
+        "Click to Do",
+        "CLIP STUDIO",
+        "Google Chrome",
+    ];
+    let (apps, base) = (r.app.shared.apps.clone(), r.app.shared.cfg.pins.clone());
+    r.app.shared.apps.extend(some.map(|n| win::App {
+        id: n.into(),
+        name: n.into(),
+        target: String::new(),
+    }));
+    r.app.shared.cfg.pins = Some(vec![config::Pin {
+        id: "Google Chrome".into(),
+        name: "Google Chrome".into(),
+    }]);
+    let v = ask(r, "c");
+    let first = v.iter().take_while(|x| x.starts_with("App: ")).count();
+    r.check(
+        first == 5
+            && v[..5].iter().any(|x| x.contains("Google Chrome"))
+            && !v[5..].iter().any(|x| x.starts_with("App: ")),
+        format!("searching c finds {v:?}"),
+    );
+    println!("searching c finds {v:?}");
+    r.run(400);
+    let _ = r.shot(r.window(On::Search)).save(r.out.join("search c.png"));
+    (r.app.shared.apps, r.app.shared.cfg.pins) = (apps, base);
     let v = ask(r, "");
     r.check(v.is_empty(), format!("searching nothing finds {v:?}"));
     for t in [
@@ -2056,12 +3671,15 @@ fn settings_window(r: &mut Rig) {
     );
     (full.monitors.bar_hide, full.monitors.dock_hide) = (Hide::Always, Hide::Always);
     (full.dock.paint.own, full.bar.paint.own, full.bar.logo) = (true, true, Some("a.png".into()));
-    full.dock.labels = true;
+    (full.dock.labels, full.bar.battery) = (true, true);
+    full.accent = config::Accent::Manual;
+    full.bar.text = config::TextColor::Light;
     full.bar.tray_look = config::TrayLook::Tint;
     let mut acrylic = full.clone();
     (acrylic.dock.surface, acrylic.bar.surface) = (Surface::Acrylic, Surface::Acrylic);
     let mut tinted = full.clone();
     (tinted.dock.surface, tinted.bar.surface) = (Surface::Tinted, Surface::Opaque);
+    tinted.dock.look = Look::MonoTinted;
     let all = [
         ("defaults", r.base.clone()),
         ("all rows", full),

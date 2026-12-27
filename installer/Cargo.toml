@@ -2,7 +2,7 @@
 name = "maclarp-setup"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish = false
 description = "Installs and removes mac larp for one user, without administrator rights"
 default-run = "maclarp-setup"

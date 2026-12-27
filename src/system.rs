@@ -1,23 +1,25 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! What the Control Center switches and shows: radios, brightness, sound, media, notifications.
 //! Everything runs on one background thread, because Windows can take its time with any of it.
+use crate::bright::Screen;
 use crate::win;
 use crate::worker::Event;
 use egui::ColorImage;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant, SystemTime};
 use windows::Devices::Radios::{Radio, RadioKind, RadioState};
+use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session, GlobalSystemMediaTransportControlsSessionManager as Sessions,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Playback,
 };
-use windows::Media::MediaPlaybackAutoRepeatMode as RepeatMode;
+use windows::Media::{MediaPlaybackAutoRepeatMode as RepeatMode, MediaPlaybackType};
 use windows::Networking::Connectivity::{NetworkConnectivityLevel, NetworkInformation};
 use windows::Storage::Streams::DataReader;
-use windows::Win32::Devices::Display::*;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::*;
@@ -36,6 +38,8 @@ pub struct State {
     /// Do not disturb.
     pub focus: Option<bool>,
     pub brightness: Option<f32>,
+    /// That of the other displays, by what Windows knows them by.
+    pub others: HashMap<String, f32>,
     /// The brightness from before the display was dimmed.
     pub dim: Option<f32>,
     pub volume: Option<(f32, bool)>,
@@ -43,8 +47,12 @@ pub struct State {
     pub mic: Option<bool>,
     pub awake: bool,
     pub media: Option<Media>,
-    /// The player picked by hand; None follows Windows.
+    /// The player picked by hand.
     pub player: Option<String>,
+    /// The player of the app in front, or of the last one that had any; None follows Windows.
+    pub auto: Option<String>,
+    /// The app in front, by its id.
+    pub front: String,
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Repeat {
@@ -54,8 +62,13 @@ pub enum Repeat {
 }
 #[derive(Clone, PartialEq)]
 pub struct Media {
+    /// Empty when the player says nothing about it.
     pub title: String,
     pub artist: String,
+    /// A song, not a video or anything else: its artist is worth naming.
+    pub song: bool,
+    /// Its cover isn't square, as those of videos are.
+    pub wide: Option<bool>,
     pub playing: bool,
     /// Small and large cover.
     pub art: Option<[Arc<ColorImage>; 2]>,
@@ -72,10 +85,31 @@ pub struct Media {
     /// None where the player has no such thing.
     pub shuffle: Option<bool>,
     pub repeat: Option<Repeat>,
-    /// Looks at the cover left to take: players often send the new one late.
+    /// How often its cover was looked for, and what tells that one from another.
     pub looks: u8,
+    pub seen: u64,
+    pub album: String,
 }
 impl Media {
+    /// What the menu bar says of it: artist and song, or else its title, or else the name of its app.
+    pub fn line(&self, app: &str) -> String {
+        let clean = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let (title, artist) = (clean(&self.title), clean(&self.artist));
+        // YouTube calls the channels it makes for musicians that.
+        let artist = artist.strip_suffix(" - Topic").unwrap_or(&artist);
+        if title.is_empty() {
+            app.into()
+        } else if !self.song || artist.is_empty() || title.to_lowercase().contains(&artist.to_lowercase()) {
+            title
+        } else {
+            format!("{artist} – {title}")
+        }
+    }
+    /// Nothing one would see in the menu bar is different.
+    fn same(&self, o: &Self) -> bool {
+        (&self.title, &self.artist, self.song, self.playing, &self.id, &self.art)
+            == (&o.title, &o.artist, o.song, o.playing, &o.id, &o.art)
+    }
     pub fn position(&self) -> Duration {
         (self.at.0
             + if self.playing {
@@ -91,10 +125,20 @@ impl Media {
 pub enum Cmd {
     /// The Control Center opened or closed; nothing is polled while it is closed.
     Watch(bool),
+    /// The menu bar shows what is playing, so only that is looked at now and then.
+    Follow(bool),
+    /// Do not disturb for as long as an app fills a screen.
+    Quiet(bool),
+    /// The app in front, by its id: of several that play, its player counts.
+    Front(String),
     Wifi(bool),
     Bluetooth(bool),
     Focus(bool),
     Brightness(f32),
+    /// How bright are the other displays?
+    Others,
+    /// The brightness of one of them.
+    Other(String, f32),
     /// Dims the display to this, or undoes it, in so many seconds.
     Dim(Option<f32>, f32),
     Volume(f32),
@@ -109,43 +153,83 @@ pub enum Cmd {
     Shuffle(bool),
     Repeat(Repeat),
     Player(String),
+    /// Windows says that a player has something new; true if the players themselves changed.
+    Heard(bool),
+}
+
+impl Cmd {
+    /// Both set the same thing, so only the newer one counts.
+    pub fn same(&self, o: &Self) -> bool {
+        match (self, o) {
+            (Self::Other(a, _), Self::Other(b, _)) => a == b,
+            _ => std::mem::discriminant(self) == std::mem::discriminant(o),
+        }
+    }
 }
 
 pub fn start(proxy: EventLoopProxy<Event>) -> Sender<Cmd> {
     let (tx, rx) = channel();
-    std::thread::spawn(move || run(proxy, rx));
+    let me = tx.clone();
+    std::thread::spawn(move || run(proxy, rx, me));
     tx
 }
 
-fn run(proxy: EventLoopProxy<Event>, rx: Receiver<Cmd>) {
+fn run(proxy: EventLoopProxy<Event>, rx: Receiver<Cmd>, me: Sender<Cmd>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
     // After a media button, its result is looked for more often.
-    let (mut s, mut watching, mut soon) = (State::default(), false, 0);
+    let (mut s, mut watching, mut follows, mut soon) = (State::default(), false, false, 0);
     let (mut fade, mut looked): (Option<Fade>, _) = (None, Instant::now());
+    let (mut bells, mut gap): (Option<Bells>, Option<Instant>) = (None, None);
+    let mut paused = Instant::now();
     if win::AWAY == 0 {
         s.dim = before_dim();
+        // Left on by a power cut.
+        end_quiet();
     }
     loop {
         // Between two steps of a fade.
         let first = if fade.is_some() {
             rx.recv_timeout(Duration::from_millis(12))
+        } else if gap.is_some() && (watching || follows) {
+            rx.recv_timeout(Duration::from_millis(60))
         } else if watching {
             rx.recv_timeout(Duration::from_millis(if soon > 0 { 200 } else { 700 }))
+        } else if follows {
+            rx.recv_timeout(Duration::from_millis(if soon > 0 { 200 } else { 1000 }))
         } else {
             rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
         };
         if first == Err(RecvTimeoutError::Disconnected) {
             return;
         }
+        // Players tell the title, the artist and the cover one by one.
+        if matches!(first, Ok(Cmd::Heard(_))) && fade.is_none() {
+            std::thread::sleep(Duration::from_millis(25));
+        }
         let mut todo: Vec<Cmd> = first.into_iter().chain(rx.try_iter()).collect();
+        let (mut heard, mut others) = (false, false);
+        todo.retain(|c| {
+            if let Cmd::Heard(players) = c {
+                (heard, others) = (true, others | players);
+            }
+            !matches!(c, Cmd::Heard(_))
+        });
+        if heard {
+            soon = soon.max(3);
+            // The cover may be another one, too.
+            if let Some(m) = &mut s.media {
+                m.looks = 0;
+            }
+        }
+        if others {
+            bells = None;
+        }
         // A dragged slider sends many values; only the newest of each matters.
         for i in (0..todo.len()).rev() {
-            if matches!(todo[i], Cmd::Brightness(_) | Cmd::Volume(_))
-                && todo[i + 1..]
-                    .iter()
-                    .any(|c| std::mem::discriminant(c) == std::mem::discriminant(&todo[i]))
+            if matches!(todo[i], Cmd::Brightness(_) | Cmd::Other(..) | Cmd::Volume(_))
+                && todo[i + 1..].iter().any(|c| c.same(&todo[i]))
             {
                 todo.remove(i);
             }
@@ -157,7 +241,15 @@ fn run(proxy: EventLoopProxy<Event>, rx: Receiver<Cmd>) {
             continue;
         }
         looked = Instant::now();
-        let (mut fresh, only_media) = (false, todo.is_empty() && soon > 0);
+        let (mut fresh, idle) = (false, todo.is_empty());
+        // Tests say themselves what is playing.
+        let quiet = win::AWAY != 0
+            && !watching
+            && todo
+                .iter()
+                .all(|c| matches!(c, Cmd::Follow(_) | Cmd::Quiet(_) | Cmd::Front(_)));
+        let only_front = !idle && todo.iter().all(|c| matches!(c, Cmd::Front(_)));
+        let only_media = idle && soon > 0;
         soon = if soon > 0 { soon - 1 } else { 0 };
         for c in todo {
             if let Cmd::Watch(on) = c {
@@ -166,6 +258,14 @@ fn run(proxy: EventLoopProxy<Event>, rx: Receiver<Cmd>) {
                 if !on {
                     s.player = None;
                 }
+                continue;
+            }
+            if let Cmd::Front(app) = c {
+                s.front = app;
+                continue;
+            }
+            if let Cmd::Follow(on) = c {
+                follows = on;
                 continue;
             }
             if matches!(
@@ -180,6 +280,10 @@ fn run(proxy: EventLoopProxy<Event>, rx: Receiver<Cmd>) {
             ) {
                 soon = 8;
             }
+            // Paused by hand it shows at once.
+            if matches!(c, Cmd::Play(_)) {
+                paused = Instant::now();
+            }
             // Test builds only pretend, so they never change this PC.
             if win::AWAY != 0 {
                 println!("would do {c:?}");
@@ -188,15 +292,110 @@ fn run(proxy: EventLoopProxy<Event>, rx: Receiver<Cmd>) {
                 eprintln!("{c:?} failed: {e}");
             }
         }
+        let before = s.media.clone();
+        if win::AWAY == 0 {
+            if watching || follows {
+                Bells::keep(&mut bells, &me);
+            } else {
+                (bells, gap) = (None, None);
+            }
+        }
         if watching && (win::AWAY == 0 || fresh) {
+            gap = None;
             if only_media {
-                s.media = media(s.media.take(), s.player.as_deref());
+                s.look();
             } else {
                 read(&mut s, fresh && fade.is_none());
             }
+        } else if follows && !watching && win::AWAY == 0 {
+            s.look();
+            let plays = |m: &Option<Media>| m.as_ref().is_some_and(|m| m.playing);
+            if between(plays(&before), plays(&s.media), gap, paused.elapsed()) {
+                gap.get_or_insert_with(Instant::now);
+                s.media = before.clone();
+                if idle || only_front {
+                    continue;
+                }
+            } else {
+                gap = None;
+            }
+            let same = match (&before, &s.media) {
+                (Some(a), Some(b)) => a.same(b),
+                (None, None) => true,
+                _ => false,
+            };
+            if (idle || only_front) && same {
+                continue;
+            }
         }
-        if proxy.send_event(Event::Controls(s.clone())).is_err() {
+        if quiet || (only_front && !watching && !follows) {
+            continue;
+        }
+        if proxy.send_event(Event::Controls(Box::new(s.clone()))).is_err() {
             return;
+        }
+    }
+}
+
+/// Between two songs many players say for a moment that nothing plays. That would only flicker.
+fn between(was: bool, is: bool, since: Option<Instant>, by_hand: Duration) -> bool {
+    was && !is
+        && by_hand > Duration::from_millis(1500)
+        && since.is_none_or(|t| t.elapsed() < Duration::from_millis(250))
+}
+
+/// Has Windows tell when a player has a new title, starts or stops, instead of asking now and then.
+struct Bells {
+    from: Sessions,
+    all: [i64; 2],
+    each: Vec<(Session, [Option<i64>; 2])>,
+}
+impl Bells {
+    fn new(from: Sessions, to: &Sender<Cmd>) -> Result<Self> {
+        let (a, b) = (to.clone(), to.clone());
+        let mut new = Self {
+            all: [
+                from.SessionsChanged(&TypedEventHandler::new(move |_, _| {
+                    let _ = a.send(Cmd::Heard(true));
+                    Ok(())
+                }))?,
+                from.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
+                    let _ = b.send(Cmd::Heard(false));
+                    Ok(())
+                }))?,
+            ],
+            from,
+            each: vec![],
+        };
+        for p in new.from.GetSessions()? {
+            let (a, b) = (to.clone(), to.clone());
+            let title = p.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                let _ = a.send(Cmd::Heard(false));
+                Ok(())
+            }));
+            let plays = p.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
+                let _ = b.send(Cmd::Heard(false));
+                Ok(())
+            }));
+            new.each.push((p, [title.ok(), plays.ok()]));
+        }
+        Ok(new)
+    }
+    /// Makes them if there are none yet, or anew once Windows' part of it has started anew.
+    fn keep(old: &mut Option<Self>, to: &Sender<Cmd>) {
+        let Ok(m) = sessions() else { return };
+        if old.as_ref().is_none_or(|b| b.from != m) {
+            *old = Self::new(m, to).ok();
+        }
+    }
+}
+impl Drop for Bells {
+    fn drop(&mut self) {
+        let _ = self.from.RemoveSessionsChanged(self.all[0]);
+        let _ = self.from.RemoveCurrentSessionChanged(self.all[1]);
+        for (p, [title, plays]) in &self.each {
+            let _ = title.map(|t| p.RemoveMediaPropertiesChanged(t));
+            let _ = plays.map(|t| p.RemovePlaybackInfoChanged(t));
         }
     }
 }
@@ -214,7 +413,7 @@ fn keep_dim(v: Option<f32>) {
 fn before_dim() -> Option<f32> {
     let v: f32 = std::fs::read_to_string(dim_file()).ok()?.trim().parse().ok()?;
     // Turned up since then with the display's own buttons: nothing to go back to.
-    Monitors::open().filter(|m| m.now < v && v <= 1.0).map(|_| v)
+    Screen::main().filter(|m| m.now < v && v <= 1.0).map(|_| v)
 }
 static LEAVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Quitting takes the dimming back. The helper does it if we were ended or crashed.
@@ -225,7 +424,7 @@ pub fn undim() {
     // A fade still under way must not go on afterwards.
     LEAVING.store(true, std::sync::atomic::Ordering::SeqCst);
     std::thread::sleep(Duration::from_millis(30));
-    let Some(m) = Monitors::open() else { return };
+    let Some(m) = Screen::main() else { return };
     if let Some(v) = before_dim() {
         m.set(v);
     }
@@ -237,8 +436,11 @@ pub fn pretend(s: &mut State, c: &Cmd) {
     match *c {
         Cmd::Wifi(on) => s.wifi = Some(on),
         Cmd::Bluetooth(on) => s.bluetooth = Some(on),
-        Cmd::Focus(on) => s.focus = Some(on),
+        Cmd::Focus(on) | Cmd::Quiet(on) => s.focus = Some(on),
         Cmd::Brightness(v) => (s.brightness, s.dim) = (Some(v), None),
+        Cmd::Other(ref id, v) => {
+            s.others.insert(id.clone(), v);
+        }
         // Never brighter than it is.
         Cmd::Dim(Some(v), _) => {
             if s.dim.is_none()
@@ -304,7 +506,7 @@ pub fn read(s: &mut State, all: bool) {
     if all {
         s.brightness = brightness(None);
     }
-    s.media = media(s.media.take(), s.player.as_deref());
+    s.look();
 }
 
 fn apply(c: &Cmd, s: &mut State, fade: &mut Option<Fade>) -> Result<()> {
@@ -317,18 +519,36 @@ fn apply(c: &Cmd, s: &mut State, fade: &mut Option<Fade>) -> Result<()> {
         Ok(())
     };
     match *c {
-        Cmd::Watch(_) => {}
+        Cmd::Watch(_) | Cmd::Follow(_) | Cmd::Front(_) | Cmd::Heard(_) => {}
         Cmd::Wifi(on) => turn(RadioKind::WiFi, on)?,
         Cmd::Bluetooth(on) => turn(RadioKind::Bluetooth, on)?,
-        Cmd::Focus(on) => set_focus(on)?,
+        Cmd::Focus(on) => {
+            // Chosen by hand, it stays that way.
+            let _ = std::fs::remove_file(quiet_file());
+            set_focus(on)?
+        }
+        Cmd::Quiet(on) => quiet_for_full(on)?,
         Cmd::Brightness(v) => {
             *fade = None;
             brightness(Some(v));
             (s.brightness, s.dim) = (Some(v), None);
             keep_dim(None);
         }
+        Cmd::Others => {
+            for d in win::displays(&[]).iter().filter(|d| !d.main) {
+                if let Some(m) = Screen::open(d) {
+                    s.others.insert(d.id.clone(), m.now);
+                }
+            }
+        }
+        Cmd::Other(ref id, v) => {
+            if let Some(m) = win::displays(&[]).iter().find(|d| d.id == *id).and_then(Screen::open) {
+                m.set(v);
+                pretend(s, c);
+            }
+        }
         Cmd::Dim(_, secs) => {
-            let m = Monitors::open();
+            let m = Screen::main();
             // It may have been changed with the display's own buttons.
             if s.dim.is_none() && fade.is_none() {
                 s.brightness = m.as_ref().map(|m| m.now);
@@ -366,7 +586,7 @@ fn apply(c: &Cmd, s: &mut State, fade: &mut Option<Fade>) -> Result<()> {
         }
         Cmd::Dark(on) => dark(on),
         Cmd::Play(on) => {
-            let p = session(s.player.as_deref())?.0;
+            let p = session(s.target())?.0;
             // Not a plain toggle, so a player that already did it doesn't undo it.
             if (p.GetPlaybackInfo()?.PlaybackStatus()? == Playback::Playing) != on
                 && !(if on { p.TryPlayAsync() } else { p.TryPauseAsync() })?.join()?
@@ -375,25 +595,22 @@ fn apply(c: &Cmd, s: &mut State, fade: &mut Option<Fade>) -> Result<()> {
             }
         }
         Cmd::Next => {
-            session(s.player.as_deref())?.0.TrySkipNextAsync()?.join()?;
+            session(s.target())?.0.TrySkipNextAsync()?.join()?;
         }
         Cmd::Previous => {
-            session(s.player.as_deref())?.0.TrySkipPreviousAsync()?.join()?;
+            session(s.target())?.0.TrySkipPreviousAsync()?.join()?;
         }
         Cmd::Seek(to) => {
-            let p = session(s.player.as_deref())?.0;
+            let p = session(s.target())?.0;
             let start = p.GetTimelineProperties()?.StartTime()?.Duration;
             p.TryChangePlaybackPositionAsync(start + (to.as_nanos() / 100) as i64)?
                 .join()?;
         }
         Cmd::Shuffle(on) => {
-            session(s.player.as_deref())?
-                .0
-                .TryChangeShuffleActiveAsync(on)?
-                .join()?;
+            session(s.target())?.0.TryChangeShuffleActiveAsync(on)?.join()?;
         }
         Cmd::Repeat(r) => {
-            session(s.player.as_deref())?
+            session(s.target())?
                 .0
                 .TryChangeAutoRepeatModeAsync(match r {
                     Repeat::Off => RepeatMode::None,
@@ -446,57 +663,9 @@ fn endpoint(flow: EDataFlow) -> Result<IAudioEndpointVolume> {
     }
 }
 
-/// Reads the main display's brightness, or sets it, over the monitor cable (DDC/CI).
-/// The displays whose brightness can be set from here.
-struct Monitors {
-    all: Vec<PHYSICAL_MONITOR>,
-    range: Vec<(HANDLE, u32, u32)>,
-    now: f32,
-}
-impl Monitors {
-    fn open() -> Option<Self> {
-        unsafe {
-            let m = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-            let mut n = 0;
-            GetNumberOfPhysicalMonitorsFromHMONITOR(m, &mut n).ok()?;
-            let mut all = vec![PHYSICAL_MONITOR::default(); n as usize];
-            GetPhysicalMonitorsFromHMONITOR(m, &mut all).ok()?;
-            let mut out = Self {
-                all,
-                range: vec![],
-                now: -1.0,
-            };
-            for p in &out.all {
-                let h = { p.hPhysicalMonitor };
-                let (mut lo, mut now, mut hi) = (0, 0, 0);
-                if GetMonitorBrightness(h, &mut lo, &mut now, &mut hi) == 0 || hi <= lo {
-                    continue;
-                }
-                if out.range.is_empty() {
-                    out.now = (now - lo) as f32 / (hi - lo) as f32;
-                }
-                out.range.push((h, lo, hi));
-            }
-            (!out.range.is_empty()).then_some(out)
-        }
-    }
-    fn set(&self, to: f32) {
-        for &(h, lo, hi) in &self.range {
-            unsafe {
-                SetMonitorBrightness(h, lo + ((hi - lo) as f32 * to.clamp(0.0, 1.0)).round() as u32);
-            }
-        }
-    }
-}
-impl Drop for Monitors {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = DestroyPhysicalMonitors(&self.all);
-        }
-    }
-}
+/// Reads the main display's brightness, or sets it.
 fn brightness(set: Option<f32>) -> Option<f32> {
-    let m = Monitors::open()?;
+    let m = Screen::main()?;
     if let Some(to) = set {
         m.set(to);
     }
@@ -509,7 +678,7 @@ struct Fade {
     to: f32,
     start: Instant,
     secs: f32,
-    m: Monitors,
+    m: Screen,
     last: Option<f32>,
 }
 pub fn faded(from: f32, to: f32, t: f32) -> f32 {
@@ -581,6 +750,52 @@ fn set_focus(on: bool) -> Result<()> {
     })
 }
 
+/// Is there while do not disturb is on only because of a full-screen app, so it goes off again even after a crash.
+fn quiet_file() -> std::path::PathBuf {
+    crate::config::path().with_file_name("quiet.txt")
+}
+pub fn quieted() -> bool {
+    quiet_file().exists()
+}
+/// Turns it on or off until Windows says so too. Right after a change it may still tell what was before.
+fn settle(on: bool, get: impl Fn() -> Option<bool>, set: impl Fn(bool) -> bool, wait: impl Fn()) -> bool {
+    for _ in 0..8 {
+        let done = set(on);
+        wait();
+        if done && get() == Some(on) {
+            return true;
+        }
+    }
+    false
+}
+fn quiet_for_full(on: bool) -> Result<()> {
+    let wait = || std::thread::sleep(Duration::from_millis(60));
+    let set = |on| settle(on, focus, |on| set_focus(on).is_ok(), wait);
+    if on {
+        // Already on: that was the user or Windows, and stays theirs.
+        if !quieted() && focus() == Some(false) && std::fs::write(quiet_file(), "").is_ok() {
+            let done = set(true);
+            crate::config::detail(|| format!("do not disturb for a full-screen app: {done}"));
+        }
+    } else if quieted() {
+        // The note stays until it is really off, so that the next time tries again.
+        if set(false) {
+            let _ = std::fs::remove_file(quiet_file());
+            crate::config::detail(|| "do not disturb is off again".into());
+        } else {
+            crate::config::log("do not disturb could not be turned off");
+        }
+    }
+    Ok(())
+}
+/// mac larp ends: nothing stays quiet because of it.
+pub fn end_quiet() {
+    if win::AWAY == 0 && quieted() {
+        win::com_init();
+        let _ = quiet_for_full(false);
+    }
+}
+
 fn dark(on: bool) {
     let (key, light) = (
         w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
@@ -609,9 +824,61 @@ fn dark(on: bool) {
     }
 }
 
+impl State {
+    /// The player that is shown and obeys; None is the one Windows would control.
+    fn target(&self) -> Option<&str> {
+        self.player.as_deref().or(self.auto.as_deref())
+    }
+    fn look(&mut self) {
+        if self.player.is_none() {
+            let all = playing().unwrap_or_default();
+            self.auto = pick(&all, &self.front, self.auto.as_deref());
+        }
+        let id = self.target().map(String::from);
+        self.media = media(self.media.take(), id.as_deref());
+    }
+}
+/// Windows' list of players. Every one that is asked for leaves something behind, so there is one for good.
+fn sessions() -> Result<Sessions> {
+    thread_local! { static ONE: std::cell::RefCell<Option<Sessions>> = const { std::cell::RefCell::new(None) }; }
+    ONE.with_borrow_mut(|one| {
+        // It is no use any more once Windows' part of it has started anew.
+        if let Some(m) = one.as_ref().filter(|m| m.GetSessions().is_ok()) {
+            return Ok(m.clone());
+        }
+        Ok(one.insert(Sessions::RequestAsync()?.join()?).clone())
+    })
+}
+/// Every player and whether it plays.
+fn playing() -> Result<Vec<(String, bool)>> {
+    let m = sessions()?;
+    let mut all = vec![];
+    for p in m.GetSessions()? {
+        let on = p.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()) == Ok(Playback::Playing);
+        all.push((p.SourceAppUserModelId()?.to_string(), on));
+    }
+    Ok(all)
+}
+/// Whether an app is the one behind a player. Players give the id of their app or just its file.
+fn is_of(app: &str, player: &str) -> bool {
+    let name = |s: &str| {
+        let s = s.rsplit(['\\', '/']).next().unwrap_or(s).to_lowercase();
+        s.strip_suffix(".exe").map(String::from).unwrap_or(s)
+    };
+    !app.is_empty() && name(app) == name(player)
+}
+/// Which of the players counts: the one of the app in front, or else the last one that did, for as long as it plays.
+fn pick(all: &[(String, bool)], front: &str, last: Option<&str>) -> Option<String> {
+    let nobody = all.iter().all(|p| !p.1);
+    all.iter()
+        .find(|p| is_of(front, &p.0) && (p.1 || nobody))
+        .or_else(|| all.iter().find(|p| p.1 && Some(p.0.as_str()) == last))
+        .map(|p| p.0.clone())
+}
+
 /// The player asked for, or else the one Windows would control, and the ids of all of them.
 fn session(id: Option<&str>) -> Result<(Session, Vec<String>)> {
-    let m = Sessions::RequestAsync()?.join()?;
+    let m = sessions()?;
     let (mut ids, mut found) = (vec![], None);
     for p in m.GetSessions()? {
         let name = p.SourceAppUserModelId()?.to_string();
@@ -632,17 +899,20 @@ fn session(id: Option<&str>) -> Result<(Session, Vec<String>)> {
 }
 fn media(last: Option<Media>, id: Option<&str>) -> Option<Media> {
     let (s, players) = session(id).ok()?;
-    let p = s.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
+    let p = s.TryGetMediaPropertiesAsync().and_then(|p| p.join());
+    let p = p.as_ref().ok();
+    let word = |w: Option<Result<windows::core::HSTRING>>| w.and_then(|w| w.ok()).unwrap_or_default().to_string();
     let (title, artist, id) = (
-        p.Title().ok()?.to_string(),
-        p.Artist().unwrap_or_default().to_string(),
+        word(p.map(|p| p.Title())),
+        word(p.map(|p| p.Artist())),
         s.SourceAppUserModelId().ok()?.to_string(),
     );
-    if title.is_empty() {
-        return None;
-    }
     let info = s.GetPlaybackInfo().ok()?;
     let playing = info.PlaybackStatus().is_ok_and(|x| x == Playback::Playing);
+    // Something without a name only counts while one hears it.
+    if title.trim().is_empty() && !playing {
+        return None;
+    }
     let can = info.Controls().ok()?;
     // Windows only hears about the position now and then; the rest is counted from there.
     let (mut at, mut length) = (0, 0);
@@ -664,26 +934,41 @@ fn media(last: Option<Media>, id: Option<&str>) -> Option<Media> {
     }
     let ticks = |t: i64| Duration::from_nanos(t as u64 * 100);
     let last = last.filter(|m| m.title == title && m.artist == artist && m.id == id);
-    let looks = last.as_ref().map_or(4, |m| m.looks.saturating_sub(1));
-    let old = last.and_then(|m| m.art);
-    let art = if looks == 0 {
-        old
-    } else {
-        cover(&p.Thumbnail().ok())
-            .map(|new| old.clone().filter(|o| o[0] == new[0]).unwrap_or(new))
-            .or(old)
-    };
+    let (album, length) = (word(p.map(|p| p.AlbumTitle())), ticks(length));
+    // The next one may have the same name.
+    let looks = last
+        .as_ref()
+        .filter(|m| m.album == album && m.length == length)
+        .map_or(0, |m| next_look(m.looks));
+    let (mut art, mut wide, mut seen) = last.map_or((None, None, 0), |m| (m.art, m.wide, m.seen));
+    if due(looks)
+        && let Some(b) = picture(&p.and_then(|p| p.Thumbnail().ok()))
+    {
+        let mut h = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(&b, &mut h);
+        let now = std::hash::Hasher::finish(&h);
+        if (art.is_none() || now != seen)
+            && let Some((new, w)) = cover(&b)
+        {
+            (art, wide, seen) = (Some(new), Some(w), now);
+        }
+    }
+    let kind = p.and_then(|p| p.PlaybackType().ok()?.Value().ok());
     Some(Media {
+        song: song(kind == Some(MediaPlaybackType::Video), !album.is_empty(), wide, &id),
         title,
         artist,
+        wide,
         playing,
         art,
         id,
         players,
-        length: ticks(length),
         at: (ticks(at), Instant::now()),
         looks,
-        seek: length > 0 && can.IsPlaybackPositionEnabled().unwrap_or(false),
+        seen,
+        album,
+        length,
+        seek: !length.is_zero() && can.IsPlaybackPositionEnabled().unwrap_or(false),
         next: can.IsNextEnabled().unwrap_or(false),
         previous: can.IsPreviousEnabled().unwrap_or(false),
         shuffle: can
@@ -700,7 +985,33 @@ fn media(last: Option<Media>, id: Option<&str>) -> Option<Media> {
             }),
     })
 }
-fn cover(from: &Option<windows::Storage::Streams::IRandomAccessStreamReference>) -> Option<[Arc<ColorImage>; 2]> {
+/// Browsers call everything music, so there the album or the shape of the cover has to tell.
+fn song(video: bool, album: bool, wide: Option<bool>, app: &str) -> bool {
+    let app = app.to_lowercase();
+    let browser = [
+        "chrome",
+        "chromium",
+        "edge",
+        "firefox",
+        "308046b0af4a39cb",
+        "brave",
+        "opera",
+        "vivaldi",
+    ]
+    .iter()
+    .any(|b| app.contains(b));
+    !video && (album || !wide.unwrap_or(browser))
+}
+/// Players often send the new cover late, and may change it without another name. So it is looked for each time at first,
+/// and then every third time.
+fn due(looks: u8) -> bool {
+    looks < 4 || looks == 6
+}
+fn next_look(looks: u8) -> u8 {
+    if looks >= 6 { 4 } else { looks + 1 }
+}
+/// The file of a cover.
+fn picture(from: &Option<windows::Storage::Streams::IRandomAccessStreamReference>) -> Option<Vec<u8>> {
     let stream = from.as_ref()?.OpenReadAsync().ok()?.join().ok()?;
     let n = stream.Size().ok()? as u32;
     if n == 0 || n > 20_000_000 {
@@ -710,18 +1021,153 @@ fn cover(from: &Option<windows::Storage::Streams::IRandomAccessStreamReference>)
     r.LoadAsync(n).ok()?.join().ok()?;
     let mut b = vec![0; n as usize];
     r.ReadBytes(&mut b).ok()?;
-    let i = image::load_from_memory(&b).ok()?;
-    Some([96, 360].map(|s| {
+    Some(b)
+}
+/// The cover, small and large, and whether it is wider than high.
+type Cover = ([Arc<ColorImage>; 2], bool);
+fn cover(file: &[u8]) -> Option<Cover> {
+    let i = image::load_from_memory(file).ok()?;
+    let art = [96, 360].map(|s| {
         Arc::new(ColorImage::from_rgb(
             [s as usize; 2],
             &i.resize_to_fill(s, s, image::imageops::FilterType::Triangle).to_rgb8(),
         ))
-    }))
+    });
+    Some((art, i.width() as f32 > i.height() as f32 * 1.15))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nothing_flickers_between_two_songs() {
+        let (long, just) = (Duration::from_secs(9), Duration::from_millis(100));
+        let ago = |ms| Instant::now().checked_sub(Duration::from_millis(ms));
+        assert!(between(true, false, None, long) && between(true, false, ago(100), long));
+        // It really stopped, somebody paused it, or it plays again.
+        assert!(!between(true, false, ago(400), long) && !between(true, false, None, just));
+        assert!(!between(true, true, None, long) && !between(false, false, None, long));
+    }
+    #[test]
+    fn do_not_disturb_goes_off_even_if_windows_is_late() {
+        use std::cell::Cell;
+        // What it tells is what was before, for as many looks.
+        for late in [0, 1, 3] {
+            let (is, told, looks) = (Cell::new(true), Cell::new(false), Cell::new(0));
+            let get = || {
+                looks.set(looks.get() + 1);
+                if looks.get() > late {
+                    told.set(is.get());
+                }
+                Some(told.get())
+            };
+            assert!(settle(
+                false,
+                get,
+                |on| {
+                    is.set(on);
+                    true
+                },
+                || {}
+            ));
+            assert!(!is.get());
+        }
+        // It says so if it doesn't work, so that it is tried again later.
+        assert!(!settle(false, || Some(true), |_| true, || {}));
+        assert!(!settle(false, || None, |_| false, || {}));
+    }
+    #[test]
+    fn a_cover_is_looked_for_again_and_again() {
+        let (mut l, mut v) = (0, vec![]);
+        for _ in 0..13 {
+            v.push(due(l));
+            l = next_look(l);
+        }
+        assert!(
+            v[..4].iter().all(|d| *d) && v[4..].iter().filter(|d| **d).count() == 3,
+            "{v:?}"
+        );
+    }
+    #[test]
+    fn the_player_in_front_counts() {
+        let (tube, song) = ("Chrome", "Spotify.exe");
+        let all = |a, b| [(tube.to_string(), a), (song.to_string(), b)];
+        let pick = |all: &[(String, bool)], front: &str, last| pick(all, front, last);
+        let spotify = r"C:\Users\me\Spotify\Spotify.exe";
+        let both = all(true, true);
+        assert_eq!(pick(&both, spotify, Some(tube)).as_deref(), Some(song));
+        assert_eq!(pick(&both, "Chrome", Some(song)).as_deref(), Some(tube));
+        assert_eq!(pick(&both, r"C:\Chrome\chrome.exe", None).as_deref(), Some(tube));
+        // Something else in front: it stays.
+        assert_eq!(pick(&both, "notepad", Some(song)).as_deref(), Some(song));
+        assert_eq!((pick(&both, "notepad", None), pick(&both, "", None)), (None, None));
+        // Paused in front, while another one plays, or nothing does.
+        assert_eq!(pick(&all(false, true), "Chrome", Some(song)).as_deref(), Some(song));
+        assert_eq!(pick(&all(false, false), "Chrome", Some(song)).as_deref(), Some(tube));
+        assert_eq!(pick(&all(false, false), "notepad", Some(song)), None);
+    }
+    #[test]
+    fn songs_name_their_artist_and_the_rest_only_a_title() {
+        let line = |title: &str, artist: &str, song: bool| {
+            Media {
+                title: title.into(),
+                artist: artist.into(),
+                song,
+                wide: None,
+                playing: true,
+                art: None,
+                id: "a".into(),
+                players: vec![],
+                length: Duration::ZERO,
+                at: (Duration::ZERO, Instant::now()),
+                seek: false,
+                next: false,
+                previous: false,
+                shuffle: None,
+                repeat: None,
+                looks: 0,
+                seen: 0,
+                album: String::new(),
+            }
+            .line("Player")
+        };
+        assert_eq!(line("Song", "Band", true), "Band – Song");
+        assert_eq!(line("Song", "Band - Topic", true), "Band – Song");
+        assert_eq!(line("BAND - Song", "Band", true), "BAND - Song");
+        assert_eq!(line("A\nvideo ", "Channel", false), "A video");
+        assert_eq!(line("Song", "", true), "Song");
+        assert_eq!(line(" ", "Band", true), "Player");
+        assert!(song(false, false, None, "Spotify.exe") && song(false, false, Some(false), "Chrome"));
+        assert!(song(false, true, Some(true), "firefox.exe"));
+        assert!(!song(false, false, Some(true), "Chrome") && !song(false, false, None, "MSEdge"));
+        assert!(!song(true, true, Some(false), "vlc.exe"));
+    }
+    /// What the bar would say now, and what looking costs. Changes nothing.
+    #[test]
+    #[ignore]
+    fn what_is_playing() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let mut m = None;
+        for _ in 0..8 {
+            let t = Instant::now();
+            m = media(m.take(), None);
+            println!("looked in {:?}", t.elapsed());
+        }
+        match m {
+            Some(m) => println!(
+                "\"{}\", playing {}, song {}, wide {:?}, cover {}, of {} players",
+                m.line("the app"),
+                m.playing,
+                m.song,
+                m.wide,
+                m.art.is_some(),
+                m.players.len()
+            ),
+            None => println!("nothing"),
+        }
+    }
     /// Reads everything, then sets each thing to what it already is, so nothing changes.
     #[test]
     #[ignore]
@@ -776,6 +1222,23 @@ mod tests {
                 && after.volume.map(|v| v.1) == s.volume.map(|v| v.1),
             "nothing changed"
         );
+    }
+    /// Asks what is playing over and over, as the menu bar does all day.
+    #[test]
+    #[ignore]
+    fn asking_takes_no_more_and_more_memory() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let mut s = State::default();
+        for i in 0..7 {
+            let t = Instant::now();
+            for _ in 0..200 {
+                s.look();
+            }
+            let each = t.elapsed() / 200;
+            println!("MEMORY {} times: {} KB, {each:?} each", (i + 1) * 200, win::memory());
+        }
     }
     /// Plays, pauses and seeks a player named by PLAYER, one that was started for this test.
     #[test]
@@ -837,6 +1300,18 @@ mod tests {
         assert_eq!((s.brightness, s.dim), (Some(0.6), None));
     }
     #[test]
+    fn every_display_has_a_brightness_of_its_own() {
+        let (a, b) = (Cmd::Other("a".into(), 0.4), Cmd::Other("b".into(), 0.9));
+        assert!(!a.same(&b) && a.same(&Cmd::Other("a".into(), 0.1)) && !a.same(&Cmd::Brightness(0.4)));
+        let mut s = State {
+            brightness: Some(0.7),
+            ..Default::default()
+        };
+        pretend(&mut s, &a);
+        pretend(&mut s, &b);
+        assert_eq!((s.brightness, s.others["a"], s.others["b"]), (Some(0.7), 0.4, 0.9));
+    }
+    #[test]
     fn fades_start_and_end_where_they_should() {
         assert_eq!((faded(0.7, 0.1, 0.0), faded(0.7, 0.1, 5.0)), (0.7, 0.7 + (0.1 - 0.7)));
         let v: Vec<f32> = (0..=20).map(|i| faded(0.7, 0.1, i as f32 / 20.0)).collect();
@@ -863,7 +1338,7 @@ mod tests {
                 to,
                 start: Instant::now(),
                 secs: 1.0,
-                m: Monitors::open().unwrap(),
+                m: Screen::main().unwrap(),
                 last: None,
             };
             let (t, mut n) = (Instant::now(), 0);

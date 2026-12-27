@@ -1,3 +1,4 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! Menus for Word, Excel, PowerPoint and Access. Their ribbon has no menu to read, but they run their commands by name
 //! and say which ones can be used right now.
 use crate::menu::{Act, Entry};

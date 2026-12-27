@@ -1,3 +1,4 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! Previews of an app's windows over its dock icon.
 use crate::dock::Shared;
 use crate::float::Float;
@@ -52,7 +53,7 @@ pub fn inside(r: Rect, (w, h): (i32, i32)) -> Rect {
 impl Peek {
     pub fn new(gpu: &Gpu, window: Arc<Window>, hwnd: isize) -> Self {
         let mut float = Float::new(gpu, window, hwnd);
-        float.pace = 2.0;
+        float.pace = 4.0;
         Self {
             float,
             stage: stage::window(),
@@ -69,10 +70,29 @@ impl Peek {
         if !self.float.open {
             return;
         }
+        self.float.fade_out();
+        (self.icon, self.left, self.hover) = (None, None, None);
+        if !self.float.fading() {
+            self.gone();
+        }
+    }
+    /// The pictures go last, when all else has faded.
+    fn gone(&mut self) {
         self.thumbs.clear();
         win::set_visible(self.stage, false);
-        self.float.close();
-        (self.icon, self.left, self.hover) = (None, None, None);
+        win::let_through(self.float.hwnd, false);
+    }
+    fn fade(&mut self, gpu: &Gpu, dt: f32) -> bool {
+        if !self.float.fading() {
+            return false;
+        }
+        self.float.step(dt);
+        if self.float.fading() {
+            self.draw(gpu);
+        } else {
+            self.gone();
+        }
+        true
     }
     fn windows(sh: &Shared, app: &str) -> Vec<Win> {
         sh.snap.windows.iter().filter(|w| w.app == app).cloned().collect()
@@ -89,7 +109,13 @@ impl Peek {
     }
     fn show(&mut self, gpu: &Gpu, sh: &Shared, icon: Icon) {
         self.close();
+        self.gone();
         self.wins = Self::windows(sh, &icon.0);
+        // Its last window may have closed just now.
+        if self.wins.is_empty() {
+            self.tiles.clear();
+            return;
+        }
         self.float.scale = win::scale(&self.float.window) as f32;
         let (s, scr) = (self.float.scale, win::screen());
         let (w, n) = self.count(sh, self.wins.len());
@@ -137,10 +163,10 @@ impl Peek {
 
     /// `icon` is the open app under the pointer. True while something moves.
     pub fn tick(&mut self, gpu: &Gpu, sh: &Shared, dt: f32, icon: Option<Icon>, c: (i32, i32), blocked: bool) -> bool {
-        if blocked || !sh.cfg.dock.peek || sh.snap.fullscreen {
+        if blocked || !sh.cfg.dock.peek || sh.full() {
             self.close();
             self.wait = None;
-            return false;
+            return self.fade(gpu, dt);
         }
         // Between the icon and the previews the pointer is on neither.
         let near = self.float.open && {
@@ -170,13 +196,13 @@ impl Peek {
             self.close();
         }
         if !self.float.open {
-            return self.wait.is_some();
+            return self.fade(gpu, dt) || self.wait.is_some();
         }
 
         let now = Self::windows(sh, &self.icon.as_ref().map(|i| i.0.clone()).unwrap_or_default());
         if now.is_empty() {
             self.close();
-            return false;
+            return true;
         }
         let same = |a: &[Win], b: &[Win]| a.iter().zip(b).all(|(a, b)| a.hwnd == b.hwnd);
         // Only so many fit; asking for more of them would open it anew for ever.
@@ -210,18 +236,19 @@ impl Peek {
         }
         let (tiles, wins, thumbs, hover) = (&self.tiles, &self.wins, &self.thumbs, self.hover);
         self.float.paint(gpu, |p| {
-            for (i, r) in tiles.iter().enumerate() {
+            for (i, (r, win)) in tiles.iter().zip(wins).enumerate() {
                 let on = hover.is_some_and(|h| h.0 == i);
                 p.rect_filled(
                     r.expand(4.0),
                     9.0,
-                    ink.gamma_multiply(if on { 0.16 } else { 0.0 } * fade),
+                    ink.gamma_multiply(if on { crate::skin::marks().pointed } else { 0.0 } * fade),
                 );
-                if thumbs[i].is_none() {
+                // On its way out the pictures may be gone already.
+                if thumbs.get(i).is_some_and(|t| t.is_none()) {
                     p.rect_filled(picture(*r), 4.0, ink.gamma_multiply(0.1 * fade));
                 }
                 let mut job = egui::text::LayoutJob::simple_singleline(
-                    wins[i].title.clone(),
+                    win.title.clone(),
                     gpu::font(12.0),
                     ink.gamma_multiply(fade),
                 );

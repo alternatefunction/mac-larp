@@ -1,5 +1,6 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! The menu bars and docks of the other monitors. They are the same as on the main one, only with
-//! less on the bar and with settings of their own for hiding.
+//! settings of their own for hiding and for the icons on the bar.
 use crate::bar::Bar;
 use crate::config::{BarCfg, Config, DockCfg};
 use crate::dock::{Dock, Shared};
@@ -22,15 +23,16 @@ impl Lens {
     fn new(c: &Config, d: &Display, full: &[(i32, i32, i32, i32)]) -> Self {
         let (m, mut bar, mut dock) = (&c.monitors, c.bar.clone(), c.dock.clone());
         (bar.enabled, bar.hide, bar.hide_speed) = (m.bar, m.bar_hide, m.bar_hide_speed);
-        for icon in [
-            &mut bar.search,
-            &mut bar.tray,
-            &mut bar.network,
-            &mut bar.mic,
-            &mut bar.volume,
-            &mut bar.battery,
+        for (icon, own) in [
+            (&mut bar.search, m.search),
+            (&mut bar.tray, m.tray),
+            (&mut bar.network, m.network),
+            (&mut bar.mic, m.mic),
+            (&mut bar.volume, m.volume),
+            (&mut bar.battery, m.battery),
+            (&mut bar.playing, m.playing),
         ] {
-            *icon = false;
+            *icon = own.unwrap_or(*icon);
         }
         (dock.enabled, dock.hide, dock.hide_speed) = (m.dock, m.dock_hide, m.dock_hide_speed);
         Self {
@@ -116,6 +118,10 @@ impl Extra {
         swap(&mut l.screen, &mut sh.snap.screen);
         swap(&mut l.full, &mut sh.snap.fullscreen);
         swap(&mut self.wallpaper, &mut sh.wallpaper);
+    }
+    /// The main bar's settings while this monitor is at work, for what is changed on the bar itself.
+    pub fn main_bar(&mut self) -> &mut BarCfg {
+        &mut self.lens.bar
     }
     /// Does something as if this were the only monitor.
     pub fn with<R>(&mut self, sh: &mut Shared, f: impl FnOnce(&mut Bar, &mut Dock, &mut Shared) -> R) -> R {
@@ -219,7 +225,7 @@ mod tests {
         assert!(ids(&c).is_empty());
     }
     #[test]
-    fn hiding_is_its_own_and_the_bar_is_short() {
+    fn hiding_and_icons_are_its_own() {
         let mut c = Config::default();
         (
             c.monitors.bar_hide,
@@ -230,17 +236,22 @@ mod tests {
         ) = (Hide::Always, Hide::Never, Hide::Never, Hide::Covered, 44.0);
         let l = Lens::new(&c, &display("b", false), &[]);
         assert!(l.bar.hide == Hide::Always && l.dock.hide == Hide::Never && l.dock.icon == 44.0 && !l.full);
-        assert!(
-            ![
-                l.bar.search,
-                l.bar.tray,
-                l.bar.network,
-                l.bar.mic,
-                l.bar.volume,
-                l.bar.battery
-            ]
-            .contains(&true)
-        );
+        let icons = |c: &Config| {
+            let b = Lens::new(c, &display("b", false), &[]).bar;
+            [b.search, b.tray, b.network, b.mic, b.volume, b.battery]
+        };
+        let b = &mut c.bar;
+        (b.search, b.tray, b.network, b.mic, b.volume, b.battery) = (true, true, false, true, false, false);
+        // As on the main one until something else is chosen; how they look is always the same.
+        assert_eq!(icons(&c), [true, true, false, true, false, false]);
+        (c.monitors.tray, c.monitors.volume) = (Some(false), Some(true));
+        assert_eq!(icons(&c), [true, false, false, true, true, false]);
+        c.monitors.playing = Some(false);
+        assert!(c.bar.playing && !Lens::new(&c, &display("b", false), &[]).bar.playing);
+        c.bar.search = false;
+        assert_eq!(icons(&c), [false, false, false, true, true, false]);
+        c.bar.tray_look = crate::config::TrayLook::Original;
+        assert!(Lens::new(&c, &display("b", false), &[]).bar.tray_look == c.bar.tray_look);
         assert!(Lens::new(&c, &display("b", false), &[(0, 0, 100, 100)]).full);
     }
 }

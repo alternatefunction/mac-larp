@@ -1,3 +1,4 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! Gives `maclarp.exe` its icon and version.
 #[path = "tools/resources.rs"]
 mod resources;

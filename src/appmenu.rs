@@ -1,3 +1,4 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! The menus of the app in front: its own ones where Windows lets us read them, else ones made of its shortcuts.
 use crate::menu::{Act, Entry, item, keys};
 use crate::office::Kind;
@@ -117,12 +118,71 @@ pub fn split(s: &str) -> (String, String) {
         hint.trim().into(),
     )
 }
+/// The menu bar of a window: Windows' own kind, or one the app paints itself and keeps the menu of.
+fn bar_of(h: isize) -> Option<HMENU> {
+    Some(unsafe { GetMenu(win::hwnd(h)) })
+        .filter(|m| !m.is_invalid())
+        .or_else(|| kept(h))
+}
+/// Adobe's programs and others take the menu off their window and paint the bar themselves, but the menu is still there.
+fn kept(h: isize) -> Option<HMENU> {
+    use std::time::Instant;
+    type Known = std::collections::HashMap<u32, (Option<isize>, Instant)>;
+    static KNOWN: std::sync::Mutex<Option<Known>> = std::sync::Mutex::new(None);
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(win::hwnd(h), Some(&mut pid)) };
+    if pid == 0 || pid == std::process::id() {
+        return None;
+    }
+    let mut known = KNOWN.lock().unwrap();
+    let known = known.get_or_insert_default();
+    match known.get(&pid) {
+        Some((Some(m), _)) if unsafe { IsMenu(HMENU(*m as _)) }.as_bool() => {
+            return Some(HMENU(*m as _));
+        }
+        // A program that is starting makes its menu a little later.
+        Some((None, t)) if t.elapsed().as_secs() < 3 => return None,
+        _ => {}
+    }
+    // The bars File Explorer has are leftovers nobody sees.
+    let shell = win::program(pid).1.to_lowercase().ends_with("\\explorer.exe");
+    let m = if shell {
+        None
+    } else {
+        bar_among(&crate::handles::menus(pid))
+    };
+    known.retain(|_, v| v.1.elapsed().as_secs() < 600);
+    known.insert(pid, (m, Instant::now()));
+    m.map(|m| HMENU(m as _))
+}
+/// Which of a program's menus is its bar: all of it opens something, most names have a letter to press with Alt, it is
+/// inside no other menu, and it is the one with the most in it.
+fn bar_among(all: &[isize]) -> Option<isize> {
+    let inside = |m: isize| -> Vec<(String, isize)> {
+        rows(0, HMENU(m as _))
+            .into_iter()
+            .map(|r| (r.text, r.sub.0 as isize))
+            .collect()
+    };
+    let what: Vec<(isize, Vec<(String, isize)>)> = all.iter().map(|&m| (m, inside(m))).collect();
+    let below: std::collections::HashSet<isize> = what.iter().flat_map(|w| w.1.iter().map(|r| r.1)).collect();
+    what.iter()
+        .filter(|(m, v)| {
+            let marked = v.iter().filter(|r| r.0.contains('&')).count();
+            let open = v.iter().filter(|r| r.1 != 0 && !r.0.is_empty()).count();
+            !below.contains(m) && (3..=30).contains(&v.len()) && open + 1 >= v.len() && marked * 2 >= v.len()
+        })
+        .max_by_key(|(_, v)| {
+            v.iter()
+                .filter_map(|r| what.iter().find(|w| w.0 == r.1))
+                .map(|w| w.1.len())
+                .sum::<usize>()
+        })
+        .map(|w| w.0)
+}
 /// Names of the menus in the window's own menu bar.
 fn tops(h: isize) -> Vec<(usize, String, HMENU)> {
-    let m = unsafe { GetMenu(win::hwnd(h)) };
-    if m.is_invalid() {
-        return vec![];
-    }
+    let Some(m) = bar_of(h) else { return vec![] };
     rows(h, m)
         .into_iter()
         .enumerate()
@@ -690,7 +750,7 @@ pub fn entries(front: Option<(isize, &str)>, name: &str, seen: &crate::uimenu::S
     let (h, id) = front?;
     match tops(h).into_iter().find(|t| t.1 == name) {
         Some((i, _, m)) => {
-            ask(h, WM_INITMENU, unsafe { GetMenu(win::hwnd(h)) }.0 as usize, 0);
+            ask(h, WM_INITMENU, bar_of(h).map_or(0, |m| m.0 as usize), 0);
             let v = read(h, m, i, 0);
             Some(if v.is_empty() {
                 vec![Entry::Item {
@@ -714,6 +774,77 @@ pub fn entries(front: Option<(isize, &str)>, name: &str, seen: &crate::uimenu::S
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A bar that is on no window is found among everything else a program has.
+    #[test]
+    fn a_bar_on_no_window_is_found() {
+        use windows::core::{HSTRING, w};
+        unsafe {
+            let menu = |names: &[&str]| {
+                let m = CreatePopupMenu().unwrap();
+                for (i, n) in names.iter().enumerate() {
+                    AppendMenuW(m, MF_STRING, 100 + i, &HSTRING::from(*n)).unwrap();
+                }
+                m
+            };
+            let bar = |names: &[&str], entries: &[&str]| {
+                let m = CreateMenu().unwrap();
+                for n in names {
+                    AppendMenuW(m, MF_POPUP, menu(entries).0 as usize, &HSTRING::from(*n)).unwrap();
+                }
+                m
+            };
+            let small = bar(&["&File", "&Edit", "&Help"], &["One"]);
+            let real = bar(&["&File", "&Edit", "Effe&ct", "&Help"], &["One", "Two", "Three"]);
+            // Lists inside a menu, and one without letters, are none.
+            let brushes = bar(
+                &["&Arrows", "&Artistic", "&Borders", "&Images"],
+                &["1", "2", "3", "4", "5"],
+            );
+            AppendMenuW(GetSubMenu(real, 0), MF_POPUP, brushes.0 as usize, w!("Brushes")).unwrap();
+            let others = bar(
+                &["Other Text", "Other Object", "Other Panel"],
+                &["1", "2", "3", "4", "5", "6"],
+            );
+            let all = crate::handles::menus(std::process::id());
+            for m in [small, real, brushes, others] {
+                assert!(all.contains(&(m.0 as isize)), "the table lacks one of {}", all.len());
+            }
+            let found = bar_among(&all);
+            for m in [small, real, others] {
+                let _ = DestroyMenu(m);
+            }
+            assert_eq!(found, Some(real.0 as isize));
+            assert!(!crate::handles::menus(std::process::id()).contains(&(real.0 as isize)));
+        }
+    }
+    /// EXE=…: prints the menus of an open program as the bar would have them. Chooses nothing.
+    #[test]
+    #[ignore]
+    fn of_an_open_program() {
+        let exe = std::env::var("EXE").unwrap().to_lowercase();
+        let t = std::time::Instant::now();
+        let all = win::list_windows(&[], &mut Default::default());
+        for w in all
+            .iter()
+            .filter(|w| win::program_of(w.hwnd).to_lowercase().ends_with(&exe))
+        {
+            let front = Some((w.hwnd, w.app.as_str()));
+            let seen = Default::default();
+            println!(
+                "BAR {} {:?} after {:?}",
+                win::class(win::hwnd(w.hwnd)),
+                bar(front, &seen),
+                t.elapsed()
+            );
+            for n in bar(front, &seen) {
+                let v = entries(front, &n, &seen).unwrap_or_default();
+                println!("  {n}: {} entries", v.len());
+                for e in v.iter().take(6) {
+                    println!("      {}", format!("{e:?}").chars().take(150).collect::<String>());
+                }
+            }
+        }
+    }
     #[test]
     fn names_lose_their_marks() {
         assert_eq!(

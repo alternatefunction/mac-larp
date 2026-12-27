@@ -1,3 +1,4 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! The window switcher that Alt + Tab opens: a preview of every window, or a large icon of every app.
 use crate::config::{SwitchCfg, SwitchLook};
 use crate::dock::Shared;
@@ -6,7 +7,8 @@ use crate::gpu::{self, Gpu};
 use crate::icons::{self, Icons};
 use crate::keys;
 use crate::peek::inside;
-use crate::stage::{self, Thumb};
+use crate::stage::{self, Area, Thumb};
+use crate::tile::Spot;
 use crate::win::{self, Win};
 use crate::worker::Icon;
 use egui::{Align2, Color32, Pos2, Rect, Vec2, pos2, vec2};
@@ -21,9 +23,9 @@ const TITLE: f32 = 30.0;
 /// Below the icons: the name of the chosen app.
 const NAME: f32 = 26.0;
 /// Whoever is faster than this only wants the window before, and sees nothing open.
-const WAIT: Duration = Duration::from_millis(110);
-/// How long it insists that the chosen window comes to the front.
-const INSIST: Duration = Duration::from_millis(400);
+const WAIT: Duration = Duration::from_millis(80);
+/// A window that goes to its tile is there by then.
+const ARRIVED: Duration = Duration::from_millis(280);
 
 pub struct Switcher {
     pub float: Float,
@@ -40,8 +42,10 @@ pub struct Switcher {
     /// Where the pointer was; it only chooses once it moves.
     pointer: (i32, i32),
     icons: Icons,
-    /// The window that was chosen, until it is in front.
-    to: Option<(isize, Instant)>,
+    /// The windows are offered for this free place instead.
+    free: Option<(Spot, Area)>,
+    /// What the window with the previews covers.
+    ground: Area,
 }
 
 /// The windows to go through, the one in front first; with `apps` only the latest one of each app.
@@ -53,6 +57,12 @@ fn order(all: &[Win], front: isize, apps: bool) -> Vec<Win> {
         v.retain(|w| seen.insert(w.app.clone()));
     }
     v
+}
+
+/// Where the first step starts from, so that it leads to the window before the one in front. From the desktop it
+/// leads to the first window, not past it.
+fn start(first: isize, front: isize, by: isize, n: usize) -> usize {
+    if first == front || by < 0 { 0 } else { n - 1 }
 }
 
 /// Places for `n` tiles of this size in rows, made smaller until they fit into `room`, and the size of it all.
@@ -105,7 +115,7 @@ pub fn beside(tiles: &[Rect], from: usize, by: isize) -> usize {
 impl Switcher {
     pub fn new(gpu: &Gpu, window: Arc<Window>, hwnd: isize) -> Self {
         let mut float = Float::new(gpu, window, hwnd);
-        float.pace = 2.5;
+        float.pace = 5.0;
         Self {
             float,
             stage: stage::window(),
@@ -118,12 +128,13 @@ impl Switcher {
             pick: 0,
             pointer: (0, 0),
             icons: Icons::default(),
-            to: None,
+            free: None,
+            ground: (0, 0, 1, 1),
         }
     }
 
     pub fn close(&mut self) {
-        self.on = false;
+        (self.on, self.free) = (false, None);
         self.thumbs.clear();
         self.tiles.clear();
         if self.float.open {
@@ -132,9 +143,40 @@ impl Switcher {
         }
     }
 
+    /// Whether windows are offered for a free place right now.
+    pub fn choosing(&self) -> bool {
+        self.on && self.free.is_some()
+    }
+    /// Offers the other windows for what a window that goes to `s` leaves free.
+    pub fn beside(&mut self, sh: &Shared, h: isize, s: Spot, free: Option<(Spot, Area)>) {
+        if self.on && self.free.is_none() {
+            return;
+        }
+        self.close();
+        let Some(free) = free.filter(|_| sh.cfg.tiles && sh.cfg.beside && s != Spot::Fill) else {
+            return;
+        };
+        self.wins = order(&sh.snap.windows, 0, false);
+        // Those that have their place already stay there.
+        let elsewhere = |w: &Win| crate::fill::spot(w.hwnd).is_none_or(|s| s == Spot::Fill);
+        self.wins.retain(|w| w.hwnd != h && elsewhere(w));
+        if self.wins.is_empty() {
+            return;
+        }
+        (self.look, self.pick, self.free) = (SwitchLook::Previews, 0, Some(free));
+        // The window is still on its way.
+        (self.on, self.due) = (true, Instant::now() + ARRIVED);
+    }
     /// Returns the window to go to, or one to close.
     pub fn key(&mut self, sh: &Shared, what: keys::Switch) -> Option<crate::menu::Act> {
         use crate::menu::Act;
+        if self.free.is_some() {
+            if win::AWAY == 0 && win::alt_held() {
+                self.close();
+            } else if !self.float.open && what != keys::Switch::Cancel {
+                return None;
+            }
+        }
         if !self.on && !self.begin(sh, what) {
             return None;
         }
@@ -154,36 +196,56 @@ impl Switcher {
             return false;
         };
         let front = if win::AWAY == 0 {
-            win::foreground()
+            // The bar with the keyboard, a hidden Start menu or nothing at all isn't the desktop: from there the
+            // first step would lead to the window one is in already.
+            crate::search::in_front(win::foreground())
         } else {
             sh.snap.foreground
         };
+        if sh.snap.fullscreen {
+            stage::remember(front);
+        }
         self.look = sh.cfg.switch.look;
         self.wins = order(&sh.snap.windows, front, self.look == SwitchLook::Icons);
         if self.wins.is_empty() {
             return false;
         }
-        // From the desktop the first step leads to the first window, not past it.
-        let there = self.wins[0].hwnd == front;
-        self.pick = if there || by < 0 { 0 } else { self.wins.len() - 1 };
-        (self.on, self.due, self.to) = (true, Instant::now() + WAIT, None);
+        self.pick = start(self.wins[0].hwnd, front, by, self.wins.len());
+        crate::config::detail(|| {
+            let real = win::foreground();
+            format!(
+                "Alt + Tab from {front} (Windows says {real}), the first is {}",
+                self.wins[0].hwnd
+            )
+        });
+        (self.on, self.due) = (true, Instant::now() + WAIT);
         true
     }
     fn go(&mut self) -> Option<crate::menu::Act> {
         let h = self.wins.get(self.pick)?.hwnd;
+        let free = self.free;
         self.close();
-        self.to = Some((h, Instant::now()));
         // Windows only lets a program that was just used bring another one to the front.
         win::send_keys(&[0xFF]);
-        Some(crate::menu::Act::Activate(h))
+        Some(match free {
+            Some((s, a)) => crate::menu::Act::Beside(h, s, ((a.0 + a.2) / 2, (a.1 + a.3) / 2)),
+            None => crate::menu::Act::Activate(h),
+        })
     }
 
     fn show(&mut self, gpu: &Gpu, sh: &Shared) {
         let keep = self.float.open;
         self.thumbs.clear();
-        self.float.scale = win::scale(&self.float.window) as f32;
-        let (s, scr) = (self.float.scale, win::screen());
-        let (w, h) = ((scr.right - scr.left) as f32 / s, (scr.bottom - scr.top) as f32 / s);
+        let scr = win::screen();
+        let (s, on) = match self.free {
+            Some((_, a)) => (win::spot_of(a).scale, a),
+            None => (
+                win::scale(&self.float.window) as f32,
+                (scr.left, scr.top, scr.right, scr.bottom),
+            ),
+        };
+        (self.float.scale, self.ground) = (s, on);
+        let (w, h) = ((on.2 - on.0) as f32 / s, (on.3 - on.1) as f32 / s);
         let SwitchCfg { size, .. } = sh.cfg.switch;
         let icons = self.look == SwitchLook::Icons;
         let tile = if icons {
@@ -199,14 +261,14 @@ impl Switcher {
         let size = vec2(wide, all.y) + vec2(2.0 * PAD, 2.0 * PAD + below);
         let px = (size * s).round();
         let at = (
-            scr.left + ((scr.right - scr.left) - px.x as i32) / 2,
-            scr.top + ((scr.bottom - scr.top) - px.y as i32) / 2,
+            on.0 + ((on.2 - on.0) - px.x as i32) / 2,
+            on.1 + ((on.3 - on.1) - px.y as i32) / 2,
         );
         self.float.show(gpu, sh, at, size, size);
         let from = self.float.pane().min + vec2(PAD + (wide - all.x) / 2.0, PAD);
         self.tiles = tiles.into_iter().map(|t| t.translate(from.to_vec2())).collect();
         if !icons {
-            stage::cover(self.stage);
+            self.cover();
             self.thumbs = self.wins.iter().map(|w| Thumb::new(self.stage, w.hwnd)).collect();
         }
         if !keep {
@@ -221,11 +283,16 @@ impl Switcher {
         // Games may be on top of everything themselves; the previews go above the glass.
         win::stay_on_top(self.float.hwnd);
         if !icons {
-            stage::cover(self.stage);
+            self.cover();
             win::stay_on_top(self.stage);
         }
     }
 
+    fn cover(&self) {
+        let g = self.ground;
+        win::place(self.stage, g.0, g.1, g.2 - g.0, g.3 - g.1);
+        win::set_visible(self.stage, true);
+    }
     fn hit(&self, c: (i32, i32)) -> Option<usize> {
         let at = self.float.at(c);
         self.tiles.iter().position(|t| t.expand(GAP / 2.0).contains(at))
@@ -242,19 +309,11 @@ impl Switcher {
 
     /// True while something moves or may soon.
     pub fn tick(&mut self, gpu: &Gpu, sh: &Shared, dt: f32, c: (i32, i32)) -> (bool, Option<crate::menu::Act>) {
-        if let Some((h, since)) = self.to {
-            if win::AWAY != 0 || win::foreground() == h || since.elapsed() > INSIST {
-                self.to = None;
-            } else if since.elapsed() > INSIST / 4 && !win::is_minimized(h) {
-                win::send_keys(&[0xFF]);
-                win::activate(h);
-            }
-        }
         if !self.on {
-            return (self.to.is_some(), None);
+            return (false, None);
         }
         // The release of Alt may have gone to a program we can't listen to.
-        if win::AWAY == 0 && !win::alt_held() && self.due.elapsed() > WAIT {
+        if win::AWAY == 0 && self.free.is_none() && !win::alt_held() && self.due.elapsed() > WAIT {
             return (true, self.go());
         }
         // Closed windows leave; new ones wait for the next time.
@@ -278,6 +337,13 @@ impl Switcher {
             }
             return (true, None);
         }
+        // A click beside it means no.
+        let pane = self.float.on_screen(self.float.pane());
+        let off = c.0 < pane.0 || c.0 >= pane.2 || c.1 < pane.1 || c.1 >= pane.3;
+        if self.free.is_some() && off && win::mouse_down() {
+            self.close();
+            return (true, None);
+        }
         if c != self.pointer {
             self.pointer = c;
             if let Some(i) = self.hit(c).filter(|i| *i != self.pick) {
@@ -293,12 +359,12 @@ impl Switcher {
     }
 
     fn draw(&mut self, gpu: &Gpu) {
-        let (fade, ink, scr) = (self.float.fade(), self.float.ink(), win::screen());
+        let (fade, ink, scr) = (self.float.fade(), self.float.ink(), self.ground);
         let body = |t: &Rect| Rect::from_min_max(t.min + vec2(0.0, TITLE), t.max);
         for (t, r) in self.thumbs.iter().zip(&self.tiles) {
             let Some(t) = t else { continue };
             let r = self.float.on_screen(inside(body(r), t.size()));
-            let r = (r.0 - scr.left, r.1 - scr.top, r.2 - scr.left, r.3 - scr.top);
+            let r = (r.0 - scr.0, r.1 - scr.1, r.2 - scr.0, r.3 - scr.1);
             t.put(r, fade);
         }
         let (tiles, wins, thumbs, icons) = (&self.tiles, &self.wins, &self.thumbs, &mut self.icons);
@@ -391,6 +457,15 @@ mod tests {
         assert_eq!(ids(order(&all, 2, false)), [2, 3, 1]);
         assert_eq!(ids(order(&all, 1, false)), [1, 2, 3], "the list may be a moment behind");
         assert_eq!(ids(order(&all, 0, true)), [2, 3]);
+    }
+    #[test]
+    fn one_step_never_leads_to_where_one_is() {
+        let step =
+            |first, front, by: isize, n: usize| (start(first, front, by, n) as isize + by).rem_euclid(n as isize);
+        assert_eq!((step(7, 7, 1, 3), step(7, 7, -1, 3)), (1, 2));
+        // From the desktop.
+        assert_eq!((step(7, 0, 1, 3), step(7, 0, -1, 3)), (0, 2));
+        assert_eq!(step(7, 7, 1, 1), 0);
     }
     #[test]
     fn any_number_of_windows_fits() {

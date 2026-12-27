@@ -1,6 +1,8 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! Pop-up glass menus, used by both the menu bar and the dock.
 use crate::config::Surface;
 use crate::dock::{POP, Shared};
+use crate::float::out;
 use crate::gpu::{self, GlassSurface, Gpu, Plate};
 use crate::skin::Skin;
 use crate::win;
@@ -13,6 +15,9 @@ use winit::window::Window;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Act {
     Open(String),
+    /// What Windows' own menu does with a file or app: `runas`, `properties` or `openas`.
+    Verb(String, &'static str),
+    Copy(String),
     Reveal(String),
     Launch(String),
     Activate(isize),
@@ -38,6 +43,10 @@ pub enum Act {
     Command(isize, u32, usize, isize),
     /// An entry of a menu the app draws itself, by its place.
     Choose(isize, Vec<usize>),
+    /// Puts a window there on the monitor at this point.
+    Beside(isize, crate::tile::Spot, (i32, i32)),
+    /// An entry of a menu that was read off the screen, by the names on the way to it.
+    Read(isize, Vec<String>),
     /// A button or page of an app, by its name.
     Pick(isize, String),
     /// A command of an Office program, and its shortcut.
@@ -104,6 +113,8 @@ pub enum Owner {
     Control,
     /// The networks, opened from their own symbol.
     Wifi,
+    /// The player, opened from what the menu bar says is playing.
+    Playing,
     Search,
     Notes,
     /// Beside another menu, from this entry.
@@ -130,7 +141,7 @@ pub struct Popup {
     scene: Scene,
     panel: Option<GlassId>,
     skin: Skin,
-    entries: Vec<Entry>,
+    pub entries: Vec<Entry>,
     pub owner: Option<Owner>,
     /// What closed last and when: the click that closes a menu must not reopen it.
     pub closed: Option<(Owner, Instant)>,
@@ -140,6 +151,8 @@ pub struct Popup {
     /// Text size; rows grow with it.
     zoom: f32,
     hover: Option<usize>,
+    /// Closed, but still fading out for so many seconds.
+    fading: Option<f32>,
     /// The entry whose menu is open beside this one.
     pub mark: Option<usize>,
     since: Instant,
@@ -176,6 +189,7 @@ impl Popup {
             scale: 1.0,
             zoom: 1.0,
             hover: None,
+            fading: None,
             mark: None,
             since: Instant::now(),
             shift: false,
@@ -190,6 +204,9 @@ impl Popup {
         }
         // Hidden first, so the picture of the screen behind it doesn't include the last menu.
         win::set_visible(self.hwnd, false);
+        if self.fading.take().is_some() {
+            win::let_through(self.hwnd, false);
+        }
         self.scale = win::scale(&self.window) as f32;
         let s = self.scale;
         let scr = win::screen();
@@ -254,8 +271,8 @@ impl Popup {
         }
         if let Some(p) = self.panel.take() {
             self.scene.remove(p);
-            while self.scene.update(0.1) {}
         }
+        while self.scene.update(0.1) {}
         self.scene.appearance.dark = self.skin.dark;
         self.scene.appearance.transparency = self.skin.transparency(&sh.cfg.glass);
         self.scene.set_light_angle(sh.cfg.glass.light_angle);
@@ -264,7 +281,7 @@ impl Popup {
             self.scene.add(
                 Glass::new(Rect::new(MARGIN, MARGIN, wide, tall))
                     .shape(Shape::Rounded(self.radius()))
-                    .material(self.skin.material(&sh.cfg.glass)),
+                    .material(self.skin.panel(&sh.cfg.glass)),
             ),
         );
         self.entries = entries;
@@ -282,14 +299,24 @@ impl Popup {
     pub fn close(&mut self) {
         if let Some(o) = self.owner.take() {
             self.closed = Some((o, Instant::now()));
-            win::set_visible(self.hwnd, false);
+            if self.scene.appearance.reduce_motion {
+                return win::set_visible(self.hwnd, false);
+            }
+            (self.fading, self.mark) = (Some(0.0), None);
+            win::fades(self.hwnd);
+            if let Some(p) = self.panel.take() {
+                self.scene.remove(p);
+            }
         }
+    }
+    pub fn fading(&self) -> bool {
+        self.fading.is_some()
     }
 
     /// A new picture of what is behind it.
     pub fn live(&mut self, gpu: &Gpu, px: Option<&[u8]>, rect: (i32, i32, i32, i32)) {
         if let Some(px) = px
-            && self.owner.is_some()
+            && (self.owner.is_some() || self.fading())
             && rect == self.rect
         {
             self.surface
@@ -372,11 +399,23 @@ impl Popup {
 
     /// `other` is whether the pointer is on the menu that belongs to this one.
     pub fn tick(&mut self, gpu: &Gpu, sh: &Shared, dt: f32, c: (i32, i32), other: bool) -> bool {
+        if let Some(t) = &mut self.fading {
+            *t += dt;
+            if *t >= out() {
+                self.fading = None;
+                win::set_visible(self.hwnd, false);
+                win::let_through(self.hwnd, false);
+                return false;
+            }
+            gpu::flow(&mut self.scene, dt);
+            self.draw(gpu);
+            return true;
+        }
         if self.owner.is_none() {
             return false;
         }
         let down = win::mouse_down();
-        if (down && !self.buttons && !self.inside(c) && !other) || win::escape_down() || sh.snap.fullscreen {
+        if (down && !self.buttons && !self.inside(c) && !other) || win::escape_down() || sh.full() {
             self.close();
             return false;
         }
@@ -390,7 +429,9 @@ impl Popup {
         let shift = win::shift_down();
         self.dirty |= shift != self.shift;
         self.shift = shift;
-        let moving = gpu::flow(&mut self.scene, dt) || self.opened.elapsed().as_secs_f32() < 0.2;
+        // The dot that tells of a new version is alive.
+        let dot = !sh.cfg.reduce_motion && self.tells();
+        let moving = gpu::flow(&mut self.scene, dt) || dot || self.opened.elapsed().as_secs_f32() < 0.2;
         if moving || self.dirty {
             self.draw(gpu);
         }
@@ -401,13 +442,28 @@ impl Popup {
     fn radius(&self) -> f32 {
         if self.skin.kind == Surface::Acrylic { 8.0 } else { 14.0 }
     }
+    /// The settings are in it, and there is a new version to be had there.
+    fn tells(&self) -> bool {
+        crate::update::found()
+            && self.entries.iter().any(|e| {
+                matches!(
+                    e,
+                    Entry::Item {
+                        act: Some(Act::Settings),
+                        ..
+                    }
+                )
+            })
+    }
     fn draw(&mut self, gpu: &Gpu) {
         let ink = if self.skin.dark {
             Color32::WHITE
         } else {
             Color32::from_gray(20)
         };
-        let fade = if self.scene.appearance.reduce_motion {
+        let fade = if let Some(t) = self.fading {
+            (1.0 - t / out()).clamp(0.0, 1.0)
+        } else if self.scene.appearance.reduce_motion {
             1.0
         } else {
             (self.opened.elapsed().as_secs_f32() / POP.duration * 2.0).clamp(0.0, 1.0)
@@ -426,10 +482,10 @@ impl Popup {
                         p.rect_filled(
                             r,
                             (8.0 * z).min(10.0),
-                            Color32::from_rgb(10, 116, 240).gamma_multiply(fade),
+                            crate::accent::deep().gamma_multiply(crate::skin::feel().menu * fade),
                         );
                     }
-                    let c = if hot { Color32::WHITE } else { ink.gamma_multiply(fade) };
+                    let c = if hot { Color32::WHITE } else { ink }.gamma_multiply(fade);
                     let mut job = egui::text::LayoutJob::simple_singleline(label.clone(), gpu::font(13.5 * z), c);
                     job.wrap = egui::text::TextWrapping::truncate_at_width(r.width() - 44.0 * z);
                     let g = p.layout_job(job);
@@ -461,11 +517,11 @@ impl Popup {
                     p.rect_filled(
                         r,
                         (8.0 * z).min(10.0),
-                        Color32::from_rgb(10, 116, 240).gamma_multiply(fade),
+                        crate::accent::deep().gamma_multiply(crate::skin::feel().menu * fade),
                     );
                 }
                 let c = if hot {
-                    Color32::WHITE
+                    Color32::WHITE.gamma_multiply(fade)
                 } else {
                     ink.gamma_multiply(if act.is_some() { fade } else { 0.4 * fade })
                 };
@@ -490,6 +546,21 @@ impl Popup {
                 );
                 let g = p.layout_job(job);
                 p.galley(pos2(r.left() + 19.0 * z, r.center().y - g.size().y / 2.0), g, c);
+                if *act == Some(Act::Settings) && crate::update::found() {
+                    let still = self.scene.appearance.reduce_motion;
+                    crate::update::dot(
+                        p,
+                        pos2(r.right() - 13.0 * z, r.center().y),
+                        z,
+                        if hot {
+                            Color32::WHITE
+                        } else {
+                            crate::accent::on(self.skin.dark)
+                        }
+                        .gamma_multiply(fade),
+                        (!still).then(|| self.opened.elapsed().as_secs_f32()),
+                    );
+                }
                 if !hint.is_empty() {
                     p.text(
                         pos2(r.right() - 9.0 * z, r.center().y),

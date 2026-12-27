@@ -1,3 +1,4 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! What is behind the glass, as it happens. Windows hands over a window's new picture whenever it
 //! changes (Windows.Graphics.Capture), so nothing is copied while nothing moves. The glass itself
 //! is never in it, and stays visible in everyone's screenshots.
@@ -9,7 +10,9 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Foundation::TypedEventHandler;
-use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
+use windows::Graphics::Capture::{
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
@@ -76,15 +79,80 @@ impl Device {
     }
 }
 
+/// Whether the desktop's own pictures move along with a moving wallpaper. Where they don't the wallpaper has to be
+/// copied, which costs Windows far more and makes it stutter, so that takes more than one look.
+struct Along {
+    ok: bool,
+    /// What the wallpaper looked like, and which one followed it with how many pictures so far.
+    last: Option<(Vec<u8>, Instant, u32)>,
+    at: Instant,
+    looks: u32,
+    bad: u32,
+    /// Since when, counted in its pictures, it is given another chance.
+    from: Option<(Instant, u32)>,
+}
+impl Along {
+    fn new() -> Self {
+        Self {
+            ok: true,
+            last: None,
+            at: Instant::now(),
+            looks: 0,
+            bad: 0,
+            from: None,
+        }
+    }
+    /// Often at first, then rarely.
+    fn due(&self) -> bool {
+        let often = self.looks < 5 || self.bad > 0;
+        self.ok && self.at.elapsed() > Duration::from_millis(if often { 700 } else { 15_000 })
+    }
+    /// `since` tells one that follows from the next: a window that covers the wallpaper for a while ends it, and
+    /// the new one counts from the start again.
+    fn look(&mut self, now: Option<Vec<u8>>, since: Instant, frames: u32) {
+        (self.at, self.looks) = (Instant::now(), self.looks + 1);
+        let Some(now) = now else {
+            (self.last, self.bad) = (None, 0);
+            return;
+        };
+        if let Some((px, s, f)) = &self.last {
+            if *s != since || *f != frames || px.len() != now.len() {
+                self.bad = 0;
+            } else if *px != now {
+                self.bad += 1;
+            }
+        }
+        self.last = Some((now, since, frames));
+        if self.bad >= 2 {
+            (self.ok, self.from) = (false, None);
+        }
+    }
+    /// While it is copied: pictures that keep coming mean that it does move along.
+    fn again(&mut self, since: Instant, frames: u32) {
+        match self.from {
+            Some((s, f)) if s == since => {
+                if frames.saturating_sub(f) >= 30 {
+                    *self = Self::new();
+                }
+            }
+            _ => self.from = Some((since, frames)),
+        }
+    }
+}
+
 /// One window being followed.
 pub struct Follow {
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     ready: Arc<AtomicBool>,
     size: SizeInt32,
-    /// Its latest picture, kept on the graphics card, and the size of that.
+    /// Its latest picture, on the graphics card, and the size of that.
     pub picture: Option<(ID3D11Texture2D, u32, u32)>,
+    /// That is Windows' own as long as this is kept; copying whole windows all the time would cost far more.
+    held: Option<Direct3D11CaptureFrame>,
     reader: Option<(ID3D11Texture2D, u32, u32)>,
+    /// Which part of the picture is in `reader`, unless there is a newer picture.
+    read: Option<Area>,
     since: Instant,
     frames: u32,
 }
@@ -93,12 +161,20 @@ impl Follow {
     pub fn quietly(dev: &Device, window: isize) -> Result<Self> {
         Self::new(dev, window, sync_channel(1).0, Duration::from_millis(4))
     }
+    /// All that a monitor shows.
+    pub fn monitor(dev: &Device, monitor: windows::Win32::Graphics::Gdi::HMONITOR) -> Result<Self> {
+        let item = unsafe { factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?.CreateForMonitor(monitor)? };
+        Self::of(dev, item, sync_channel(1).0, Duration::from_millis(4))
+    }
     fn new(dev: &Device, window: isize, bell: SyncSender<()>, gap: Duration) -> Result<Self> {
-        let item: GraphicsCaptureItem = unsafe {
+        let item = unsafe {
             factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?.CreateForWindow(win::hwnd(window))?
         };
+        Self::of(dev, item, bell, gap)
+    }
+    fn of(dev: &Device, item: GraphicsCaptureItem, bell: SyncSender<()>, gap: Duration) -> Result<Self> {
         let size = item.Size()?;
-        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&dev.rt, FORMAT, 2, size)?;
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&dev.rt, FORMAT, 3, size)?;
         let session = pool.CreateCaptureSession(&item)?;
         let _ = session.SetIsCursorCaptureEnabled(false);
         // Otherwise Windows sends 60 pictures a second, however many the monitor shows.
@@ -121,10 +197,22 @@ impl Follow {
             ready,
             size,
             picture: None,
+            held: None,
             reader: None,
+            read: None,
             since: Instant::now(),
             frames: 0,
         })
+    }
+    /// There is at least this between two pictures.
+    fn pace(&self, gap: Duration) {
+        let _ = self.session.SetMinUpdateInterval(windows::Foundation::TimeSpan {
+            Duration: gap.as_micros() as i64 * 10,
+        });
+    }
+    /// How large the window was in the newest picture.
+    pub fn size(&self) -> (i32, i32) {
+        (self.size.Width, self.size.Height)
     }
     /// Takes the newest picture, if there is one.
     pub fn pull(&mut self, dev: &Device) -> Result<bool> {
@@ -147,35 +235,52 @@ impl Follow {
         unsafe {
             tex.GetDesc(&mut d);
         }
-        if self.picture.as_ref().is_none_or(|p| (p.1, p.2) != (d.Width, d.Height)) {
-            self.picture = Some((dev.texture(d.Width, d.Height, false)?, d.Width, d.Height));
-        }
-        unsafe {
-            dev.ctx.CopyResource(&self.picture.as_ref().unwrap().0, &tex);
-        }
+        self.read = None;
         let size = f.ContentSize()?;
-        drop(f);
         if size != self.size && size.Width > 0 && size.Height > 0 {
+            // All of Windows' pictures go when they change their size, so this one has to be copied.
+            let own = dev.texture(d.Width, d.Height, false)?;
+            unsafe {
+                dev.ctx.CopyResource(&own, &tex);
+            }
+            self.picture = Some((own, d.Width, d.Height));
+            self.give_back();
+            let _ = f.Close();
             self.size = size;
-            self.pool.Recreate(&dev.rt, FORMAT, 2, size)?;
+            self.pool.Recreate(&dev.rt, FORMAT, 3, size)?;
+        } else {
+            self.picture = Some((tex, d.Width, d.Height));
+            self.give_back();
+            self.held = Some(f);
         }
         self.frames += 1;
         Ok(true)
     }
-    /// Lays the picture over `out`, a picture of `area`; the window's corner is at `left`, `top`.
-    fn draw(&mut self, dev: &Device, out: &mut [u8], area: Area, (left, top, right, bottom): Area) -> Result<()> {
-        let Some((pic, w, h)) = &self.picture else {
-            return Ok(());
-        };
+    fn give_back(&mut self) {
+        if let Some(f) = self.held.take() {
+            let _ = f.Close();
+        }
+    }
+    /// What `area` shows of the picture while the window is at `frame`: left, top, right and bottom on the screen.
+    fn part(&self, area: Area, (left, top, right, bottom): Area) -> Option<Area> {
+        let (_, w, h) = self.picture.as_ref()?;
         let (l, t) = (left.max(area.0), top.max(area.1));
         let (r, b) = (
             right.min(area.0 + area.2).min(left + *w as i32),
             bottom.min(area.1 + area.3).min(top + *h as i32),
         );
-        if l >= r || t >= b {
+        (l < r && t < b).then_some((l, t, r, b))
+    }
+    /// Has the graphics card hand over that part. It takes a moment; ask for all windows first, then `draw`.
+    fn fetch(&mut self, dev: &Device, area: Area, frame: Area) -> Result<()> {
+        let Some((l, t, r, b)) = self.part(area, frame) else {
+            return Ok(());
+        };
+        let ((left, top, ..), (n, rows)) = (frame, ((r - l) as u32, (b - t) as u32));
+        let want = (l - left, t - top, r - left, b - top);
+        if self.read == Some(want) {
             return Ok(());
         }
-        let (n, rows) = ((r - l) as u32, (b - t) as u32);
         if self.reader.as_ref().is_none_or(|s| (s.1, s.2) != (n, rows)) {
             self.reader = Some((dev.texture(n, rows, true)?, n, rows));
         }
@@ -189,7 +294,20 @@ impl Follow {
             back: 1,
         };
         unsafe {
-            dev.ctx.CopySubresourceRegion(to, 0, 0, 0, 0, pic, 0, Some(&from));
+            dev.ctx
+                .CopySubresourceRegion(to, 0, 0, 0, 0, &self.picture.as_ref().unwrap().0, 0, Some(&from));
+        }
+        self.read = Some(want);
+        Ok(())
+    }
+    /// Lays the part that was fetched over `out`, a picture of `area`.
+    fn draw(&self, dev: &Device, out: &mut [u8], area: Area, frame: Area) -> Result<()> {
+        let (Some((l, t, r, b)), Some((to, ..)), true) = (self.part(area, frame), &self.reader, self.read.is_some())
+        else {
+            return Ok(());
+        };
+        let (n, rows) = ((r - l) as u32, (b - t) as u32);
+        unsafe {
             let mut m = D3D11_MAPPED_SUBRESOURCE::default();
             dev.ctx.Map(to, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
             let px = std::slice::from_raw_parts(m.pData as *const u8, (m.RowPitch * (rows - 1) + n * 4) as usize);
@@ -207,6 +325,8 @@ impl Follow {
 }
 impl Drop for Follow {
     fn drop(&mut self) {
+        self.picture = None;
+        self.give_back();
         let _ = self.session.Close();
         let _ = self.pool.Close();
     }
@@ -246,6 +366,34 @@ fn pace(refresh: f32, power: win::Power, cost: f32) -> Duration {
     Duration::from_micros(((ms - (ms * 0.45).min(2.5)) * 1000.0) as u64)
 }
 
+/// Windows that aren't seen right now but may be back any moment, as with Win + D. A new one that follows takes Windows
+/// a tenth of a second and more until its first picture; these have theirs at hand.
+#[derive(Default)]
+struct Rest(Vec<(isize, Instant)>);
+impl Rest {
+    /// Each one costs memory of the graphics card.
+    const MOST: usize = 2;
+    const LONG: Duration = Duration::from_secs(60);
+    const GAP: Duration = Duration::from_millis(500);
+    /// `have` are all that are followed. Returns those that rest from now on, and those that are needed again.
+    fn look(&mut self, have: &[isize], needed: impl Fn(isize) -> bool, now: Instant) -> (Vec<isize>, Vec<isize>) {
+        let (back, still) = self.0.drain(..).partition::<Vec<_>, _>(|r| needed(r.0));
+        self.0 = still;
+        let new: Vec<isize> = have.iter().copied().filter(|h| !needed(*h) && !self.has(*h)).collect();
+        self.0.extend(new.iter().map(|h| (*h, now)));
+        self.0
+            .retain(|r| have.contains(&r.0) && now.saturating_duration_since(r.1) < Self::LONG);
+        let much = self.0.len().saturating_sub(Self::MOST);
+        self.0.drain(..much);
+        (new, back.into_iter().map(|r| r.0).collect())
+    }
+    fn has(&self, h: isize) -> bool {
+        self.0.iter().any(|r| r.0 == h)
+    }
+}
+/// How often a glance is enough.
+const GLANCE: Duration = Duration::from_millis(250);
+
 /// Makes Windows' clock tick every millisecond while it is on.
 struct Fine(bool);
 impl Fine {
@@ -270,11 +418,12 @@ impl Drop for Fine {
 }
 
 /// Runs until `send` says there is nobody left. `busy` is set for every picture that is sent and
-/// cleared by whoever has used it, so pictures never pile up.
+/// cleared by whoever has used it, so pictures never pile up. There is at least `least` between two.
 pub fn run(
     live: Arc<Mutex<Live>>,
     busy: Arc<AtomicBool>,
     again: Arc<AtomicBool>,
+    least: Duration,
     mut send: impl FnMut(Option<Vec<u8>>, Area) -> bool,
 ) {
     unsafe {
@@ -284,15 +433,10 @@ pub fn run(
     let (mut dev, mut broken) = (None::<Device>, None::<Instant>);
     // None: this window can't be followed and is copied now and then instead.
     let mut follow: HashMap<isize, Option<Follow>> = HashMap::new();
+    let mut rest = Rest::default();
     let (mut wall, mut looked) = (None, None::<Instant>);
     // Copies of the wallpaper, for when following the desktop doesn't show it moving.
-    let (mut copy, mut copied, mut desk_ok, mut check, mut checks) = (
-        None::<Vec<u8>>,
-        Instant::now(),
-        true,
-        (None::<Vec<u8>>, 0, Instant::now()),
-        0,
-    );
+    let (mut copy, mut copied, mut took, mut along) = (None::<Vec<u8>>, Instant::now(), Duration::ZERO, Along::new());
     let (mut before, mut last, mut due, mut painted, mut sent) = (
         (Live::Off, vec![]),
         None::<Option<Vec<u8>>>,
@@ -301,9 +445,11 @@ pub fn run(
         Instant::now(),
     );
     let (mut active, mut fine) = (Instant::now(), Fine(false));
+    // When a window last moved, and the desktop's own window, which hardly ever changes.
+    let (mut moving, mut below) = (Instant::now(), None);
     // What one picture costs in ms, and how long to wait between two.
     let mut cost = 0.0f32;
-    let mut gap = pace(win::refresh_rate(), win::power(), cost);
+    let mut gap = pace(win::refresh_rate(), win::power(), cost).max(least);
     loop {
         let want = live.lock().unwrap().clone();
         let (area, windows) = match &want {
@@ -311,12 +457,21 @@ pub fn run(
                 fine.set(false);
                 follow.clear();
                 (last, before.0) = (None, Live::Off);
-                std::thread::sleep(Duration::from_millis(8));
+                // What isn't shown for a while needs no graphics card either.
+                if active.elapsed() > Duration::from_secs(45) {
+                    (dev, copy, along.last) = (None, None, None);
+                }
+                // Whoever wants something else says so.
+                std::thread::park_timeout(Duration::from_millis(500));
                 continue;
             }
-            Live::Wallpaper(a) => (*a, &[][..]),
+            Live::Wallpaper(a) | Live::Glance(a) => (*a, &[][..]),
             Live::Windows(a, w) => (*a, &w[..]),
         };
+        let glance = matches!(want, Live::Glance(_));
+        if glance != matches!(before.0, Live::Glance(_)) {
+            looked = None;
+        }
         // Its own monitor sets the pace, and may have a moving wallpaper of its own.
         if before.0 != want || looked.is_none_or(|l| l.elapsed() > Duration::from_secs(2)) {
             win::here(Some(win::spot_of((area.0, area.1, area.0 + area.2, area.1 + area.3))));
@@ -325,8 +480,16 @@ pub fn run(
         // window sends no new picture. While something goes on that is several times per picture of
         // the monitor, which Windows' usual clock is too coarse for.
         let lively = active.elapsed() < Duration::from_millis(400) || !windows.is_empty() && win::mouse_down();
-        fine.set(lively);
-        let _ = rings.recv_timeout(if lively {
+        fine.set(lively && !glance);
+        let _ = rings.recv_timeout(if glance {
+            if due { gap.saturating_sub(sent.elapsed()) } else { gap }.max(Duration::from_millis(5))
+        } else if due && busy.load(Ordering::Acquire) {
+            Duration::from_millis(1)
+        } else if due {
+            // A picture is waiting until its time has come.
+            gap.saturating_sub(sent.elapsed())
+                .clamp(Duration::from_micros(500), Duration::from_millis(8))
+        } else if lively && moving.elapsed() < Duration::from_millis(400) || !windows.is_empty() && win::mouse_down() {
             (gap / 2).clamp(Duration::from_millis(2), Duration::from_millis(8))
         } else {
             Duration::from_millis(8)
@@ -338,13 +501,18 @@ pub fn run(
         if looked.is_none_or(|l| l.elapsed() > Duration::from_secs(2)) {
             looked = Some(t);
             wall = win::moving_wallpaper();
+            below = win::desktop();
             // It may only have failed for the moment, while the desktop was starting anew.
-            if let Some(d) = win::desktop()
+            if let Some(d) = below
                 && matches!(follow.get(&d.0), Some(None))
             {
                 follow.remove(&d.0);
             }
-            let g = pace(win::refresh_rate(), win::power(), cost);
+            let g = if glance {
+                GLANCE
+            } else {
+                pace(win::refresh_rate(), win::power(), cost).max(least)
+            };
             #[cfg(test)]
             println!(
                 "PACE monitor {} Hz, {:?}, a picture costs {cost:.2} ms, gap {g:?}",
@@ -353,12 +521,26 @@ pub fn run(
             );
             if g != gap {
                 gap = g;
-                for f in follow.values().flatten() {
-                    let _ = f.session.SetMinUpdateInterval(windows::Foundation::TimeSpan {
-                        Duration: gap.as_micros() as i64 * 10,
-                    });
+                for (_, f) in follow.iter().filter(|(h, _)| !rest.has(**h)) {
+                    if let Some(f) = f {
+                        f.pace(gap);
+                    }
                 }
             }
+        }
+        // What stands still is known already.
+        if glance && wall.is_none() {
+            follow.clear();
+            (before, due) = ((want, vec![]), true);
+            if last != Some(None) {
+                last = Some(None);
+                busy.store(true, Ordering::Release);
+                if !send(None, area) {
+                    return;
+                }
+            }
+            std::thread::park_timeout(Duration::from_millis(500));
+            continue;
         }
         if dev.is_none() && broken.is_none_or(|b| b.elapsed() > Duration::from_secs(5)) {
             match Device::new() {
@@ -374,17 +556,35 @@ pub fn run(
             .filter_map(|w| Some((w.0, win::frame(w.0)?)))
             .filter(|(_, f)| f.0 < area.0 + area.2 && f.2 > area.0 && f.1 < area.1 + area.3 && f.3 > area.1)
             .collect();
-        let hidden = places.iter().any(|p| covers(p.1, area));
+        // Our own glass hides nothing: there is something to see around it.
+        let top = places.iter().rposition(|p| covers(p.1, area) && !win::is_glass(p.0));
+        let hidden = top.is_some();
+        // Nor is there anything to see of the windows below that one.
+        let places = places[top.unwrap_or(0)..].to_vec();
         // The desktop, with the wallpaper in it, is a window too.
-        let desk = win::desktop().filter(|_| !hidden);
+        let desk = below.filter(|_| !hidden);
         if before.1 != places {
-            active = t;
+            (active, moving) = (t, t);
         }
         due |= before.0 != want || before.1 != places;
         before = (want.clone(), places.clone());
-        follow.retain(|h, _| desk.is_some_and(|d| d.0 == *h) || places.iter().any(|p| p.0 == *h));
+        let needed = |h: isize| desk.is_some_and(|d| d.0 == h) || places.iter().any(|p| p.0 == h);
+        // One without a picture has nothing to keep.
+        follow.retain(|h, f| needed(*h) || f.as_ref().is_some_and(|f| f.picture.is_some()));
+        let have: Vec<isize> = follow.keys().copied().collect();
+        let (tired, back) = rest.look(&have, needed, t);
+        follow.retain(|h, _| needed(*h) || rest.has(*h));
+        for (all, gap) in [(tired, Rest::GAP), (back, gap)] {
+            for h in all {
+                if let Some(Some(f)) = follow.get(&h) {
+                    f.pace(gap);
+                }
+            }
+        }
         let mut waiting = false;
         if let Some(d) = &dev {
+            // Only so that theirs is a new one: nothing shows it.
+            follow.retain(|h, f| !rest.has(*h) || f.as_mut().is_some_and(|f| f.pull(d).is_ok()));
             for h in desk.iter().map(|d| d.0).chain(places.iter().map(|p| p.0)) {
                 let f = follow
                     .entry(h)
@@ -413,27 +613,23 @@ pub fn run(
             continue;
         }
         let followed = |h: isize| matches!(follow.get(&h), Some(Some(_)));
-        // Does the desktop's picture move along with the wallpaper? Often at first, then rarely.
+        // Does the desktop's picture move along with the wallpaper?
         if let (Some(w), Some(d)) = (wall, desk)
-            && desk_ok
-            && followed(d.0)
-            && check.2.elapsed() > Duration::from_millis(if checks < 5 { 700 } else { 15_000 })
+            && let Some(Some(f)) = follow.get(&d.0)
         {
-            let (now, frames) = (
-                win::grab_wallpaper(w, area),
-                follow[&d.0].as_ref().map_or(0, |f| f.frames),
-            );
-            if check.0.is_some()
-                && check.0.as_ref().map(Vec::len) == now.as_ref().map(Vec::len)
-                && check.0 != now
-                && check.1 == frames
-            {
-                desk_ok = false;
+            if along.due() {
+                along.look(win::grab_wallpaper(w, area), f.since, f.frames);
+                if !along.ok {
+                    crate::config::detail(|| "the desktop's picture stands still, so the wallpaper is copied".into());
+                }
+            } else if !along.ok {
+                along.again(f.since, f.frames);
+                if along.ok {
+                    crate::config::detail(|| "the desktop's picture moves again".into());
+                }
             }
-            check = (now, frames, Instant::now());
-            checks += 1;
         }
-        let from_copies = wall.is_some() && !hidden && !(desk_ok && desk.is_some_and(|d| followed(d.0)));
+        let from_copies = wall.is_some() && !hidden && !(along.ok && desk.is_some_and(|d| followed(d.0)));
         if from_copies
             && (copied.elapsed()
                 > Duration::from_millis(if active.elapsed() < Duration::from_millis(200) {
@@ -441,10 +637,14 @@ pub fn run(
                 } else {
                     33
                 })
+                .max(if glance { gap } else { Duration::ZERO })
+                // Never more than a quarter of the time: Windows draws nothing else meanwhile.
+                .max(took * 4)
                 || copy.as_ref().is_none_or(|c| c.len() != (area.2 * area.3 * 4) as usize))
         {
             copied = Instant::now();
             let now = win::grab_wallpaper(wall.unwrap(), area);
+            took = copied.elapsed();
             due |= now != copy;
             copy = now;
         }
@@ -463,14 +663,22 @@ pub fn run(
                 _ => (blank(), false),
             };
             let mut failed = false;
+            // First have everything handed over, then wait for it only once.
+            if let Some(dev) = &dev {
+                for (h, frame) in desk.iter().filter(|_| !from_copies).chain(&places) {
+                    if let Some(Some(f)) = follow.get_mut(h) {
+                        failed |= f.fetch(dev, area, *frame).is_err();
+                    }
+                }
+            }
             if let (false, Some(d), Some(dev)) = (from_copies, desk, &dev)
-                && let Some(Some(f)) = follow.get_mut(&d.0)
+                && let Some(Some(f)) = follow.get(&d.0)
             {
                 any = true;
                 failed |= f.draw(dev, &mut out, area, d.1).is_err();
             }
             for (h, frame) in &places {
-                match (follow.get_mut(h), &dev) {
+                match (follow.get(h), &dev) {
                     (Some(Some(f)), Some(dev)) => {
                         any = true;
                         failed |= f.draw(dev, &mut out, area, *frame).is_err();
@@ -485,6 +693,8 @@ pub fn run(
             if failed {
                 follow.clear();
                 (dev, due) = (None, true);
+                // A graphics card that starts anew isn't ready at once, and every attempt costs a lot.
+                std::thread::sleep(Duration::from_millis(250));
                 continue;
             }
             // Nothing could be copied: better the picture there is than a black one.
@@ -589,6 +799,56 @@ pub fn film() -> Film {
 mod tests {
     use super::*;
     #[test]
+    fn hidden_windows_rest_for_a_while() {
+        let (mut r, t) = (Rest::default(), Instant::now());
+        assert_eq!(r.look(&[1, 2], |_| true, t), (vec![], vec![]));
+        // Win + D and back.
+        assert_eq!(r.look(&[1, 2], |h| h == 2, t), (vec![1], vec![]));
+        assert_eq!(r.look(&[1, 2], |h| h == 2, t), (vec![], vec![]));
+        assert_eq!(r.look(&[1, 2], |_| true, t), (vec![], vec![1]));
+        assert!(!r.has(1));
+        // Only the last ones, not for ever, and none that is gone.
+        for h in 1..=4 {
+            // Those that don't rest are let go of.
+            let have: Vec<isize> = (1..=h).filter(|o| *o == h || r.has(*o)).collect();
+            r.look(&have, |_| false, t + Duration::from_millis(h as u64));
+        }
+        assert!(!r.has(1) && !r.has(2) && r.has(3) && r.has(4));
+        r.look(&[4], |_| false, t + Duration::from_secs(1));
+        assert!(!r.has(3) && r.has(4));
+        r.look(&[4], |_| false, t + Duration::from_secs(70));
+        assert!(!r.has(4));
+    }
+    #[test]
+    fn the_wallpaper_is_only_copied_if_it_must_be() {
+        let (one, two) = (Instant::now(), Instant::now() + Duration::from_secs(1));
+        let px = |c: u8| Some(vec![c; 8]);
+        // Covered in between: another one follows it, which by chance has as many pictures.
+        let mut a = Along::new();
+        a.look(px(1), one, 1);
+        a.look(px(2), two, 1);
+        a.look(px(3), one, 1);
+        assert!(a.ok && a.bad == 0);
+        // Its pictures come, or nothing moves.
+        for i in 0..9 {
+            a.look(px(i), one, i as u32 + 2);
+        }
+        a.look(px(8), one, 10);
+        assert!(a.ok && a.bad == 0);
+        // It moves and no picture comes, twice.
+        a.look(px(20), one, 10);
+        assert!(a.ok);
+        a.look(px(21), one, 10);
+        assert!(!a.ok && !a.due());
+        // One picture now and then is no sign yet; many are, but only of the same one.
+        a.again(one, 10);
+        a.again(one, 12);
+        a.again(two, 90);
+        assert!(!a.ok);
+        a.again(two, 120);
+        assert!(a.ok);
+    }
+    #[test]
     fn the_pace_suits_the_pc() {
         use win::Power::*;
         let rate = |hz, p, cost| {
@@ -617,6 +877,34 @@ mod tests {
         lay(&mut out, &[10, 20, 30, 255, 0, 0, 0, 0, 0, 0, 100, 127]);
         assert_eq!(out, [30, 20, 10, 0, 100, 100, 100, 0, 150, 50, 50, 0]);
         assert!(covers((0, 0, 10, 10), (2, 2, 8, 8)) && !covers((0, 0, 9, 10), (2, 2, 8, 8)));
+    }
+    /// Follows the desktop for SECS seconds; shows nothing. The memory it takes must not grow with every picture.
+    #[test]
+    #[ignore]
+    fn following_takes_no_more_and_more_memory() {
+        let live = Arc::new(Mutex::new(Live::Wallpaper((0, 0, 1920, 60))));
+        let busy = Arc::new(AtomicBool::new(false));
+        let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (l, b, c) = (live.clone(), busy.clone(), n.clone());
+        std::thread::spawn(move || {
+            run(l, b.clone(), Default::default(), Duration::ZERO, move |_, _| {
+                b.store(false, Ordering::Release);
+                c.fetch_add(1, Ordering::Relaxed);
+                true
+            })
+        });
+        let secs = std::env::var("SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(25);
+        std::thread::sleep(Duration::from_secs(5));
+        let (from, first) = (win::memory(), n.load(Ordering::Relaxed));
+        for i in 0..secs / 5 {
+            std::thread::sleep(Duration::from_secs(5));
+            let (kb, k) = (win::memory(), n.load(Ordering::Relaxed) - first);
+            println!(
+                "MEMORY {} s: {kb} KB, {k} pictures, {:.0} bytes each",
+                i * 5 + 5,
+                (kb as f64 - from as f64) * 1024.0 / k.max(1) as f64
+            );
+        }
     }
     /// Counts the pictures of another program's window: HWND=… SECS=…
     #[test]
@@ -724,7 +1012,7 @@ mod tests {
         let (tx, rx) = channel();
         let (l, b) = (live.clone(), busy.clone());
         std::thread::spawn(move || {
-            run(l, b.clone(), Default::default(), move |px, _| {
+            run(l, b.clone(), Default::default(), Duration::ZERO, move |px, _| {
                 b.store(false, Ordering::Release);
                 tx.send(px).is_ok()
             })
@@ -863,7 +1151,7 @@ mod tests {
         let (tx, rx) = channel();
         let b = busy.clone();
         std::thread::spawn(move || {
-            run(live, b.clone(), Default::default(), move |px, _| {
+            run(live, b.clone(), Default::default(), Duration::ZERO, move |px, _| {
                 b.store(false, Ordering::Release);
                 tx.send((Instant::now(), px)).is_ok()
             })
@@ -1114,7 +1402,9 @@ mod recorder {
                         .GetInterface::<ID3D11Texture2D>()
                         .unwrap();
                     let t = Instant::now();
-                    let Ok((w, h, px)) = small(&dev, &tex) else { continue };
+                    let Ok((w, h, px)) = small(&dev, &tex) else {
+                        continue;
+                    };
                     let mut all = shots.lock().unwrap();
                     let q = all.entry(name.clone()).or_default();
                     q.push_back(Shot { t, w, h, px });

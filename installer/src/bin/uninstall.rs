@@ -1,3 +1,4 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! Removes mac larp: `uninstall.exe [--quiet]`. Settings stay unless their box is ticked.
 #![windows_subsystem = "windows"]
 use maclarp_setup::*;
@@ -76,6 +77,7 @@ fn remove(dir: &Path) -> Result<()> {
             let _ = std::fs::remove_file(s);
         }
         forget(RUN, w!("mac larp"));
+        forget_task();
         unsafe {
             let _ = RegDeleteTreeW(HKEY_CURRENT_USER, LISTED);
         }

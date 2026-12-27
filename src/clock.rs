@@ -1,3 +1,4 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! One step of everything that moves for every picture the display shows, in time with it.
 use crate::win;
 use std::time::{Duration, Instant};
@@ -30,14 +31,17 @@ thread_local! { static LONG: std::cell::RefCell<Vec<(&'static str, f32)>> = cons
 pub fn timed(what: &'static str) -> Timed {
     Timed(
         what,
-        COUNTS.load(std::sync::atomic::Ordering::Relaxed).then(Instant::now),
+        (COUNTS.load(std::sync::atomic::Ordering::Relaxed) || crate::config::detailed()).then(Instant::now),
     )
 }
 impl Drop for Timed {
     fn drop(&mut self) {
         if let Some(t) = self.1 {
             let ms = t.elapsed().as_secs_f32() * 1000.0;
-            if ms > 2.0 {
+            if ms > 40.0 {
+                crate::config::detail(|| format!("slow: {} took {ms:.0} ms", self.0));
+            }
+            if ms > 2.0 && COUNTS.load(std::sync::atomic::Ordering::Relaxed) {
                 LONG.with_borrow_mut(|l| l.push((self.0, ms)));
             }
         }

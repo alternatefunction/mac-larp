@@ -1,3 +1,4 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! New notifications: panes of glass that slide in at the top right, the newest first.
 use crate::config::Art;
 use crate::dock::Shared;
@@ -70,7 +71,7 @@ fn button(v: &[Rect]) -> Option<Rect> {
     })
 }
 fn cross(r: Rect) -> Rect {
-    Rect::from_center_size(r.right_top() + vec2(-4.0, 4.0), vec2(22.0, 22.0))
+    Rect::from_center_size(r.left_top() + vec2(4.0, 4.0), vec2(22.0, 22.0))
 }
 
 impl Popups {
@@ -200,7 +201,7 @@ impl Popups {
         if !self.float.open {
             return false;
         }
-        if hide || !sh.cfg.notes.popups || (sh.snap.fullscreen && !sh.cfg.notes.fullscreen) {
+        if hide || !sh.cfg.notes.popups || ((sh.snap.fullscreen || sh.quiet) && !sh.cfg.notes.fullscreen) {
             self.close();
             return false;
         }
@@ -274,7 +275,7 @@ impl Popups {
         self.float.paint_many(gpu, &alphas, |p| {
             if let Some(b) = all {
                 if hover == Some((ALL, false)) {
-                    p.rect_filled(b, b.height() / 2.0, ink.gamma_multiply(0.14));
+                    p.rect_filled(b, b.height() / 2.0, ink.gamma_multiply(crate::skin::marks().pointed));
                 }
                 p.text(b.center(), Align2::CENTER_CENTER, CLEAR, gpu::bold(LETTERS), ink);
             }
@@ -305,7 +306,7 @@ impl Popups {
                 high[k] = (tall + 26.0).max(60.0);
                 let Some(r) = place[k] else { continue };
                 if hover == Some((n.id, false)) {
-                    p.rect_filled(r, round.min(r.height() / 2.0), pale(0.07));
+                    p.rect_filled(r, round.min(r.height() / 2.0), pale(crate::skin::marks().pointed));
                 }
                 let pic = Rect::from_center_size(pos2(r.left() + 32.0, r.center().y), vec2(36.0, 36.0));
                 match icons.get(&n.app).and_then(|i| i.as_ref()) {

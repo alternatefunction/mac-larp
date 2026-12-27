@@ -1,3 +1,4 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! Apple's "Clear" icon look: the artwork alone, in translucent white, straight on the dock's
 //! glass or on the icon's own background turned into glass.
 use crate::config::Art;
@@ -271,6 +272,18 @@ fn from_shape(img: &RgbaImage) -> Option<Marks> {
 
 /// Shades of white following the icon's own light and dark parts.
 pub fn from_shades(img: &RgbaImage) -> Vec<f32> {
+    shades(img, 0.52, 0.0)
+}
+/// The darkest part is `least` white. Where two colours meet there is a gap that takes `gap` of the white away, so
+/// parts of the same brightness don't run into one another.
+pub fn shades(img: &RgbaImage, least: f32, gap: f32) -> Vec<f32> {
+    let reach = (img.width().max(img.height()) / 90).max(1);
+    let meets = |x: u32, y: u32| {
+        let at = |x: u32, y: u32| straight(img.get_pixel(x.min(img.width() - 1), y.min(img.height() - 1)));
+        let far = |a: (Rgb, f32), b: (Rgb, f32)| if a.1 > 0.9 && b.1 > 0.9 { dist(a.0, b.0) } else { 0.0 };
+        let (l, t) = (x.saturating_sub(reach), y.saturating_sub(reach));
+        far(at(l, y), at(x + reach, y)).max(far(at(x, t), at(x, y + reach)))
+    };
     let mut l: Vec<f32> = img
         .pixels()
         .filter(|p| p.0[3] > 200)
@@ -279,14 +292,20 @@ pub fn from_shades(img: &RgbaImage) -> Vec<f32> {
     l.sort_by(f32::total_cmp);
     let q = |f: f32| l.get((l.len() as f32 * f) as usize).copied().unwrap_or(1.0);
     let (lo, hi) = (q(0.04), q(0.96));
-    img.pixels()
-        .map(|p| {
+    img.enumerate_pixels()
+        .map(|(x, y, p)| {
             let (c, a) = straight(p);
-            a * if hi - lo < 0.08 {
+            let white = if hi - lo < 0.08 {
                 0.95
             } else {
-                0.52 + 0.46 * smooth(0.0, 1.0, (luma(c) - lo) / (hi - lo))
-            }
+                least + (0.98 - least) * smooth(0.0, 1.0, (luma(c) - lo) / (hi - lo))
+            };
+            let cut = if gap > 0.0 && a > 0.0 {
+                gap * smooth(0.16, 0.42, meets(x, y))
+            } else {
+                0.0
+            };
+            a * white * (1.0 - cut)
         })
         .collect()
 }

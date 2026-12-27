@@ -1,4 +1,6 @@
-# Working on mac larp
+# How mac larp is built
+
+mac larp is not open source: see [LICENSE](LICENSE). Bug reports are welcome as issues; pull requests aren't taken. These notes are for whoever maintains it.
 
 ## Layout
 
@@ -17,6 +19,11 @@ One loop in `src/main.rs` owns every window and draws them. Whatever may take lo
 | `notes.rs`, `popups.rs`, `banners.rs`, `toast.rs` | Notifications |
 | `screens.rs` | Other monitors |
 | `gpu.rs`, `skin.rs`, `float.rs`, `live.rs` | Drawing, materials, floating panes, the live picture behind the glass |
+| `fill.rs`, `tile.rs`, `zoom.rs` | Maximizing with room at the sides, tiling |
+| `level.rs`, `bright.rs` | The volume and brightness popup, brightness of every monitor |
+| `beat.rs`, `fade.rs`, `accent.rs` | Sound bars, fading, the accent color |
+| `handles.rs`, `sight.rs` | Menus from Windows' own table, and those that apps only draw |
+| `login.rs`, `update.rs` | Starting with Windows, updates |
 | `icons.rs`, `clear.rs`, `mac.rs`, `glyph.rs` | Icons |
 | `win.rs` | Calls into Windows |
 | `installer/` | The installer and the uninstaller |

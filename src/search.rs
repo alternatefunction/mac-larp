@@ -1,10 +1,11 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! The search that opens over everything, like Spotlight: apps, windows, files, settings, sums.
-use crate::config::{Hotkey, SearchCfg, Surface};
+use crate::config::{Hotkey, Pin, SearchCfg, Surface};
 use crate::dock::Shared;
 use crate::gpu::{self, GlassSurface, Gpu, Plate};
 use crate::icons::{self, Icons};
 use crate::index::Found;
-use crate::menu::Act;
+use crate::menu::{Act, Entry, item};
 use crate::skin::Skin;
 use crate::start::{self, Home};
 use crate::win::{self, App, Win};
@@ -217,14 +218,140 @@ const RAISE: Duration = Duration::from_millis(80);
 /// How long another window must have the keyboard before the search closes.
 const LOST: Duration = Duration::from_millis(60);
 /// How long it takes to fade out, in seconds.
-const OUT: f32 = 0.18;
+const OUT: f32 = 0.09;
+fn out() -> f32 {
+    OUT / crate::skin::feel().leave
+}
+/// How much faster than usual its glass appears and leaves, and how long its text takes to fade in, in seconds.
+const PACE: f32 = 3.0;
+const IN: f32 = 0.05;
 /// The window the search opened over, and when it closed again.
 static OVER: Mutex<(isize, Option<Instant>)> = Mutex::new((0, None));
+/// The menu bar or the dock, brought out over a full-screen app, and that app: it had to give away the keyboard, or it
+/// would have kept the pointer too. And since when it is to have it back, and when it was last given.
+static HELD: Mutex<(isize, isize, Option<(Instant, Instant)>)> = Mutex::new((0, 0, None));
+/// The last window in front that wasn't one of the shell's.
+static REAL: Mutex<isize> = Mutex::new(0);
+/// The same press of the Windows key may open Windows' own Start menu, which is closed at once. Nobody went there.
+fn past_shell(foreground: isize) -> isize {
+    let mut real = REAL.lock().unwrap();
+    if foreground == *real {
+        return foreground;
+    }
+    if foreground == 0 || win::is_shell(win::hwnd(foreground)) {
+        return *real;
+    }
+    *real = foreground;
+    foreground
+}
+/// One of our windows takes the keyboard from a full-screen app.
+pub fn hold(ours: isize) {
+    if win::AWAY == 0 {
+        let game = in_front(win::foreground());
+        *HELD.lock().unwrap() = (ours, game, None);
+        win::take_keyboard(ours);
+    }
+}
+/// It gets it back, unless one has gone somewhere else meanwhile.
+pub fn give_back() {
+    let mut held = HELD.lock().unwrap();
+    if held.0 == 0 {
+        return;
+    }
+    // Windows' Start menu may have it just now, and before that the app or we.
+    let real = past_shell(win::foreground());
+    if real != held.0 && real != held.1 {
+        crate::config::detail(|| format!("the full-screen app doesn't get the keyboard back: {real} has it"));
+        *held = (0, 0, None);
+        return;
+    }
+    let (now, game) = (Instant::now(), held.1);
+    held.2 = Some((now, now));
+    drop(held);
+    crate::config::detail(|| "the full-screen app gets the keyboard back".into());
+    win::activate(game);
+}
+/// Another window was chosen: then the full-screen app gets nothing back, though it may be in front for a moment on
+/// the way there. True if it had given away the keyboard.
+pub fn leave_for(h: isize) -> bool {
+    let mut held = HELD.lock().unwrap();
+    let leaves = goes_elsewhere(*held, h);
+    if leaves {
+        *held = (0, 0, None);
+    }
+    leaves
+}
+fn goes_elsewhere((ours, game, _): (isize, isize, Option<(Instant, Instant)>), h: isize) -> bool {
+    ours != 0 && h != 0 && h != game && h != ours
+}
+/// Whether one has gone back to that app by a click on it. Only once we really had the keyboard, which takes a moment.
+pub fn went_back() -> bool {
+    static HAD: Mutex<isize> = Mutex::new(0);
+    let (ours, game, back) = *HELD.lock().unwrap();
+    let mut had = HAD.lock().unwrap();
+    if ours == 0 || back.is_some() {
+        *had = 0;
+        return false;
+    }
+    let front = win::foreground();
+    if front == ours {
+        *had = ours;
+    }
+    front == game && *had == ours
+}
+/// What to do about an app that is to have the keyboard back.
+#[derive(PartialEq, Debug)]
+enum Back {
+    Done,
+    Wait,
+    Again,
+}
+fn back(has: bool, elsewhere: bool, since: Duration, tried: Duration) -> Back {
+    // Windows' Start menu may still take it on its way out.
+    if elsewhere || since > Duration::from_secs(2) || has && since > Duration::from_millis(500) {
+        Back::Done
+    } else if !has && tried > Duration::from_millis(120) {
+        Back::Again
+    } else {
+        Back::Wait
+    }
+}
+/// Sees to it that it really gets it. True until then.
+pub fn giving_back() -> bool {
+    let mut held = HELD.lock().unwrap();
+    let (ours, game, Some((since, tried))) = *held else {
+        return false;
+    };
+    let front = win::foreground();
+    let real = past_shell(front);
+    match back(
+        front == game,
+        real != ours && real != game,
+        since.elapsed(),
+        tried.elapsed(),
+    ) {
+        Back::Done => *held = (0, 0, None),
+        Back::Wait => return true,
+        Back::Again => {
+            held.2 = Some((since, Instant::now()));
+            drop(held);
+            win::activate(game);
+            return true;
+        }
+    }
+    false
+}
 /// The window that is really in front: a game under the search still counts, until it has the keyboard back.
 pub fn in_front(foreground: isize) -> isize {
+    let foreground = past_shell(win::before_opener(foreground));
+    let (ours, game, _) = *HELD.lock().unwrap();
+    if ours != 0 && foreground == ours {
+        return game;
+    }
     let o = *OVER.lock().unwrap();
     if o.0 != 0 && o.1.is_none_or(|t| t.elapsed().as_millis() < 500) {
-        o.0
+        // Opened from the bar over a game, that is what lies below both.
+        if ours != 0 && o.0 == ours { game } else { o.0 }
     } else {
         foreground
     }
@@ -290,6 +417,18 @@ enum Hit {
     Web(String),
 }
 impl Hit {
+    /// Which of `PARTS` it belongs to.
+    fn part(&self) -> usize {
+        match self {
+            Hit::Sum(..) => 0,
+            Hit::App(..) => 1,
+            Hit::File(_, true) => 2,
+            Hit::File(_, false) => 3,
+            Hit::Window(..) => 4,
+            Hit::Page(..) | Hit::Do(..) => 5,
+            Hit::Web(_) => 6,
+        }
+    }
     fn name(&self) -> String {
         match self {
             Hit::App(_, n) | Hit::Window(_, n, _) => n.clone(),
@@ -327,6 +466,86 @@ impl Hit {
         }
     }
 }
+
+/// Programs Windows can run as administrator.
+const PROGRAMS: [&str; 6] = ["exe", "bat", "cmd", "com", "msc", "lnk"];
+
+fn is_program(p: &Path) -> bool {
+    p.extension()
+        .is_some_and(|e| PROGRAMS.iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+/// The menu that a right click opens, with what Windows offers for it (see `win::verbs`). Empty if there is nothing.
+fn menu_of(hit: &Hit, sh: &Shared, verbs: &[String]) -> Vec<Entry> {
+    let can = |v: &str| verbs.iter().any(|x| x == v);
+    let file = |v: &mut Vec<Entry>, path: &str| {
+        v.push(item("Show in File Explorer", Act::Reveal(path.into())));
+        v.push(item("Copy path", Act::Copy(path.into())));
+        v.push(item("Properties", Act::Verb(path.into(), "properties")));
+    };
+    match hit {
+        Hit::App(id, name) => {
+            let mut v = vec![item("Open", open_app(id, sh))];
+            // Without an answer from Windows in time: every ordinary program can be run that way.
+            let program = |t: String| is_program(Path::new(&t));
+            if can("runas") || verbs.is_empty() && file_of(id, sh).is_some_and(program) {
+                v.push(item("Run as administrator", Act::Verb(win::app_path(id), "runas")));
+            }
+            v.push(Entry::Line);
+            v.push(if sh.pins().iter().any(|p| p.id == *id) {
+                item("Remove from Dock", Act::Unpin(id.clone()))
+            } else {
+                item("Keep in Dock", Act::Pin(id.clone(), name.clone()))
+            });
+            if let Some(t) = file_of(id, sh) {
+                file(&mut v, &t);
+            }
+            if can("uninstall") {
+                // Windows asks there before anything is gone.
+                let page = match id.split_once('!') {
+                    Some((family, _)) => format!("ms-settings:appsfeatures-app?{family}"),
+                    None => "ms-settings:appsfeatures".into(),
+                };
+                v.extend([Entry::Line, item("Uninstall\u{2026}", Act::Open(page))]);
+            }
+            v
+        }
+        Hit::File(p, folder) => {
+            let path = p.to_string_lossy().into_owned();
+            let mut v = vec![item("Open", Act::Open(path.clone()))];
+            if is_program(p) && !folder {
+                v.push(item("Run as administrator", Act::Verb(path.clone(), "runas")));
+            } else if !folder {
+                v.push(item("Open with\u{2026}", Act::Verb(path.clone(), "openas")));
+            }
+            v.push(Entry::Line);
+            file(&mut v, &path);
+            v
+        }
+        _ => vec![],
+    }
+}
+/// The program of an app, unless it only exists as a package.
+fn file_of(id: &str, sh: &Shared) -> Option<String> {
+    let t = &sh.apps.iter().find(|a| a.id == id)?.target;
+    Path::new(t).is_absolute().then(|| t.clone())
+}
+/// Its window if it has one, or else the app.
+fn open_app(id: &str, sh: &Shared) -> Act {
+    match sh.snap.windows.iter().filter(|w| w.app == id).min_by_key(|w| w.z) {
+        Some(w) => Act::Activate(w.hwnd),
+        None => Act::Launch(id.into()),
+    }
+}
+/// A right click whose menu waits for Windows to say what it offers.
+struct Right {
+    hit: Hit,
+    at: (i32, i32),
+    since: Instant,
+    verbs: std::sync::mpsc::Receiver<Vec<String>>,
+}
+/// Windows may take this long, or the menu comes without its answer.
+const ANSWER: Duration = Duration::from_millis(700);
 
 const PAGES: &[(&str, &str, &str)] = &[
     (
@@ -387,26 +606,24 @@ const PAGES: &[(&str, &str, &str)] = &[
 
 /// Enough files to choose from.
 fn known(q: &str) -> Vec<Found> {
-    crate::index::search(q, 60)
+    crate::index::search(q, 200)
 }
-/// At most `most` results, the best first. An empty search finds nothing.
+/// What fits into `room`, part by part, the best of each first. An empty search finds nothing.
+/// Apps in the dock (`pins`) and open ones come before others that fit as well.
 fn find(
     q: &str,
     apps: &[App],
     windows: &[Win],
     files: &dyn Fn(&str) -> Vec<Found>,
     cfg: &SearchCfg,
-    most: usize,
+    pins: &[Pin],
+    room: f32,
 ) -> Vec<Hit> {
     let q = q.trim();
     if q.is_empty() {
         return vec![];
     }
     let low = q.to_lowercase();
-    let mut out: Vec<Hit> = sum(q)
-        .map(|v| Hit::Sum(q.trim_end_matches('=').trim().into(), v))
-        .into_iter()
-        .collect();
     let mut v: Vec<(u32, usize, Hit)> = vec![];
     let mut add = |r: Option<u8>, less: u32, long: usize, h: Hit| {
         if let Some(r) = r {
@@ -414,9 +631,11 @@ fn find(
         }
     };
     for a in apps {
+        let known = pins.iter().any(|p| p.id == a.id) || windows.iter().any(|w| w.app == a.id);
+        // Any word of a name one knows is as good as its first: "c" means Google Chrome, too.
         add(
-            rank(&a.name, &low),
-            0,
+            rank(&a.name, &low).map(|r| if known && r < 2 { 0 } else { r }),
+            if known || a.name.to_lowercase() == low { 0 } else { 1 },
             a.name.len(),
             Hit::App(a.id.clone(), a.name.clone()),
         );
@@ -474,29 +693,36 @@ fn find(
     if cfg.files && low.chars().count() > 1 {
         for f in files(&low) {
             v.push((
-                f.score,
+                fits(&f, &low),
                 f.path.file_name().map_or(0, |n| n.len()),
                 Hit::File(f.path, f.folder),
             ));
         }
     }
     v.sort_by_key(|a| (a.0, a.1));
-    let web = cfg.web as usize;
-    let (mut n, mut seen) = (0, std::collections::HashSet::new());
-    let mut folders: HashMap<PathBuf, u32> = HashMap::new();
-    for (_, _, h) in v {
-        if out.len() + web >= most {
-            break;
-        }
-        if matches!(h, Hit::Window(..)) {
-            if n >= 3 {
-                continue;
-            }
-            n += 1;
+    let mut seen = std::collections::HashSet::new();
+    let mut parents: HashMap<PathBuf, u32> = HashMap::new();
+    let mut parts: [Vec<Hit>; PARTS.len()] = Default::default();
+    if let Some(s) = sum(q) {
+        parts[0].push(Hit::Sum(q.trim_end_matches('=').trim().into(), s));
+    }
+    if cfg.web {
+        parts[PARTS.len() - 1].push(Hit::Web(q.into()));
+    }
+    // What has the same name as one above it only comes where there is room left.
+    let mut names = std::collections::HashSet::new();
+    let (first, again): (Vec<_>, Vec<_>) = v
+        .into_iter()
+        .map(|(_, _, h)| h)
+        .partition(|h| !matches!(h, Hit::File(..)) || names.insert((h.part(), h.name().to_lowercase())));
+    for h in first.into_iter().chain(again) {
+        let k = h.part();
+        if parts[k].len() >= PARTS[k].1 {
+            continue;
         }
         // A folder of files with nearly the same name would fill the list.
-        if let Hit::File(p, _) = &h {
-            let n = folders.entry(p.parent().unwrap_or(p).into()).or_default();
+        if let Hit::File(p, false) = &h {
+            let n = parents.entry(p.parent().unwrap_or(p).into()).or_default();
             if *n >= 3 {
                 continue;
             }
@@ -506,12 +732,62 @@ fn find(
         if matches!(h, Hit::App(..)) && !seen.insert(h.name().to_lowercase()) {
             continue;
         }
-        out.push(h);
+        parts[k].push(h);
     }
-    if cfg.web {
-        out.push(Hit::Web(q.into()));
+    // Where there is less room every part gives up some, the longest one first; the apps are the last to.
+    loop {
+        let all: Vec<Hit> = parts.iter().flatten().cloned().collect();
+        if rows(&all).1 <= room {
+            return all;
+        }
+        let longest = (2..PARTS.len() - 1).rev().max_by_key(|k| parts[*k].len());
+        let k = longest.filter(|k| !parts[*k].is_empty()).unwrap_or(1);
+        if parts[k].pop().is_none() {
+            return all;
+        }
     }
-    out
+}
+/// How far down a file or folder belongs: the very name that was typed comes first, the insides of programs last.
+fn fits(f: &Found, q: &str) -> u32 {
+    const INSIDES: [&str; 18] = [
+        "dll", "sys", "log", "tmp", "pak", "dat", "db", "bin", "mui", "pdb", "lib", "obj", "manifest", "cache", "etl",
+        "node", "map", "pyc",
+    ];
+    let part = |s: Option<&std::ffi::OsStr>| s.unwrap_or_default().to_string_lossy().to_lowercase();
+    if !f.folder && INSIDES.contains(&part(f.path.extension()).as_str()) && !q.contains('.') {
+        return f.score + 40;
+    }
+    let same = part(f.path.file_name()) == q || !f.folder && part(f.path.file_stem()) == q;
+    if same { f.score.saturating_sub(9) } else { f.score }
+}
+/// The parts of the list from the top, and how many results each has at most.
+const PARTS: [(&str, usize); 7] = [
+    ("", 1),
+    ("Apps", 5),
+    ("Folders", 3),
+    ("Files", 4),
+    ("Open windows", 3),
+    ("Settings", 3),
+    ("", 1),
+];
+/// Where every result is below the top of the list, and how tall the list is. Each part has its name above it.
+fn rows(hits: &[Hit]) -> (Vec<f32>, f32) {
+    let (mut y, mut last) = (0.0, None);
+    let v = hits
+        .iter()
+        .map(|h| {
+            let k = h.part();
+            if last != Some(k) {
+                // The first part has the line below the field.
+                y += if last.is_some() { APART } else { 0.0 };
+                y += if PARTS[k].0.is_empty() { APART } else { NAME + FIRST };
+                last = Some(k);
+            }
+            y += ROW;
+            y - ROW
+        })
+        .collect();
+    (v, y + APART + 2.0)
 }
 fn encoded(q: &str) -> String {
     q.bytes()
@@ -530,27 +806,39 @@ fn encoded(q: &str) -> String {
 const MARGIN: f32 = 30.0;
 const WIDE: f32 = 640.0;
 const FIELD: f32 = 58.0;
-const ROW: f32 = 44.0;
-const MOST: usize = 8;
+const ROW: f32 = 38.0;
+/// Between two parts: from the last row to the line, from the line to the middle of the name, and from there to the
+/// first row. The pictures reach nearly as far as the rows, so it looks the same above and below.
+const APART: f32 = 6.0;
+const NAME: f32 = 16.0;
+const FIRST: f32 = 14.0;
 
 /// The panel with the text field, this tall with its results.
 fn field(tall: f32) -> egui::Rect {
     egui::Rect::from_min_size(pos2(MARGIN, MARGIN), vec2(WIDE, tall))
 }
-/// The list of the Start menu below it.
+/// The button below it that opens the list of apps, and what it says.
+const ALL_APPS: &str = "All Apps";
+fn button() -> egui::Rect {
+    egui::Rect::from_center_size(
+        pos2(MARGIN + WIDE / 2.0, MARGIN + FIELD + start::GAP + 15.0),
+        vec2(92.0, 30.0),
+    )
+}
+/// The list of apps, in the same place.
 fn below(tall: f32) -> egui::Rect {
     egui::Rect::from_min_size(pos2(MARGIN, MARGIN + FIELD + start::GAP), vec2(WIDE, tall))
 }
 
 pub struct Search {
     pub window: Arc<Window>,
-    hwnd: isize,
+    pub hwnd: isize,
     surface: GlassSurface,
     ctx: egui::Context,
     state: egui_winit::State,
     scene: Scene,
     panel: Option<GlassId>,
-    /// The list of the Start menu, a panel of its own, and its height.
+    /// The list of apps, a panel of its own that grows out of its button, and its height.
     list: Option<GlassId>,
     under: f32,
     /// Glass below the window that nobody sees. What is behind is only blurred as far as there is glass, and without
@@ -562,7 +850,7 @@ pub struct Search {
     pub open: bool,
     /// Closed, but still fading out for so many seconds.
     fading: Option<f32>,
-    /// It was opened as the Start menu, which shows the apps until something is typed.
+    /// The list of apps is open; it shows them until something is typed.
     pub start: bool,
     home: Home,
     /// It has had the keyboard since it opened.
@@ -588,6 +876,11 @@ pub struct Search {
     asked: String,
     stale: bool,
     next: Instant,
+    right: Option<Right>,
+    /// When a menu was last open over it: that has the mouse and Esc to itself.
+    menu: Option<Instant>,
+    /// The press that closed the menu does nothing else, and neither does letting go.
+    dropped: bool,
 }
 
 impl Search {
@@ -642,6 +935,9 @@ impl Search {
             asked: String::new(),
             stale: false,
             next: Instant::now(),
+            right: None,
+            menu: None,
+            dropped: false,
         }
     }
 
@@ -649,21 +945,17 @@ impl Search {
         self.rect
     }
 
-    /// Opens or closes it, as the Start menu if `start`. Over an open one of the other kind only the list of apps
-    /// comes or goes, and the field stays as it is.
-    pub fn toggle(&mut self, gpu: &Gpu, sh: &Shared, start: bool) {
-        if self.open && self.start == start {
+    /// Opens or closes it.
+    pub fn toggle(&mut self, gpu: &Gpu, sh: &Shared) {
+        if self.open {
             self.close();
             return win::activate(self.before);
         }
-        if self.open {
-            return self.turn(start);
-        }
         // The click on the menu bar's symbol took the keyboard away and closed it a moment ago.
-        if !start && self.closed.is_some_and(|t| t.elapsed().as_millis() < 250) {
+        if self.closed.is_some_and(|t| t.elapsed().as_millis() < 250) {
             return;
         }
-        self.start = start;
+        self.start = false;
         // It must not be in the picture of what is behind it.
         if self.fading.take().is_some() {
             win::set_visible(self.hwnd, false);
@@ -725,14 +1017,13 @@ impl Search {
         (self.unfolded, self.called, self.lost) = (0.0, Instant::now(), None);
         self.panel = Some(self.glass(sh, field(FIELD)));
         self.low = Some(self.glass(sh, field(FIELD).translate(vec2(0.0, most + 200.0))));
-        if start {
-            self.list = Some(self.glass(sh, self.lower()));
-        }
         // Keys from while it was closed don't count.
         let _ = self.state.take_egui_input(&self.window);
         self.text.clear();
         self.asked.clear();
         self.hits.clear();
+        self.tall = FIELD;
+        self.lay_list(sh);
         (self.pick, self.tall, self.open, self.active, self.opened, self.next) =
             (0, FIELD, true, false, Instant::now(), Instant::now());
         self.home.open();
@@ -766,41 +1057,46 @@ impl Search {
         self.scene.add(
             Glass::new(r)
                 .shape(Shape::Rounded(self.radius()))
-                .material(self.skin.material(&glass)),
+                .material(self.skin.panel(&glass)),
         )
     }
     /// What opens it next is a key, not the click that just closed it.
     pub fn elsewhere(&mut self) {
         self.closed = None;
     }
-    /// Shows or hides the list of apps below the field.
-    fn turn(&mut self, start: bool) {
-        (self.start, self.called) = (start, Instant::now());
+    /// Opens the list of apps out of its button.
+    pub fn unfold(&mut self) {
+        self.start = true;
         self.home.open();
-        if let Some(l) = self.list.take_if(|_| !start) {
-            self.scene.remove(l);
-        }
-        // Results only move over to the other panel.
-        if !self.hits.is_empty() {
-            self.tall = self.wanted();
-            self.unfolded = if start { 1.0 } else { 0.0 };
-        }
-        if !self.active {
-            self.tries = 0;
-        }
         self.again();
     }
-    /// The list of the Start menu as far as it has unfolded.
+    /// Whether the button for that is there: only below an empty search.
+    fn offers(&self, sh: &Shared) -> bool {
+        sh.cfg.search.apps
+            && !self.start
+            && self.text.trim().is_empty()
+            && self.hits.is_empty()
+            && self.tall < FIELD + 2.0
+    }
+    /// Glass for the list or its button, as long as there is one.
+    fn lay_list(&mut self, sh: &Shared) {
+        let want = self.start || self.offers(sh);
+        if want && self.list.is_none() {
+            self.list = Some(self.glass(sh, self.lower()));
+        } else if let Some(l) = self.list.take_if(|_| !want) {
+            self.scene.remove(l);
+        }
+    }
+    /// The list as far as it has unfolded from its button.
     fn lower(&self) -> egui::Rect {
-        const FOLDED: f32 = 56.0;
-        below(FOLDED + (self.under - FOLDED) * self.unfolded)
+        button().lerp_towards(&below(self.under), self.unfolded)
     }
     /// How tall the panel with the field should be.
     fn wanted(&self) -> f32 {
         if self.start || self.hits.is_empty() {
             FIELD
         } else {
-            FIELD + self.hits.len() as f32 * ROW + 14.0
+            FIELD + rows(&self.hits).1
         }
     }
     fn radius(&self) -> f32 {
@@ -818,7 +1114,7 @@ impl Search {
         }
         // It fades out, but is out of the way already: clicks go to what is behind it.
         self.fading = Some(0.0);
-        win::let_through(self.hwnd, true);
+        win::fades(self.hwnd);
         for g in [self.panel, self.list].into_iter().flatten() {
             self.scene.remove(g);
         }
@@ -858,28 +1154,89 @@ impl Search {
         let Some(e) = win::pretend_event(&self.window, e) else {
             return;
         };
+        use winit::event::{ElementState::Pressed, MouseButton};
+        use winit::keyboard::{Key as K, NamedKey};
+        match &e {
+            E::MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } => {
+                let drop = if *state == Pressed {
+                    self.under_menu()
+                } else {
+                    self.dropped
+                };
+                self.dropped = drop && *state == Pressed;
+                if drop {
+                    return;
+                }
+            }
+            E::KeyboardInput { event, .. } if event.logical_key == K::Named(NamedKey::Escape) && self.under_menu() => {
+                return;
+            }
+            _ => {}
+        }
         if self.state.on_window_event(&self.window, &e).repaint {
             self.next = Instant::now();
         }
+    }
+
+    /// A menu of one of its entries is open now, or was a moment ago.
+    pub fn under_menu(&self) -> bool {
+        self.menu.is_some_and(|t| t.elapsed().as_millis() < 200)
+    }
+    pub fn has_menu(&mut self) {
+        self.menu = Some(Instant::now());
+    }
+    /// Asks Windows what it offers for this; the menu opens with the answer.
+    fn ask(&mut self, hit: Hit, at: egui::Pos2) {
+        let s = self.ctx.pixels_per_point();
+        let at = (self.rect.0 + (at.x * s) as i32, self.rect.1 + (at.y * s) as i32);
+        let (tx, verbs) = std::sync::mpsc::channel();
+        if let Hit::App(id, _) = &hit {
+            let id = id.clone();
+            std::thread::spawn(move || tx.send(win::verbs(&id)));
+        }
+        self.right = Some(Right {
+            hit,
+            at,
+            since: Instant::now(),
+            verbs,
+        });
+    }
+    /// The menu to open, and where, once it is known.
+    pub fn menu(&mut self, sh: &Shared) -> Option<((i32, i32), Vec<Entry>)> {
+        use std::sync::mpsc::TryRecvError;
+        if !self.open {
+            self.right = None;
+        }
+        let r = self.right.as_ref()?;
+        let verbs = match r.verbs.try_recv() {
+            Err(TryRecvError::Empty) if r.since.elapsed() < ANSWER => return None,
+            v => v.unwrap_or_default(),
+        };
+        let r = self.right.take()?;
+        Some((r.at, menu_of(&r.hit, sh, &verbs))).filter(|m| !m.1.is_empty())
     }
 
     /// Draws when there is a reason to. Returns true while something moves, and what was chosen.
     pub fn tick(&mut self, gpu: &Gpu, sh: &Shared, dt: f32) -> (bool, Option<Act>) {
         if let Some(t) = &mut self.fading {
             *t += dt;
-            if *t >= OUT {
+            if *t >= out() {
                 self.fading = None;
                 win::set_visible(self.hwnd, false);
                 return (false, None);
             }
-            gpu::flow(&mut self.scene, dt);
+            gpu::flow(&mut self.scene, dt * PACE);
             self.draw(gpu, sh);
             return (true, None);
         }
         if !self.open {
             return (false, None);
         }
-        if sh.snap.fullscreen && !self.start && !sh.cfg.search.fullscreen {
+        if sh.full() && !sh.cfg.search.fullscreen {
             self.close();
             return (false, None);
         }
@@ -893,7 +1250,7 @@ impl Search {
             (self.active, self.tries) = (false, 0);
         }
         // Windows that also want to be on top may come later, and Windows' own menus don't always let go at once.
-        if win::AWAY == 0 && self.raised.elapsed() >= RAISE {
+        if win::AWAY == 0 && self.raised.elapsed() >= RAISE && !self.under_menu() {
             self.raised = Instant::now();
             win::stay_on_top(self.hwnd);
             if !self.active && self.tries < 4 {
@@ -908,7 +1265,7 @@ impl Search {
         self.tall = if sh.cfg.reduce_motion || (to - old).abs() < 0.4 {
             to
         } else {
-            old + (to - old) * (1.0 - (-dt * 26.0).exp())
+            old + (to - old) * (1.0 - (-dt * 45.0).exp())
         };
         if let Some(p) = self.panel {
             self.scene.place(p, Rect::new(MARGIN, MARGIN, WIDE, self.tall));
@@ -917,16 +1274,14 @@ impl Search {
         self.unfolded = if sh.cfg.reduce_motion || (open - was).abs() < 0.004 {
             open
         } else {
-            was + (open - was) * (1.0 - (-dt * 20.0).exp())
+            was + (open - was) * (1.0 - (-dt * 40.0).exp())
         };
-        if self.start && self.list.is_none() {
-            self.list = Some(self.glass(sh, self.lower()));
-        }
+        self.lay_list(sh);
         if let Some(l) = self.list {
             let r = self.lower();
             self.scene.place(l, Rect::new(r.left(), r.top(), r.width(), r.height()));
         }
-        let moving = gpu::flow(&mut self.scene, dt)
+        let moving = gpu::flow(&mut self.scene, dt * PACE)
             || self.unfolded != was
             || self.tall != to
             || old != self.tall
@@ -939,21 +1294,32 @@ impl Search {
     }
     pub fn wake(&self) -> Option<Instant> {
         let lost = self.lost.map_or(self.next, |t| t + LOST);
-        self.open.then(|| self.next.min(self.raised + RAISE).min(lost))
+        let soon = if self.right.is_some() {
+            Duration::from_millis(8)
+        } else {
+            RAISE
+        };
+        let raise = (self.raised + RAISE).max(Instant::now() + Duration::from_millis(8));
+        self.open
+            .then(|| self.next.min(raise).min(lost).min(Instant::now() + soon))
     }
 
+    fn look_up(&self, sh: &Shared) -> Vec<Hit> {
+        let (apps, windows) = (&sh.apps, &sh.snap.windows);
+        find(&self.text, apps, windows, &known, &sh.cfg.search, sh.pins(), self.under)
+    }
     fn draw(&mut self, gpu: &Gpu, sh: &Shared) -> Option<Act> {
         if self.start && self.stale {
             self.home.fill(sh);
         }
         if self.asked != self.text {
             self.asked = self.text.clone();
-            self.hits = find(&self.text, &sh.apps, &sh.snap.windows, &known, &sh.cfg.search, MOST);
+            self.hits = self.look_up(sh);
             (self.pick, self.stale) = (0, false);
         } else if std::mem::take(&mut self.stale) {
             // The list may change under the user, but not what is chosen in it.
             let old = self.hits.get(self.pick).cloned();
-            self.hits = find(&self.text, &sh.apps, &sh.snap.windows, &known, &sh.cfg.search, MOST);
+            self.hits = self.look_up(sh);
             self.pick = old.and_then(|o| self.hits.iter().position(|h| *h == o)).unwrap_or(0);
         }
         for h in &self.hits {
@@ -970,11 +1336,11 @@ impl Search {
         let ctx = self.ctx.clone();
         // It fades in with its glass.
         let fade = if let Some(t) = self.fading {
-            (1.0 - t / OUT).clamp(0.0, 1.0)
+            (1.0 - t / out()).clamp(0.0, 1.0)
         } else if sh.cfg.reduce_motion {
             1.0
         } else {
-            (self.opened.elapsed().as_secs_f32() / 0.12).min(1.0)
+            (self.opened.elapsed().as_secs_f32() / IN).min(1.0)
         };
         let ink = if self.skin.dark {
             Color32::WHITE
@@ -983,16 +1349,17 @@ impl Search {
         };
         let (lower, unfolded) = (self.lower(), self.unfolded);
         let (faint, tall) = (ink.gamma_multiply(0.6), self.tall);
-        let hot = if self.skin.dark {
-            Color32::from_white_alpha(34)
-        } else {
-            Color32::from_black_alpha(22)
-        };
+        let hot = if self.skin.dark { Color32::WHITE } else { Color32::BLACK };
+        let (pointed, hot) = (
+            hot.gamma_multiply(crate::skin::marks().pointed),
+            hot.gamma_multiply(crate::skin::marks().open),
+        );
         let (mut go, mut out_of_it, mut clicked) = (None, false, None);
+        let (offers, mut unfold) = (self.offers(sh), false);
         // The apps are there until something is typed.
         let apps = self.text.trim().is_empty();
         let home = self.start && apps;
-        let mut chosen = None;
+        let (mut chosen, mut right) = (None, None);
         let out = ctx.run_ui(input, |ui| {
             ui.set_opacity(fade);
             if home {
@@ -1001,6 +1368,7 @@ impl Search {
             ui.ctx().input_mut(|i| {
                 let mut key = |k| i.count_and_consume_key(Modifiers::NONE, k);
                 let step = key(Key::ArrowDown) as isize - key(Key::ArrowUp) as isize + key(Key::Tab) as isize;
+                unfold = offers && step > 0;
                 if step != 0 && n > 0 {
                     self.pick = (self.pick as isize + step).rem_euclid(n as isize) as usize;
                 }
@@ -1020,8 +1388,8 @@ impl Search {
             } else {
                 egui::Rect::from_min_max(pos2(panel.left(), panel.top() + FIELD), panel.max)
             };
-            let ours = panel.union(list);
-            if ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !ours.contains(p))) {
+            let ours = |p| panel.contains(p) || list.contains(p) || offers && lower.contains(p);
+            if ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !ours(p))) {
                 out_of_it = true;
             }
             ui.painter().text(
@@ -1070,28 +1438,60 @@ impl Search {
                 );
             }
             let p = ui.painter().with_clip_rect(list);
+            // Its words leave as the list grows out of it.
+            let words = 1.0 - (unfolded * 4.0).min(1.0);
+            if offers || self.start && apps && words > 0.0 {
+                let resp = ui.interact(lower, ui.scope_id().with("all apps"), Sense::click());
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, ALL_APPS));
+                if offers && resp.hovered() {
+                    ui.painter().rect_filled(lower, lower.height() / 2.0, pointed);
+                }
+                unfold |= offers && resp.clicked();
+                ui.painter().text(
+                    lower.center(),
+                    Align2::CENTER_CENTER,
+                    ALL_APPS,
+                    gpu::bold(12.0),
+                    ink.gamma_multiply(words),
+                );
+            }
             // On its way out the list can still be seen, but does nothing.
-            if apps && unfolded > 0.0 {
+            if self.start && apps && unfolded > 0.0 {
                 let style = start::Style {
                     ink,
                     hot,
-                    dark: self.skin.dark,
                     round: if self.skin.kind == Surface::Acrylic { 4.0 } else { 12.0 },
                 };
                 let act = ui.scope(|ui| {
                     ui.multiply_opacity(unfolded);
-                    self.home.draw(ui, sh, lower, &style, &mut self.icons)
+                    // It stays where it is while more and more of it comes into view.
+                    ui.set_clip_rect(lower);
+                    self.home.draw(ui, sh, below(self.under), &style, &mut self.icons)
                 });
                 chosen = chosen.take().or(act.inner.filter(|_| home));
             }
             if apps {
                 return;
             }
+            let tops = rows(&self.hits).0;
             for (i, h) in self.hits.iter().enumerate() {
-                let row = egui::Rect::from_min_size(
-                    pos2(panel.left() + 8.0, list.top() + 7.0 + i as f32 * ROW),
-                    vec2(WIDE - 16.0, ROW),
-                );
+                let top = list.top() + tops[i];
+                if i == 0 || self.hits[i - 1].part() != h.part() {
+                    let name = PARTS[h.part()].0;
+                    let above = if name.is_empty() { APART } else { NAME + FIRST };
+                    if i > 0 {
+                        let y = top - above;
+                        p.hline(panel.x_range().shrink(20.0), y, (1.0, ink.gamma_multiply(0.1)));
+                    }
+                    p.text(
+                        pos2(panel.left() + 20.0, top - FIRST),
+                        Align2::LEFT_CENTER,
+                        name,
+                        gpu::bold(11.5),
+                        faint,
+                    );
+                }
+                let row = egui::Rect::from_min_size(pos2(panel.left() + 8.0, top), vec2(WIDE - 16.0, ROW));
                 let resp = ui.interact(row, ui.scope_id().with(("hit", i)), Sense::click());
                 resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, i == self.pick, h.name()));
                 // The pointer chooses only when it moves, or it would fight the arrow keys.
@@ -1100,6 +1500,10 @@ impl Search {
                 }
                 if resp.clicked() {
                     clicked = Some(i);
+                }
+                if resp.secondary_clicked() {
+                    self.pick = i;
+                    right = resp.interact_pointer_pos().map(|at| (at, h.clone()));
                 }
                 if i == self.pick {
                     p.rect_filled(row, if self.skin.kind == Surface::Acrylic { 4.0 } else { 12.0 }, hot);
@@ -1165,11 +1569,14 @@ impl Search {
             .map_or(Duration::from_secs(1), |v| v.repaint_delay)
             .min(Duration::from_millis(500));
         self.next = Instant::now() + if self.asked != self.text { Duration::ZERO } else { wait };
-        let plates: Vec<Plate> = [(field(tall), fade), (lower, fade * unfolded)]
-            .into_iter()
-            .filter(|p| p.1 > 0.0)
-            .filter_map(|(r, a)| Plate::new(r, self.radius(), self.skin, a))
-            .collect();
+        let plates: Vec<Plate> = [
+            (field(tall), fade),
+            (lower, if self.list.is_some() { fade } else { 0.0 }),
+        ]
+        .into_iter()
+        .filter(|p| p.1 > 0.0)
+        .filter_map(|(r, a)| Plate::new(r, self.radius().min(r.height() / 2.0), self.skin, a))
+        .collect();
         if !self
             .surface
             .paint(gpu, &ctx, out, &self.scene, ctx.pixels_per_point(), &plates, &[])
@@ -1185,11 +1592,16 @@ impl Search {
             win::activate(self.before);
             return None;
         }
+        if unfold {
+            self.unfold();
+            return None;
+        }
+        let of_list = self.home.right.take().map(|(at, p)| (at, Hit::App(p.id, p.name)));
+        if let Some((at, hit)) = right.or(of_list) {
+            self.ask(hit, at);
+        }
         if let Some(act) = chosen {
-            // The menu of an app changes lists without closing them.
-            if !matches!(act, Act::Pin(..) | Act::Unpin(_)) {
-                self.close();
-            }
+            self.close();
             if win::AWAY != 0 {
                 println!("would do {act:?}");
             }
@@ -1200,16 +1612,13 @@ impl Search {
         }
         // Enter right after the last letter must not open a result of the text before it.
         if go.is_some() && self.asked != self.text {
-            self.hits = find(&self.text, &sh.apps, &sh.snap.windows, &known, &sh.cfg.search, MOST);
+            self.hits = self.look_up(sh);
             self.pick = 0;
         }
         let hit = self.hits.get(clicked.or(go.map(|_| self.pick))?)?.clone();
         self.close();
         let act = match hit {
-            Hit::App(id, _) => match sh.snap.windows.iter().filter(|w| w.app == id).min_by_key(|w| w.z) {
-                Some(w) => Act::Activate(w.hwnd),
-                None => Act::Launch(id),
-            },
+            Hit::App(id, _) => open_app(&id, sh),
             Hit::Window(h, ..) => Act::Activate(h),
             Hit::Sum(_, v) => {
                 if win::AWAY == 0 {
@@ -1242,6 +1651,39 @@ impl Search {
 /// For the full test.
 #[cfg(feature = "offscreen")]
 impl Search {
+    /// A click at a point of the screen.
+    pub fn tap(&mut self, c: (i32, i32)) {
+        self.press(c, egui::PointerButton::Primary);
+    }
+    pub fn tap_right(&mut self, c: (i32, i32)) {
+        self.press(c, egui::PointerButton::Secondary);
+    }
+    /// The middle of a result on the screen, or of the first app in the list.
+    pub fn row(&self, i: usize) -> (i32, i32) {
+        let y = if self.start && self.text.is_empty() {
+            below(self.under).top() + 28.0
+        } else {
+            MARGIN + FIELD + rows(&self.hits).0[i] + ROW / 2.0
+        };
+        let s = self.ctx.pixels_per_point();
+        (
+            self.rect.0 + ((MARGIN + 200.0) * s) as i32,
+            self.rect.1 + (y * s) as i32,
+        )
+    }
+    fn press(&mut self, c: (i32, i32), which: egui::PointerButton) {
+        let s = self.ctx.pixels_per_point();
+        let pos = pos2((c.0 - self.rect.0) as f32 / s, (c.1 - self.rect.1) as f32 / s);
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: which,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let events = &mut self.state.egui_input_mut().events;
+        events.extend([egui::Event::PointerMoved(pos), button(true), button(false)]);
+        self.next = Instant::now();
+    }
     pub fn write(&mut self, t: &str) {
         self.text = t.into();
         self.next = Instant::now();
@@ -1251,6 +1693,12 @@ impl Search {
             .iter()
             .map(|h| format!("{}: {}", h.kind(), h.name()))
             .collect()
+    }
+    /// The middle of the button for the list of apps on the screen, if it is there.
+    pub fn button(&self, sh: &Shared) -> Option<(i32, i32)> {
+        let (c, s) = (button().center(), self.ctx.pixels_per_point());
+        self.offers(sh)
+            .then_some((self.rect.0 + (c.x * s) as i32, self.rect.1 + (c.y * s) as i32))
     }
     pub fn unfolded(&self) -> f32 {
         self.unfolded
@@ -1266,6 +1714,17 @@ impl Search {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_game_gets_nothing_back_once_another_window_was_chosen() {
+        let held = (5, 7, None);
+        assert!(goes_elsewhere(held, 9));
+        // The game itself, our own bar, or nothing at all.
+        assert!(!goes_elsewhere(held, 7) && !goes_elsewhere(held, 5) && !goes_elsewhere(held, 0));
+        assert!(!goes_elsewhere((0, 0, None), 9));
+        // Also when it was just about to get it back.
+        let now = Instant::now();
+        assert!(goes_elsewhere((5, 7, Some((now, now))), 9));
+    }
     fn app(name: &str) -> App {
         App {
             id: name.to_lowercase(),
@@ -1277,6 +1736,19 @@ mod tests {
         v.iter().map(Hit::name).collect()
     }
 
+    #[test]
+    fn a_game_gets_the_keyboard_back_for_sure() {
+        let ms = Duration::from_millis;
+        // It has it, but what is just closing may take it once more.
+        assert_eq!(back(true, false, ms(20), ms(20)), Back::Wait);
+        assert_eq!(back(true, false, ms(600), ms(600)), Back::Done);
+        // It hasn't: again, not all the time, and not forever.
+        assert_eq!(back(false, false, ms(50), ms(50)), Back::Wait);
+        assert_eq!(back(false, false, ms(700), ms(130)), Back::Again);
+        assert_eq!(back(false, false, ms(2100), ms(130)), Back::Done);
+        // Somebody went to another window.
+        assert_eq!(back(false, true, ms(50), ms(50)), Back::Done);
+    }
     #[test]
     fn search_finds_words_in_any_order_and_puts_the_best_first() {
         assert_eq!(
@@ -1348,13 +1820,13 @@ mod tests {
         };
         let none = |_: &str| vec![];
         let cfg = SearchCfg::default();
-        let v = find("photo", &apps, &[], &files, &cfg, 8);
+        let v = find("photo", &apps, &[], &files, &cfg, &[], 900.0);
         assert_eq!(
             names(&v),
             [
                 "Photos",
-                "Photo of a cat.png",
                 "Adobe Photoshop 2025",
+                "Photo of a cat.png",
                 "Search Google for \u{201C}photo\u{201D}"
             ]
         );
@@ -1369,13 +1841,17 @@ mod tests {
                     web: false,
                     ..cfg.clone()
                 },
-                8
+                &[],
+                900.0
             )),
             ["Photos", "Adobe Photoshop 2025"]
         );
-        assert_eq!(names(&find("dark mode", &apps, &[], &none, &cfg, 8))[0], "Colors");
-        assert_eq!(names(&find("2*21", &apps, &[], &none, &cfg, 8))[0], "42");
-        assert_eq!(names(&find("reboot", &[], &[], &none, &cfg, 8))[0], "Restart");
+        assert_eq!(
+            names(&find("dark mode", &apps, &[], &none, &cfg, &[], 900.0))[0],
+            "Colors"
+        );
+        assert_eq!(names(&find("2*21", &apps, &[], &none, &cfg, &[], 900.0))[0], "42");
+        assert_eq!(names(&find("reboot", &[], &[], &none, &cfg, &[], 900.0))[0], "Restart");
         let many = |_: &str| {
             (0..9)
                 .map(|i| Found {
@@ -1386,11 +1862,11 @@ mod tests {
                 .collect()
         };
         assert_eq!(
-            find("beep", &[], &[], &many, &cfg, 8).len(),
+            find("beep", &[], &[], &many, &cfg, &[], 900.0).len(),
             4,
             "three of one folder, and the web"
         );
-        assert!(find("  ", &apps, &[], &files, &cfg, 8).is_empty());
+        assert!(find("  ", &apps, &[], &files, &cfg, &[], 900.0).is_empty());
         assert_eq!(
             find(
                 "o",
@@ -1398,16 +1874,112 @@ mod tests {
                 &[],
                 &none,
                 &cfg,
-                8
+                &[],
+                900.0
             )
-            .len(),
-            8
+            .iter()
+            .filter(|h| matches!(h, Hit::App(..)))
+            .count(),
+            5
         );
+    }
+    #[test]
+    fn apps_one_knows_are_found_by_any_of_their_words() {
+        let all: Vec<App> = [
+            "Claude",
+            "ChatGPT",
+            "Corestrap",
+            "Calculator",
+            "Click to Do",
+            "CLIP STUDIO",
+            "Google Chrome",
+        ]
+        .map(app)
+        .into();
+        let pin = Pin {
+            id: "google chrome".into(),
+            name: "Google Chrome".into(),
+        };
+        let none = |_: &str| vec![];
+        let cfg = SearchCfg::default();
+        let has = |pins: &[Pin]| {
+            let v = names(&find("c", &all, &[], &none, &cfg, pins, 900.0));
+            v[..5].contains(&"Google Chrome".to_string())
+        };
+        assert!(has(&[pin]) && !has(&[]));
+    }
+    #[test]
+    fn files_are_sorted_by_what_one_means() {
+        let files = |_: &str| {
+            [
+                (r"C:\a\chrome_elf.dll", false, 7),
+                (r"C:\a\chrome_cart_db", true, 6),
+                (r"C:\b\chrome_cart_db", true, 6),
+                (r"C:\b\chrome notes.txt", false, 7),
+                (r"D:\x\Chrome.txt", false, 15),
+                (r"D:\x\Chrome", true, 14),
+                (r"D:\y\Chrome themes", true, 14),
+            ]
+            .map(|(p, folder, score)| Found {
+                score,
+                path: p.into(),
+                folder,
+            })
+            .into()
+        };
+        let cfg = SearchCfg {
+            web: false,
+            ..Default::default()
+        };
+        let v = find("chrome", &[], &[], &files, &cfg, &[], 900.0);
+        assert_eq!(
+            names(&v),
+            [
+                "Chrome",
+                "chrome_cart_db",
+                "Chrome themes",
+                "Chrome.txt",
+                "chrome notes.txt",
+                "chrome_elf.dll"
+            ]
+        );
+    }
+    #[test]
+    fn the_parts_stay_apart_and_fit() {
+        let apps: Vec<App> = (0..9).map(|i| app(&format!("sound {i}"))).collect();
+        let files = |_: &str| {
+            (0..40)
+                .map(|i| Found {
+                    score: 7,
+                    path: format!(r"C:\{i}\sound {i}").into(),
+                    folder: i % 2 == 0,
+                })
+                .collect()
+        };
+        for room in [1000.0, 578.0, 380.0, 200.0] {
+            let v = find("sound", &apps, &[], &files, &SearchCfg::default(), &[], room);
+            let parts: Vec<usize> = v.iter().map(Hit::part).collect();
+            assert!(parts.is_sorted() && rows(&v).1 <= room, "{room}: {parts:?}");
+            let of = |k| parts.iter().filter(|p| **p == k).count();
+            assert!(
+                of(1) == if room > 300.0 { 5 } else { of(1) } && of(6) == 1,
+                "{room}: {parts:?}"
+            );
+            assert!(room < 500.0 || of(2) > 0 && of(3) > 0 && of(5) > 0, "{room}: {parts:?}");
+        }
+    }
+    #[test]
+    fn programs_are_known_without_asking_windows() {
+        assert!(is_program(Path::new(r"C:\Windows\notepad.EXE")) && is_program(Path::new("a.lnk")));
+        assert!(!is_program(Path::new(r"C:\a.exe\notes.txt")) && !is_program(Path::new("exe")));
     }
     #[test]
     fn a_game_under_the_search_still_counts_as_in_front() {
         *OVER.lock().unwrap() = (7, None);
         assert_eq!(in_front(9), 7);
+        *HELD.lock().unwrap() = (7, 5, None);
+        assert_eq!(in_front(3), 5, "the search was opened from the bar over a game");
+        *HELD.lock().unwrap() = (0, 0, None);
         *OVER.lock().unwrap() = (7, Some(Instant::now()));
         assert_eq!(in_front(9), 7, "until it has the keyboard back");
         *OVER.lock().unwrap() = (7, Instant::now().checked_sub(Duration::from_secs(1)));

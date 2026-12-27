@@ -1,3 +1,4 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! A pane of glass that floats over everything else: the window, its glass and its fading in.
 use crate::config::Surface;
 use crate::dock::{POP, Shared};
@@ -16,7 +17,10 @@ pub const MARGIN: f32 = 26.0;
 const LEAVE: f32 = 0.34;
 const NEXT: f32 = 0.045;
 /// How long everything takes to fade out, in seconds.
-const OUT: f32 = 0.2;
+const OUT: f32 = 0.13;
+pub fn out() -> f32 {
+    OUT / crate::skin::feel().leave
+}
 /// When a leaving pane is far enough away for others to take its place.
 const CLEAR: f32 = 0.26;
 
@@ -58,6 +62,12 @@ pub struct Float {
     pub dirty: bool,
     /// How much faster than usual it appears.
     pub pace: f32,
+    /// Its picture of what is behind it has come since it was opened.
+    pub fed: bool,
+    /// Shows what is behind it unchanged, and only once there is a live picture of that.
+    clear: bool,
+    /// Nothing fades or glides.
+    quick: bool,
     surface: GlassSurface,
     scene: Scene,
     panel: Option<GlassId>,
@@ -88,6 +98,9 @@ impl Float {
             open: false,
             dirty: true,
             pace: 1.0,
+            fed: false,
+            clear: false,
+            quick: false,
             scene,
             panel: None,
             many: vec![],
@@ -100,17 +113,29 @@ impl Float {
             pane: egui::Rect::NOTHING,
         }
     }
+    /// Makes it as clear as a window pane.
+    pub fn cleared(mut self) -> Self {
+        (self.clear, self.surface.exact) = (true, true);
+        self
+    }
     /// Shows a pane at `x`, `y` (px); the window has room for one of `most` points.
     pub fn show(&mut self, gpu: &Gpu, sh: &Shared, at: (i32, i32), size: egui::Vec2, most: egui::Vec2) {
         self.show_many(gpu, sh, at, most);
+        let made_of = if self.clear {
+            Skin::clear()
+        } else {
+            self.skin.panel(&sh.cfg.glass)
+        };
         self.pane = egui::Rect::from_min_size(pos2(MARGIN, MARGIN), size);
         self.panel = Some(
             self.scene.add(
                 Glass::new(Rect::new(MARGIN, MARGIN, size.x, size.y))
                     .shape(Shape::Rounded(self.radius()))
-                    .material(self.skin.material(&sh.cfg.glass)),
+                    .material(made_of),
             ),
         );
+        // Glass comes slowly, but this one has to be solid from its first picture on.
+        while self.clear && self.scene.update(0.1) {}
     }
     /// The same without any pane yet; `arrange` adds them.
     pub fn show_many(&mut self, gpu: &Gpu, sh: &Shared, (x, y): (i32, i32), most: egui::Vec2) {
@@ -125,10 +150,14 @@ impl Float {
         );
         self.rect = (x - m, y - m, w, h);
         self.surface.resize(gpu, w as u32, h as u32);
-        self.skin = Skin::menus(&sh.cfg, sh.dark());
-        if let Some(px) = win::grab(x - m, y - m, w, h) {
-            self.surface
-                .set_backdrop(gpu, &crate::worker::readable(&px, self.skin.dark));
+        self.fed = false;
+        self.skin = if self.clear {
+            Skin::CLEAR
+        } else {
+            Skin::menus(&sh.cfg, sh.dark())
+        };
+        if !self.clear {
+            self.still(gpu);
         }
         for p in self
             .panel
@@ -145,8 +174,11 @@ impl Float {
         (a.dark, a.transparency, a.reduce_motion) = (
             self.skin.dark,
             self.skin.transparency(&sh.cfg.glass),
-            sh.cfg.reduce_motion,
+            // Half transparent, a clear one would be mixed with what is behind it by the graphics card, which gets
+            // it wrong. It shows the same as there is anyway; only what is drawn on it fades.
+            sh.cfg.reduce_motion || self.clear,
         );
+        self.quick = sh.cfg.reduce_motion;
         self.scene.set_light_angle(sh.cfg.glass.light_angle);
         (self.opened, self.open, self.dirty) = (Instant::now(), true, true);
     }
@@ -188,7 +220,7 @@ impl Float {
             let g = self.scene.add(
                 Glass::new(from)
                     .shape(Shape::Rounded(self.radius().min(r.height / 2.0)))
-                    .material(self.skin.material(&self.glass)),
+                    .material(self.skin.panel(&self.glass)),
             );
             self.scene.set_frame_with(g, r, GLIDE);
             self.many.push((*n, g));
@@ -283,10 +315,36 @@ impl Float {
         win::place(self.hwnd, self.rect.0, self.rect.1, self.rect.2, self.rect.3);
         win::set_visible(self.hwnd, true);
     }
+    /// A picture of the screen, until there is a live one.
+    pub fn still(&mut self, gpu: &Gpu) {
+        let (x, y, w, h) = self.rect;
+        if let Some(px) = win::grab(x, y, w, h) {
+            self.backdrop(gpu, &px);
+        }
+    }
+    fn backdrop(&mut self, gpu: &Gpu, px: &[u8]) {
+        if self.clear {
+            self.surface.set_backdrop(gpu, px);
+        } else {
+            self.surface
+                .set_backdrop(gpu, &crate::worker::readable(px, self.skin.dark));
+        }
+    }
+    /// The same right below a window of another program, so above all others.
+    pub fn appear_below(&mut self, h: isize) {
+        self.opened = Instant::now();
+        win::place_below(h, self.hwnd, self.rect);
+    }
+    /// Gives back the memory of a large window until it is shown again.
+    pub fn shrink(&mut self, gpu: &Gpu) {
+        self.rect = (0, 0, 1, 1);
+        self.surface.resize(gpu, 1, 1);
+    }
     pub fn close(&mut self) {
         if self.open {
             self.open = false;
             win::set_visible(self.hwnd, false);
+            crate::stage::pane_left();
         }
     }
     /// Closes it, but lets it fade out; `step` and drawing go on until it is gone.
@@ -294,10 +352,17 @@ impl Float {
         if !self.open {
             return;
         }
-        if self.scene.appearance.reduce_motion {
+        if self.quick {
             return self.close();
         }
         (self.open, self.dirty, self.fading) = (false, true, Some(0.0));
+        win::fades(self.hwnd);
+        if self.clear {
+            return;
+        }
+        if let Some(p) = self.panel {
+            self.scene.remove(p);
+        }
         for (_, g) in &self.many {
             self.scene.remove(*g);
         }
@@ -313,9 +378,8 @@ impl Float {
             && (self.open || self.fading())
             && rect == self.rect
         {
-            self.surface
-                .set_backdrop(gpu, &crate::worker::readable(px, self.skin.dark));
-            self.dirty = true;
+            self.backdrop(gpu, px);
+            (self.dirty, self.fed) = (true, true);
         }
     }
     pub fn place(&self) -> (i32, i32, i32, i32) {
@@ -350,22 +414,26 @@ impl Float {
     }
     pub fn fade(&self) -> f32 {
         if let Some(t) = self.fading {
-            (1.0 - t / OUT).clamp(0.0, 1.0)
-        } else if self.scene.appearance.reduce_motion {
+            (1.0 - t / out()).clamp(0.0, 1.0)
+        } else if self.quick {
             1.0
         } else {
             (self.opened.elapsed().as_secs_f32() / POP.duration * 2.0 * self.pace).clamp(0.0, 1.0)
         }
     }
     pub fn radius(&self) -> f32 {
-        if self.skin.kind == Surface::Acrylic { 8.0 } else { 18.0 }
+        match self.skin.kind {
+            _ if self.clear => crate::tile::ROUND,
+            Surface::Acrylic => 8.0,
+            _ => 18.0,
+        }
     }
     /// Moves the glass on; true while it isn't at rest.
     pub fn step(&mut self, dt: f32) -> bool {
         let going = self.any_leaving() || self.fading();
         if let Some(t) = &mut self.fading {
             *t += dt;
-            if *t >= OUT {
+            if *t >= out() {
                 self.fading = None;
                 win::set_visible(self.hwnd, false);
                 return false;

@@ -1,6 +1,8 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! The menu bar.
-use crate::config::{Backdrop, Hide, Surface, TrayLook};
+use crate::config::{Backdrop, BatteryLook, ClockClick, Hide, Surface, TextColor, TrayLook};
 use crate::dock::Shared;
+use crate::fade::{self, Fade};
 use crate::glyph;
 use crate::gpu::{self, GlassSurface, Gpu, Plate};
 use crate::menu::{Act, Entry, Owner, item, keys};
@@ -75,6 +77,105 @@ fn mono(i: &egui::ColorImage) -> egui::ColorImage {
     out
 }
 
+/// The battery with its tip, the same with a number in it, and what is between it and a number beside it.
+const BATTERY: f32 = 24.0;
+const BATTERY_WIDE: f32 = 29.0;
+const BATTERY_GAP: f32 = 4.0;
+
+/// The battery of macOS, its right edge and middle at `at`. With `number` the whole of it is filled, and that is cut in.
+/// `ink` is the color of the bar's text and `back` what can be read on that.
+fn battery(
+    p: &egui::Painter,
+    at: egui::Pos2,
+    z: f32,
+    (pct, charging): (u8, bool),
+    number: Option<(&str, &FontId)>,
+    (ink, back): (Color32, Color32),
+) {
+    let s = p.ctx().pixels_per_point();
+    let snap = |v: f32| (v * s).round() / s;
+    let (wide, high) = (if number.is_some() { BATTERY_WIDE } else { BATTERY } - 2.5, 12.0);
+    let left = if number.is_some() { BATTERY_WIDE } else { BATTERY };
+    let body = egui::Rect::from_min_size(
+        pos2(snap(at.x - left * z), snap(at.y - high * z / 2.0)),
+        vec2(snap(wide * z), snap(high * z)),
+    );
+    let full = (pct as f32 / 100.0).clamp(0.0, 1.0);
+    let fill = if pct <= 20 && !charging {
+        Color32::from_rgb(255, 69, 58)
+    } else {
+        ink
+    };
+    let part = |r: egui::Rect| {
+        let mut r = r;
+        r.max.x = r.left() + r.width() * full;
+        p.with_clip_rect(r)
+    };
+    // The tip.
+    let tip = egui::Rect::from_min_size(pos2(body.right() + 1.0 * z, at.y - 2.0 * z), vec2(1.5 * z, 4.0 * z));
+    p.rect_filled(tip, 0.8 * z, ink.gamma_multiply(0.5));
+    if number.is_some() {
+        p.rect_filled(body, 3.6 * z, ink.gamma_multiply(0.5));
+        part(body).rect_filled(body, 3.6 * z, fill);
+    } else {
+        p.rect_stroke(
+            body,
+            3.6 * z,
+            (1.0 * z, ink.gamma_multiply(0.5)),
+            egui::StrokeKind::Inside,
+        );
+        let inner = body.shrink(2.0 * z);
+        part(inner).rect_filled(inner, 1.9 * z, fill);
+    }
+    let bolt = |c: egui::Pos2, k: f32, color: Color32, line: f32| {
+        for v in [
+            [(1.0, -5.0), (-3.0, 0.9), (0.5, 0.9)],
+            [(-1.0, 5.0), (3.0, -0.9), (-0.5, -0.9)],
+        ] {
+            p.add(egui::Shape::convex_polygon(
+                v.iter().map(|&(x, y)| c + vec2(x, y) * k).collect(),
+                color,
+                egui::Stroke::new(line, color),
+            ));
+        }
+    };
+    match number {
+        Some((n, font)) => {
+            let shift = if charging { 3.5 * z } else { 0.0 };
+            // A hundred leaves no room for more.
+            let bolted = charging && n.len() < 3;
+            let c = body.center() - vec2(if bolted { shift } else { 0.0 }, 0.0);
+            p.text(c, Align2::CENTER_CENTER, n, font.clone(), back);
+            if bolted {
+                bolt(pos2(body.right() - 6.0 * z, at.y), 0.72 * z, back, 0.0);
+            }
+        }
+        // It stands out from the fill by a dark edge.
+        None if charging => {
+            bolt(body.center(), 0.86 * z, back, 1.3 * z);
+            bolt(body.center(), 0.86 * z, ink, 0.0);
+        }
+        None => {}
+    }
+}
+
+/// As much of a name as there is room for, with dots after the last letter and not after a space or a bracket.
+fn cut(name: &str, room: f32, wide: impl Fn(&str) -> f32) -> String {
+    if wide(name) <= room {
+        return name.into();
+    }
+    let ends: Vec<usize> = name.char_indices().map(|c| c.0).collect();
+    let with = |n: usize| {
+        let all = |c: char| c.is_whitespace() || "([{-–—,.:&|/".contains(c);
+        format!("{}…", name[..ends[n]].trim_end_matches(all))
+    };
+    let n = (1..ends.len()).rev().find(|&n| wide(&with(n)) <= room).unwrap_or(0);
+    with(n)
+}
+
+/// The most the words of what is playing take: some 35 letters.
+const SONG: f32 = 227.0;
+
 /// How far hidden icon `k` of `n`, counted from the dots, is out at `spread`.
 fn out(spread: f32, k: usize, n: usize) -> f32 {
     const LAG: f32 = 0.6;
@@ -116,6 +217,9 @@ enum What {
     Dots,
     Search,
     Clock,
+    Playing,
+    /// How full it is, and whether it charges.
+    Battery(u8, bool),
 }
 /// What a click on the bar asks for.
 pub enum Press {
@@ -123,10 +227,13 @@ pub enum Press {
     Keys(Vec<u16>),
     Control(i32, i32),
     Networks(i32, i32),
+    /// Its middle, and where the player opens.
+    Player(i32, i32),
     Dots,
     Mic,
     Search,
     Notes,
+    Calendar,
 }
 /// A tray icon the pointer has taken hold of.
 struct Held {
@@ -147,12 +254,28 @@ pub struct Bar {
     scene: Scene,
     glass: Option<GlassId>,
     cells: Vec<Cell>,
-    rect: (i32, i32, i32, i32),
+    /// Where the hour begins in the clock.
+    hour: f32,
+    pub rect: (i32, i32, i32, i32),
     scale: f32,
     reserved: bool,
     visible: bool,
     /// Brightness of the wallpaper behind the bar, `0..=1`.
     bright: f32,
+    /// How much darker the top of the screen has to be for light text, `0..=1`.
+    glare: f32,
+    /// Where that is on its way to, and whether it comes from the moving wallpaper itself.
+    glare_to: f32,
+    glanced: bool,
+    pub fade: Fade,
+    /// The wallpaper behind the bar while it is darkened, where that was taken, whether it moves, and whether it is new.
+    top: (Vec<u8>, (i32, i32, i32, i32), bool, bool),
+    /// Whether it may go on below the bar, and when that was looked up.
+    long: (bool, Option<Instant>),
+    /// A window or a game lies behind the bar, and the darker top is a picture of that.
+    over: bool,
+    /// That is something that has the whole monitor: then it goes on below the bar as it does on the wallpaper.
+    game: bool,
     /// The window of this monitor that was in front last; None is the desktop.
     focus: Option<Win>,
     /// What was in front of everything at the last look, and whether there has been a window yet.
@@ -192,22 +315,36 @@ pub struct Bar {
     hidden: f32,
     /// Windows were behind it the last time it looked.
     windowed: bool,
+    waits: crate::dock::Waits,
     plain: worker::Plain,
     /// The glass has a live picture, which the still wallpaper never replaces.
     lively: bool,
     through: bool,
     /// The picture behind the glass was made for text of the other colour.
     stale: bool,
-    /// The clock opens our Notification Center.
+    /// Our Notification Center opens, not Windows'.
     pub center: bool,
+    /// What the clock opens, with the left and with the right button.
+    pub clicks: (ClockClick, ClockClick),
     /// Since when the pointer has been at the very top.
     edge: Option<Instant>,
     dirty: bool,
 }
 
+/// What comes before the time in the clock's text.
+fn before_hour(clock: &str) -> &str {
+    let Some(colon) = clock.find(':') else { return clock };
+    clock[..colon].trim_end_matches(|c: char| c.is_ascii_digit())
+}
+
 /// Text and symbols never get larger than the bar is high.
 fn zoom(sh: &Shared) -> f32 {
     sh.cfg.text.bar.min(sh.cfg.bar.height / 17.0)
+}
+
+/// How large the logo is, which never gets larger than the bar is high.
+fn logo_size(sh: &Shared) -> f32 {
+    sh.cfg.bar.logo_size.min((sh.cfg.bar.height - 4.0) / LOGO)
 }
 
 /// Whether a point is on a monitor whose own bar names its apps.
@@ -219,11 +356,15 @@ fn on_another(sh: &Shared, c: (i32, i32)) -> bool {
 
 impl Bar {
     /// `monitor` is 0 for the main one.
-    pub fn new(gpu: &Gpu, window: Arc<Window>, hwnd: isize, monitor: u8) -> Self {
+    pub fn new(gpu: &Gpu, window: Arc<Window>, hwnd: isize, monitor: u8, fade: Fade) -> Self {
         let mut scene = Scene::new();
         scene.appearance.adapt_to_content = false;
         let ctx = gpu::mac_context();
         Self {
+            top: Default::default(),
+            long: Default::default(),
+            over: false,
+            game: false,
             place: worker::Glass::Bar(monitor),
             focus: None,
             turned: None,
@@ -231,6 +372,7 @@ impl Bar {
             read: Default::default(),
             named: monitor == 0,
             center: true,
+            clicks: (ClockClick::Notes, ClockClick::Calendar),
             stale: false,
             surface: GlassSurface::new(gpu, window.clone()).warm(gpu, &ctx, win::scale(&window) as f32),
             window,
@@ -239,11 +381,16 @@ impl Bar {
             scene,
             glass: None,
             cells: vec![],
+            hour: 0.0,
             rect: (0, 0, 1, 1),
             scale: 1.0,
             reserved: false,
             visible: false,
             bright: 0.0,
+            glare: 0.0,
+            glare_to: 0.0,
+            glanced: false,
+            fade,
             front: None,
             names: vec![],
             seen: (0, Default::default(), Instant::now()),
@@ -261,6 +408,7 @@ impl Bar {
             last: Default::default(),
             hidden: 0.0,
             windowed: false,
+            waits: Default::default(),
             plain: Default::default(),
             lively: false,
             through: false,
@@ -268,20 +416,24 @@ impl Bar {
             dirty: true,
         }
     }
+    /// The dark top behind it.
+    pub fn dark_top(&self) -> Option<crate::worker::Place> {
+        self.fade.place().filter(|_| !self.over)
+    }
     pub fn mark(&mut self) {
         self.dirty = true;
     }
 
     pub fn arrange(&mut self, gpu: &Gpu, sh: &Shared) {
         self.scale = win::scale(&self.window) as f32;
-        let on = sh.cfg.bar.enabled && !sh.snap.fullscreen;
+        let on = sh.cfg.bar.enabled && !sh.full();
         if sh.cfg.bar.enabled && sh.cfg.bar.tray {
             sh.worker.tray();
         }
         let h = (sh.cfg.bar.height * self.scale).round() as i32;
         let s = win::screen();
         let top = if sh.cfg.bar.enabled && sh.cfg.bar.hide == Hide::Never {
-            win::reserve(self.hwnd, true, h, &mut self.reserved).top
+            win::reserve(self.hwnd, win::Edge::Top, h, &mut self.reserved).top
         } else {
             win::unreserve(self.hwnd, &mut self.reserved);
             s.top
@@ -295,12 +447,13 @@ impl Bar {
         }
         self.wallpaper(gpu, sh);
         self.style(sh);
-        let want = sh
-            .cfg
-            .bar
-            .logo
-            .clone()
-            .map(|p| (p, sh.cfg.bar.logo_white, (LOGO * self.scale).round() as u32));
+        let want = sh.cfg.bar.logo.clone().map(|p| {
+            (
+                p,
+                sh.cfg.bar.logo_white,
+                (LOGO * logo_size(sh) * self.scale).round() as u32,
+            )
+        });
         if want != self.logo_for {
             self.logo = want
                 .as_ref()
@@ -310,7 +463,14 @@ impl Bar {
         }
         if on != self.visible {
             self.visible = on;
+            // Over a full-screen app it slides in.
+            if on && sh.pinned {
+                self.hidden = 1.0;
+            }
             win::set_visible(self.hwnd, on);
+        }
+        if !on {
+            self.fade.hide();
         }
         self.dirty = true;
     }
@@ -356,6 +516,46 @@ impl Bar {
             self.backdrop(gpu, sh);
         }
         sh.worker.again(self.place);
+        if !self.top.2 {
+            self.top = Default::default();
+        }
+        sh.worker.again(self.above());
+    }
+    /// How bright the wallpaper is behind it.
+    fn measure(&mut self, px: &[u8]) {
+        let sum: u64 = px
+            .chunks_exact(4)
+            .map(|p| p[0] as u64 * 54 + p[1] as u64 * 183 + p[2] as u64 * 19)
+            .sum();
+        let (glare, bright) = (
+            fade::needed(fade::glare(px)),
+            (sum / (px.len() as u64 / 4).max(1) / 256) as f32 / 255.0,
+        );
+        // Where it moves a little nothing may flicker.
+        if (glare - self.glare_to).abs() > 0.06 || glare == 0.0 || glare == 1.0 {
+            self.glare_to = glare;
+        }
+        if (bright - self.bright).abs() > 0.06 {
+            self.bright = bright;
+            // The main one speaks for all.
+            if self.place == worker::Glass::Bar(0) {
+                skin::set_ground(bright);
+            }
+            self.dirty = true;
+        }
+    }
+    #[cfg(all(test, feature = "offscreen"))]
+    pub fn dimmed(&self) -> f32 {
+        self.glare
+    }
+    /// What is drawn right on the wallpaper goes by how bright that is.
+    fn glances(sh: &Shared) -> bool {
+        sh.cfg.bar.surface == Surface::Clear
+            && match sh.cfg.bar.text {
+                TextColor::Auto => true,
+                TextColor::Light => sh.cfg.bar.shade > 0.0,
+                TextColor::Dark => false,
+            }
     }
     fn backdrop(&mut self, gpu: &Gpu, sh: &Shared) {
         let Some(img) = &sh.wallpaper else { return };
@@ -367,17 +567,75 @@ impl Bar {
             w,
             h,
         );
-        let sum: u64 = px
-            .chunks_exact(4)
-            .map(|p| p[0] as u64 * 54 + p[1] as u64 * 183 + p[2] as u64 * 19)
-            .sum();
-        self.bright = (sum / (px.len() as u64 / 4).max(1) / 256) as f32 / 255.0;
+        // The still picture of a moving wallpaper comes late, or not at all.
+        if !self.glanced && !self.over {
+            self.measure(&px);
+        }
         self.surface
             .set_backdrop(gpu, &worker::readable(&px, self.scene.appearance.dark));
         self.dirty = true;
     }
 
+    /// A picture of the wallpaper behind the bar; None if it stands still.
+    pub fn top(&mut self, px: Option<Vec<u8>>, rect: (i32, i32, i32, i32)) {
+        if rect != self.strip() {
+            return;
+        }
+        match px {
+            Some(px) => {
+                // What the text stands on is what counts.
+                let own = (self.rect.2 * self.rect.3 * 4) as usize;
+                self.measure(&px[..own.min(px.len())]);
+                self.glanced = true;
+                self.waits.came();
+                if self.hidden >= 1.0 {
+                    self.glare = self.glare_to;
+                }
+                // What nobody can tell from the one that is shown isn't drawn.
+                let same = self.top.1 == rect
+                    && self.top.0.len() == px.len()
+                    && self.top.0.iter().zip(&px).all(|(a, b)| a.abs_diff(*b) <= 3);
+                if same {
+                    self.top.2 = true;
+                } else {
+                    self.top = (px, rect, true, true);
+                }
+            }
+            // The one that stands still is taken with the next step.
+            None => self.top = Default::default(),
+        }
+    }
+    /// Where the darker top is.
+    pub fn strip(&self) -> (i32, i32, i32, i32) {
+        let r = self.rect;
+        let long = (r.3 as f32 * fade::REACH) as i32;
+        (
+            r.0,
+            r.1,
+            r.2,
+            if self.long.0 && !self.over || self.game {
+                long
+            } else {
+                r.3
+            },
+        )
+    }
+    fn above(&self) -> worker::Glass {
+        match self.place {
+            worker::Glass::Bar(n) => worker::Glass::Top(n),
+            p => p,
+        }
+    }
+
     pub fn live(&mut self, gpu: &Gpu, sh: &Shared, px: Option<&[u8]>, rect: (i32, i32, i32, i32)) {
+        if rect == self.rect && Self::glances(sh) {
+            self.glanced = px.is_some();
+            match px {
+                Some(px) => self.measure(px),
+                None => self.backdrop(gpu, sh),
+            }
+            return;
+        }
         if rect != self.rect || !Skin::bar(&sh.cfg, sh.dark()).sees() || sh.cfg.glass.backdrop != Backdrop::Live {
             return;
         }
@@ -387,6 +645,7 @@ impl Bar {
         self.lively = px.is_some();
         match px {
             Some(px) => {
+                self.waits.came();
                 self.surface
                     .set_backdrop(gpu, &worker::readable(px, self.scene.appearance.dark));
                 self.dirty = true;
@@ -460,8 +719,14 @@ impl Bar {
                 self.read.retain(|k, _| sh.snap.windows.iter().any(|w| w.hwnd == *k));
                 self.menus.retain(|k, _| sh.snap.windows.iter().any(|w| w.hwnd == k.0));
             }
+            if h != self.seen.0 {
+                crate::config::detail(|| {
+                    let w = self.front.as_ref();
+                    format!("in front: {}", w.map_or("the desktop", |w| w.app.as_str()))
+                });
+            }
             (self.seen.0, self.seen.2) = (h, Instant::now());
-            if h != 0 && !sh.snap.fullscreen && !crate::appmenu::classic(h) {
+            if h != 0 && !sh.full() && !crate::appmenu::classic(h) {
                 crate::uimenu::wanted(h, self.front.as_ref().is_some_and(|w| crate::appmenu::unknown(&w.app)));
             }
         }
@@ -471,6 +736,18 @@ impl Bar {
 
     fn name(&mut self) {
         self.names = crate::appmenu::bar(self.front.as_ref().map(|w| (w.hwnd, w.app.as_str())), &self.seen.1);
+        // The app's name is there already; what is in its menu goes under that.
+        if self.own().is_some() {
+            self.names.remove(0);
+        }
+    }
+    /// The menu that an app calls by its own name, before all others.
+    fn own(&self) -> Option<&(String, Option<Vec<Entry>>)> {
+        let first = self.seen.1.0.first().filter(|_| !self.seen.1.1)?;
+        self.front
+            .as_ref()
+            .is_some_and(|w| w.name.eq_ignore_ascii_case(&first.0))
+            .then_some(first)
     }
     /// What could be read of an app that draws its own menus.
     pub fn menus(&mut self, h: isize, v: crate::uimenu::Seen) {
@@ -503,7 +780,9 @@ impl Bar {
     }
     /// Has such a menu read. True if it is one.
     pub fn fetch(&mut self, i: usize, x: i32, y: i32) -> bool {
-        let Some((h, k)) = self.unread(i) else { return false };
+        let Some((h, k)) = self.unread(i) else {
+            return false;
+        };
         // One at a time: two open menus would get in each other's way.
         if self.waiting.is_none_or(|w| w.5.elapsed().as_millis() > 2500) {
             self.waiting = Some((h, k, i, x, y, Instant::now()));
@@ -554,9 +833,10 @@ impl Bar {
             What::Tray(_) => return None,
             What::Dots => Press::Dots,
             What::Mic => Press::Mic,
+            What::Battery(..) => Press::Keys(vec![WIN, 0x41]),
             What::Search => Press::Search,
-            What::Clock if !self.center => Press::Keys(vec![WIN, 0x4E]),
-            What::Clock => Press::Notes,
+            What::Playing => Press::Player(x(cell.rect.center().x), self.under_control(cell).1),
+            What::Clock => return self.clock_opens(self.clicks.0),
             What::Control => {
                 let (x, y) = self.under_control(cell);
                 Press::Control(x, y)
@@ -577,12 +857,30 @@ impl Bar {
         )
     }
 
-    /// What a right click opens: Windows' own panel for the same thing.
-    pub fn right(&self, c: (i32, i32)) -> Option<&'static [u16]> {
+    /// Where the hour begins in the clock: the popup for the volume reaches that far.
+    pub fn hour_left(&self) -> Option<i32> {
+        self.cells.iter().find(|c| c.what == What::Clock)?;
+        Some(self.rect.0 + (self.hour * self.scale) as i32)
+    }
+
+    /// Whether a point is on what is playing.
+    pub fn on_song(&self, c: (i32, i32)) -> bool {
+        self.hit(c).is_some_and(|i| self.cells[i].what == What::Playing)
+    }
+    /// What a right click opens. Windows' own panels never do: ours take their place.
+    pub fn right(&self, c: (i32, i32)) -> Option<Press> {
         match self.cells[self.hit(c)?].what {
-            What::Control => Some(&[WIN, 0x41]),
-            What::Clock => Some(&[WIN, 0x4E]),
+            What::Control => self.press(c),
+            What::Clock => self.clock_opens(self.clicks.1),
             _ => None,
+        }
+    }
+    fn clock_opens(&self, opens: ClockClick) -> Option<Press> {
+        match opens {
+            ClockClick::Notes if !self.center => Some(Press::Keys(vec![WIN, 0x4E])),
+            ClockClick::Notes => Some(Press::Notes),
+            ClockClick::Calendar => Some(Press::Calendar),
+            ClockClick::Nothing => None,
         }
     }
 
@@ -676,11 +974,28 @@ impl Bar {
                 item("quit mac larp", Act::Quit),
             ],
             1 => match app {
-                Some(_) => vec![
-                    item(format!("Hide {name}"), Act::Minimize(all.clone())),
-                    Entry::Line,
-                    item(format!("Quit {name}"), Act::Exit(all)),
-                ],
+                Some(w) => {
+                    let mut v = match self.own() {
+                        Some((_, Some(items))) => items
+                            .iter()
+                            .filter(|e| !matches!(e, Entry::Item { label, .. } if label.starts_with("Quit")))
+                            .cloned()
+                            .chain([Entry::Line])
+                            .collect(),
+                        // Not read yet: it opens in the app.
+                        Some((n, None)) => vec![
+                            item(format!("{n} Menu"), Act::Read(w.hwnd, vec![n.clone()])),
+                            Entry::Line,
+                        ],
+                        None => vec![],
+                    };
+                    v.extend([
+                        item(format!("Hide {name}"), Act::Minimize(all.clone())),
+                        Entry::Line,
+                        item(format!("Quit {name}"), Act::Exit(all)),
+                    ]);
+                    crate::appmenu::tidy(v)
+                }
                 None => vec![open("Recycle Bin", "shell:RecycleBinFolder")],
             },
             2 => {
@@ -724,7 +1039,11 @@ impl Bar {
                 let mut v = vec![
                     item("Minimize", Act::Minimize(vec![w.hwnd])),
                     item(
-                        if win::is_maximized(w.hwnd) { "Restore" } else { "Zoom" },
+                        if win::is_maximized(w.hwnd) || crate::fill::filled(w.hwnd) {
+                            "Restore"
+                        } else {
+                            "Zoom"
+                        },
                         Act::Zoom(w.hwnd),
                     ),
                     Entry::Line,
@@ -757,7 +1076,40 @@ impl Bar {
         chrono::Local::now().format(&f).to_string()
     }
 
-    fn lay(&mut self, sh: &Shared, clock: &str) {
+    /// Left of everything else, as wide as there is room for: right edge `x`, and the menus end at `menus`.
+    fn lay_song(&mut self, sh: &Shared, x: f32, menus: f32, open: bool) {
+        let b = &sh.cfg.bar;
+        let Some(s) = sh
+            .song
+            .as_ref()
+            .filter(|s| b.playing && (s.playing || b.paused || open))
+        else {
+            return;
+        };
+        let (z, h) = (zoom(sh), b.height);
+        let font = gpu::font(13.0 * z);
+        let words = |t: &str| {
+            self.ctx
+                .fonts_mut(|f| f.layout_no_wrap(t.into(), font.clone(), Color32::WHITE).size().x)
+        };
+        let aside = APART * z;
+        let room = (x - menus - 12.0).min(aside + SONG * z * b.song);
+        // A few letters say nothing.
+        if room < aside + 50.0 * z {
+            return;
+        }
+        let text = cut(&s.text, room - aside - 1.0, words);
+        let wide = (aside + words(&text).ceil() + 1.0).min(room);
+        self.cells.push(Cell {
+            rect: egui::Rect::from_min_size(pos2(x - wide, 0.0), vec2(wide, h)),
+            text,
+            font,
+            what: What::Playing,
+            out: 1.0,
+        });
+    }
+
+    fn lay(&mut self, sh: &Shared, clock: &str, player: bool) {
         let (w, h) = (self.rect.2 as f32 / self.scale, sh.cfg.bar.height);
         let z = zoom(sh);
         let mut left = vec![(String::new(), gpu::font(13.5 * z), What::Menu(0))];
@@ -814,9 +1166,19 @@ impl Bar {
         if b.battery
             && let Some((pct, ac)) = s.battery
         {
-            let g = char::from_u32(if ac { 0xEBAB } else { 0xEBA0 } + (pct as u32 + 5) / 10).unwrap_or(' ');
-            icon(&g.to_string(), quick());
-            right.push((format!("{pct}%"), gpu::font(12.5 * z), What::Keys(&[WIN, 0x41])));
+            right.push((
+                match b.battery_look {
+                    BatteryLook::Hidden => String::new(),
+                    BatteryLook::Inside => pct.to_string(),
+                    BatteryLook::Beside => format!("{pct}%"),
+                },
+                if b.battery_look == BatteryLook::Inside {
+                    gpu::bold(10.0 * z)
+                } else {
+                    gpu::font(12.5 * z)
+                },
+                What::Battery(pct, ac),
+            ));
         }
         let ctx = self.ctx.clone();
         let size =
@@ -825,7 +1187,8 @@ impl Bar {
         let mut x = 8.0;
         for (text, font, what) in left {
             let cw = if text.is_empty() {
-                34.0
+                // The space beside it stays the same.
+                34.0 + LOGO * (logo_size(sh) - 1.0)
             } else {
                 size(&text, &font) + 20.0
             };
@@ -846,12 +1209,21 @@ impl Bar {
         for (text, font, what) in right {
             let cw = if what == What::Control {
                 14.0 * z
+            } else if let What::Battery(..) = what {
+                match b.battery_look {
+                    BatteryLook::Beside => size(&text, &font) + (BATTERY_GAP + BATTERY) * z,
+                    BatteryLook::Inside => BATTERY_WIDE * z,
+                    BatteryLook::Hidden => BATTERY * z,
+                }
             } else if let Some(k) = glyph::width(&text) {
                 k * font.size
             } else {
                 size(&text, &font)
             } + APART * z;
             x -= cw;
+            if what == What::Clock {
+                self.hour = x + APART * z / 2.0 + size(before_hour(&text), &font);
+            }
             self.cells.push(Cell {
                 rect: egui::Rect::from_min_size(pos2(x, 0.0), vec2(cw, h)),
                 text,
@@ -860,15 +1232,15 @@ impl Bar {
                 out: 1.0,
             });
         }
-        if !b.tray {
-            return;
-        }
         let menus = self
             .cells
             .iter()
             .filter(|c| matches!(c.what, What::Menu(_)))
             .map(|c| c.rect.right())
             .fold(0.0, f32::max);
+        if !b.tray {
+            return self.lay_song(sh, x, menus, player);
+        }
         // The newest go left, and those that would run into the menus stay out.
         let hidden = |i: &usize| b.tray_hidden.contains(&sh.tray[*i].name);
         let mut all: Vec<usize> = (0..sh.tray.len()).collect();
@@ -908,7 +1280,8 @@ impl Bar {
         if self.spread > 0.0 {
             order.extend(away.into_iter().map(What::Tray));
         }
-        let mut dots = x;
+        // Where the icons end, while the hidden ones are on their way as well.
+        let (mut dots, mut still, mut edge) = (x, x, x);
         for (n, what) in order.into_iter().enumerate() {
             // The dots are narrower than their symbol says.
             let wide = match what {
@@ -923,6 +1296,9 @@ impl Bar {
             if x < menus + 12.0 {
                 break;
             }
+            if n < first {
+                (still, edge) = (x, x);
+            }
             let text = if what == What::Dots { "\u{E712}" } else { "Tray" };
             if what == What::Dots {
                 dots = x + cw / 2.0;
@@ -934,6 +1310,7 @@ impl Bar {
                 out(self.spread, n - first, count)
             };
             let at = dots + (x + cw / 2.0 - dots) * out;
+            edge = edge.min(still + (x - still) * out);
             self.cells.push(Cell {
                 rect: egui::Rect::from_min_size(pos2(at - cw / 2.0, 0.0), vec2(cw, h)),
                 text: text.into(),
@@ -942,6 +1319,8 @@ impl Bar {
                 out,
             });
         }
+        // Always right beside them, so that all of it moves as one.
+        self.lay_song(sh, edge, menus, player);
         let old = std::mem::take(&mut self.icons);
         // One without a picture keeps its place, or all after it would show their neighbour's.
         let plain = sh.cfg.bar.tray_look != TrayLook::Original;
@@ -971,16 +1350,31 @@ impl Bar {
             .collect();
     }
 
+    /// Where the tray icons end, and where what is playing does.
+    #[cfg(feature = "offscreen")]
+    pub fn beside(&self) -> Option<(f32, f32)> {
+        let song = self.cells.iter().find(|c| c.what == What::Playing)?;
+        let icons = self
+            .cells
+            .iter()
+            .filter(|c| matches!(c.what, What::Tray(_) | What::Dots));
+        Some((icons.map(|c| c.rect.left()).fold(f32::MAX, f32::min), song.rect.right()))
+    }
+    /// It is there, but nobody sees it.
+    pub fn unseen(&self, sh: &Shared) -> bool {
+        sh.cfg.bar.enabled && (!self.visible || self.hidden > 0.5)
+    }
     pub fn tick(&mut self, gpu: &Gpu, sh: &Shared, dt: f32, c: (i32, i32), open: Option<Owner>) -> bool {
         if !self.visible {
             sh.worker.watch(self.place, worker::Live::Off);
+            sh.worker.watch(self.above(), worker::Live::Off);
             return false;
         }
         if std::mem::take(&mut self.stale) {
             self.wallpaper(gpu, sh);
         }
         let (gone, (x, y, w, h)) = (self.hidden >= 1.0, self.rect);
-        let covered = sh.cfg.bar.hide != Hide::Never && sh.snap.covers((x, y, x + w, y + h));
+        let covered = (sh.cfg.bar.hide != Hide::Never || sh.pinned) && sh.snap.covers((x, y, x + w, y + h));
         let on = c.0 >= x && c.0 < x + w;
         // Once it is on its way out it stays as long as the pointer is on it. Bringing it out takes
         // a moment at the very top, or it would get in the way of the buttons of a window there.
@@ -996,22 +1390,62 @@ impl Bar {
             && !over
             && !edge
             && self.held.is_none()
-            && !matches!(open, Some(Owner::Bar(_) | Owner::Control | Owner::Wifi | Owner::Notes));
+            && !matches!(
+                open,
+                Some(Owner::Bar(_) | Owner::Control | Owner::Wifi | Owner::Playing | Owner::Notes)
+            );
+        let hide = !sh.pinned && (hide || sh.snap.fullscreen);
+        // Whatever it is that lies behind it, light text gets the same darker top as on the wallpaper. Not when the bar
+        // is only on its way out: over a game that just came back that would be a flicker.
+        let lit = sh.cfg.bar.text == TextColor::Light && sh.cfg.bar.surface == Surface::Clear && sh.cfg.bar.shade > 0.0;
+        // Nor for a window that is only dragged into it: the wallpaper's own would break off.
+        let dark_over = lit && covered && (self.over || !hide && win::in_hand().is_none());
+        // An app that has the whole monitor may lie behind the one in front; what is in front stays as it is.
+        let behind = sh
+            .snap
+            .whole_behind((x, y, x + w, y + h))
+            .filter(|_| lit && !sh.snap.fullscreen && !hide);
+        let dark_over = dark_over || behind.is_some();
+        let game = dark_over && (sh.snap.fullscreen || behind.is_some());
+        if (dark_over, game) != (self.over, self.game) {
+            (self.over, self.game, self.top) = (dark_over, game, Default::default());
+            self.fade.hide();
+        }
         let to = hide as u8 as f32;
         let sliding = self.hidden != to;
-        self.hidden = if sh.cfg.reduce_motion || (to - self.hidden).abs() < 0.002 {
+        let skin = Skin::bar(&sh.cfg, sh.dark());
+        let needs = lit || skin.sees() && sh.cfg.glass.backdrop == Backdrop::Live;
+        let waits = self.waits.hold(gone && !hide && sh.snap.fullscreen && needs);
+        self.hidden = if waits {
+            1.0
+        } else if sh.cfg.reduce_motion || (to - self.hidden).abs() < 0.002 {
             to
         } else {
             self.hidden + (to - self.hidden) * (1.0 - (-dt * crate::dock::SLIDE * sh.cfg.bar.hide_speed).exp())
         };
-        let skin = Skin::bar(&sh.cfg, sh.dark());
-        let want = if self.hidden < 1.0 {
-            sh.behind(&skin, self.rect)
-        } else {
+        let want = if self.hidden >= 1.0 && !waits {
             worker::Live::Off
+        } else if Self::glances(sh) && (!covered || dark_over) {
+            // The pictures of the darker top tell that too.
+            if self.top.2 || dark_over {
+                worker::Live::Off
+            } else {
+                worker::Live::Glance(self.rect)
+            }
+        } else {
+            sh.behind(&skin, self.rect)
         };
+        self.glanced &= self.top.2 || matches!(want, worker::Live::Glance(_));
+        let old = self.glare;
+        self.glare = if sh.cfg.reduce_motion || (self.glare_to - old).abs() < 0.01 {
+            self.glare_to
+        } else {
+            old + (self.glare_to - old) * (1.0 - (-dt * 9.0).exp())
+        };
+        let dimming = self.glare != old;
         // Coming out over a window: the screen still shows exactly what will be behind it.
         if gone
+            && !sh.snap.fullscreen
             && matches!(want, worker::Live::Windows(..))
             && let Some(px) = win::grab(x, y, w, h)
         {
@@ -1064,6 +1498,68 @@ impl Bar {
             self.mic = None;
             self.dirty = true;
         }
+        // Light text that was chosen has to be readable on a bright wallpaper.
+        let shade =
+            if sh.cfg.bar.text == TextColor::Light && sh.cfg.bar.surface == Surface::Clear && (!covered || dark_over) {
+                self.glare * (1.0 - self.hidden) * sh.cfg.bar.shade / fade::BLACK
+            } else {
+                0.0
+            };
+        let slid = self.hidden * (sh.cfg.bar.height + 2.0);
+        if self.long.1.is_none_or(|t| t.elapsed().as_secs() >= 3) {
+            self.long = (win::no_icons(), Some(Instant::now()));
+        }
+        let strip = self.strip();
+        sh.worker.watch(
+            self.above(),
+            if let Some(app) = behind {
+                worker::Live::Windows(strip, vec![app])
+            } else if dark_over && (self.hidden < 1.0 || waits) {
+                sh.seen(strip)
+            } else if shade > 0.0 && !dark_over {
+                worker::Live::Wallpaper(strip)
+            } else {
+                worker::Live::Off
+            },
+        );
+        // Coming out over a window: the screen still shows exactly what will be behind it.
+        if dark_over
+            && behind.is_none()
+            && gone
+            && !sh.snap.fullscreen
+            && self.hidden < 1.0
+            && let Some(px) = win::grab(strip.0, strip.1, strip.2, strip.3)
+        {
+            self.measure(&px[..((w * h * 4) as usize).min(px.len())]);
+            self.glare = self.glare_to;
+            self.top = (px, strip, true, true);
+        }
+        if shade > 0.0
+            && !dark_over
+            && self.top.1 != strip
+            && let Some(img) = &sh.wallpaper
+        {
+            let (x, y) = (strip.0 - sh.snap.screen.0, strip.1 - sh.snap.screen.1);
+            let px = worker::crop(img, x, y, strip.2.max(1) as u32, strip.3.max(1) as u32);
+            self.top = (px, strip, false, true);
+        }
+        let faded = self.fade.show(
+            gpu,
+            strip,
+            self.scale,
+            sh.cfg.bar.height,
+            shade,
+            slid,
+            (self.top.1 == strip).then_some(self.top.0.as_slice()),
+            self.top.3,
+            behind
+                .map(|b| fade::Over::Above(b.0))
+                .or(dark_over.then_some(fade::Over::Below(self.hwnd))),
+        );
+        self.top.3 &= !faded;
+        if shade <= 0.0 && !dark_over {
+            self.top = Default::default();
+        }
         let now = (Self::clock(sh), self.hit(c), open);
         let to = self.more as u8 as f32;
         let spreading = self.spread != to;
@@ -1074,22 +1570,25 @@ impl Bar {
                 (self.spread + (to - self.spread).signum() * dt / 0.32).clamp(0.0, 1.0)
             };
         }
-        let moving = gpu::flow(&mut self.scene, dt) || sliding || spreading;
+        let moving = gpu::flow(&mut self.scene, dt) || sliding || spreading || dimming;
         if !(self.dirty || moving || now != self.last) {
-            return false;
+            return !faded;
         }
-        let up = vec2(0.0, -self.hidden * (sh.cfg.bar.height + 2.0));
+        let up = vec2(0.0, -slid);
         if let Some(g) = self.glass {
             self.scene
                 .place(g, Self::slab(self.rect.2 as f32 / self.scale, sh.cfg.bar.height + up.y));
         }
-        self.lay(sh, &now.0);
+        self.lay(sh, &now.0, now.2 == Some(Owner::Playing));
         // Without glass the text would be lost over a window, so it gets something to stand on.
         let clear = sh.cfg.bar.surface == Surface::Clear;
-        let solid = covered && clear;
-        let dark_text = match skin.kind {
-            Surface::Clear if !solid => self.bright > 0.59,
-            Surface::Tinted => self.bright + (skin::brightness(skin.rgb) - self.bright) * skin.strength > 0.59,
+        // Over a full-screen app it is only a guest, and as clear as ever.
+        let solid = covered && clear && !lit && !(sh.pinned && sh.snap.fullscreen);
+        let dark_text = match (sh.cfg.bar.text, skin.kind) {
+            (TextColor::Light, _) => false,
+            (TextColor::Dark, _) => true,
+            (_, Surface::Clear) if !solid => self.bright > 0.59,
+            (_, Surface::Tinted) => self.bright + (skin::brightness(skin.rgb) - self.bright) * skin.strength > 0.59,
             _ => !skin.dark,
         };
         let ink = if dark_text {
@@ -1156,24 +1655,29 @@ impl Bar {
                 let opened = matches!((&c.what, &now.2), (What::Menu(a), Some(Owner::Bar(b))) if a == b)
                     || (c.what == What::Control && now.2 == Some(Owner::Control))
                     || (c.what == What::Wifi && now.2 == Some(Owner::Wifi))
-                    || (c.what == What::Search && now.2 == Some(Owner::Search));
+                    || (c.what == What::Search && now.2 == Some(Owner::Search))
+                    || (c.what == What::Clock && now.2 == Some(Owner::Notes))
+                    || (c.what == What::Playing && now.2 == Some(Owner::Playing));
                 let target = c.what == What::Dots && (self.more || drag.is_some_and(|d| d.2));
                 let opened = opened || target;
-                // The date and time stay plain.
-                if opened || now.1 == Some(i) && drag.is_none() && c.what != What::Clock {
+                if opened || now.1 == Some(i) && drag.is_none() {
                     p.rect_filled(
                         rect.shrink2(vec2(1.0, 2.5)),
                         7.0,
-                        ink.gamma_multiply(if opened { 0.24 } else { 0.12 }),
+                        ink.gamma_multiply(if opened {
+                            crate::skin::marks().bar_open
+                        } else {
+                            crate::skin::marks().bar_pointed
+                        }),
                     );
                 }
                 let m = rect.center();
-                if c.text.is_empty() {
+                if c.text.is_empty() && matches!(c.what, What::Menu(_)) {
                     // On whole pixels, or a picture this small turns blurry.
-                    let s = self.scale;
+                    let (s, z) = (self.scale, logo_size(sh));
                     let snap = |v: f32| (v * s).round() / s;
                     if let Some(t) = &self.logo {
-                        let side = (LOGO * s).round() / s;
+                        let side = (LOGO * z * s).round() / s;
                         let r = egui::Rect::from_min_size(
                             pos2(snap(m.x - side / 2.0), snap(m.y - side / 2.0)),
                             vec2(side, side),
@@ -1186,7 +1690,7 @@ impl Bar {
                         );
                     } else {
                         // The Windows 11 logo.
-                        let (tile, gap) = (snap(6.5), snap(1.0).max(1.0 / s));
+                        let (tile, gap) = (snap(6.5 * z), snap(z).max(1.0 / s));
                         let at = pos2(snap(m.x - tile - gap / 2.0), snap(m.y - tile - gap / 2.0));
                         for (i, j) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
                             p.rect_filled(
@@ -1200,6 +1704,49 @@ impl Bar {
                     if drag.is_none_or(|d| d.0 != i) {
                         tray(p, i, m, c.out, 0.5 + 0.5 * c.out);
                     }
+                } else if let What::Battery(pct, charging) = c.what {
+                    let (z, right) = (zoom(sh), rect.right() - APART * zoom(sh) / 2.0);
+                    let back = if dark_text {
+                        Color32::WHITE
+                    } else {
+                        Color32::from_gray(20)
+                    };
+                    let look = sh.cfg.bar.battery_look;
+                    if look == BatteryLook::Beside {
+                        let write = |down: f32, color: Color32| {
+                            let at = pos2(right - (BATTERY + BATTERY_GAP) * z, m.y + down);
+                            p.text(at, Align2::RIGHT_CENTER, &c.text, c.font.clone(), color);
+                        };
+                        if !dark_text && clear && !solid && shade == 0.0 {
+                            write(0.8, Color32::from_black_alpha(90));
+                        }
+                        write(0.0, ink);
+                    }
+                    let number = (look == BatteryLook::Inside).then_some((c.text.as_str(), &c.font));
+                    battery(p, pos2(right, m.y), z, (pct, charging), number, (ink, back));
+                } else if c.what == What::Playing {
+                    let z = zoom(sh);
+                    // Paused, it steps back a little, at once; any fainter it is lost on a bright wallpaper.
+                    let on = match sh.song.as_ref().is_some_and(|s| s.playing) {
+                        true => 1.0,
+                        false if shade > 0.0 => 0.94,
+                        false => 0.85,
+                    };
+                    let room = rect.width() - APART * z;
+                    let write = |down: f32, color: Color32| {
+                        let mut job = egui::text::LayoutJob::simple_singleline(c.text.clone(), c.font.clone(), color);
+                        job.wrap = egui::text::TextWrapping::truncate_at_width(room + 1.0);
+                        let g = p.layout_job(job);
+                        p.galley(
+                            pos2(rect.left() + APART * z / 2.0, m.y - g.size().y / 2.0 + down),
+                            g,
+                            color,
+                        );
+                    };
+                    if !dark_text && clear && !solid && shade == 0.0 {
+                        write(0.8, Color32::from_black_alpha(90));
+                    }
+                    write(0.0, ink.gamma_multiply(on));
                 } else if c.what == What::Control {
                     // Two switches, one on and one off.
                     let z = zoom(sh);
@@ -1220,7 +1767,7 @@ impl Bar {
                             p.text(at, Align2::CENTER_CENTER, &c.text, c.font.clone(), color);
                         }
                     };
-                    if !dark_text && clear && !solid {
+                    if !dark_text && clear && !solid && shade == 0.0 {
                         write(m + vec2(0.0, 0.8), Color32::from_black_alpha(90));
                     }
                     write(m, ink);
@@ -1249,7 +1796,7 @@ impl Bar {
         self.dirty = !self
             .surface
             .paint(gpu, &self.ctx, out, &self.scene, self.scale, &plate, &[]);
-        moving || self.dirty
+        moving || self.dirty || !faded
     }
     pub fn close(&mut self) {
         win::unreserve(self.hwnd, &mut self.reserved);
@@ -1257,6 +1804,8 @@ impl Bar {
     /// Explorer started anew and knows nothing of our space.
     pub fn forgotten(&mut self) {
         self.reserved = false;
+        // The new desktop may lie over it.
+        self.fade.hide();
     }
 }
 
@@ -1294,6 +1843,8 @@ impl Bar {
                     What::Dots => "dots",
                     What::Search => "search",
                     What::Clock => "clock",
+                    What::Playing => "playing",
+                    What::Battery(..) => "battery",
                 };
                 (
                     name.to_string(),
@@ -1307,6 +1858,18 @@ impl Bar {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn long_names_end_after_a_letter() {
+        let cut = |name: &str, room: usize| super::cut(name, room as f32, |t| t.chars().count() as f32);
+        let name = "USHER – DJ Got Us Fallin' In Love (feat. Pitbull)";
+        for room in 34..=36 {
+            assert_eq!(cut(name, room), "USHER – DJ Got Us Fallin' In Love…");
+        }
+        assert_eq!(cut(name, 33), "USHER – DJ Got Us Fallin' In Lov…");
+        assert_eq!(cut(name, 49), name);
+        assert_eq!(cut("日本語の曲名", 4), "日本語…");
+        assert_eq!((cut("Some", 0).as_str(), cut("", 0).as_str()), ("…", ""));
+    }
     #[test]
     fn tray_icons_in_one_color_keep_their_marks() {
         let (dark, light, none) = (

@@ -1,3 +1,4 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! App icons at exactly the size they are drawn in, so that they are sharp at every size and scale.
 use crate::config::Art;
 use crate::worker::{Icon, Worker};
@@ -53,7 +54,7 @@ impl Icons {
 }
 
 /// A picture with premultiplied colors at `side` x `side` px.
-fn shrink(from: &ColorImage, side: u32) -> ColorImage {
+pub fn shrink(from: &ColorImage, side: u32) -> ColorImage {
     let (w, h) = (from.width() as u32, from.height() as u32);
     if (w, h) == (side, side) {
         return from.clone();

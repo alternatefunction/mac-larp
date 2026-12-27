@@ -1,3 +1,4 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! Everything that talks to Windows: windows, apps, icons, app bars, status, input.
 use egui::ColorImage;
 use std::ffi::c_void;
@@ -73,6 +74,26 @@ fn take(p: PWSTR) -> String {
 
 // ------------------------------------------------------------------ apps
 
+/// Whether a shortcut leads to something to read, such as a manual or a web page, and not to a program.
+/// Games have internet shortcuts too, but theirs don't lead to the web; `text` is what is in such a file.
+fn only_read(to: &str, text: impl Fn(&str) -> Option<String>) -> bool {
+    const READ: [&str; 12] = [
+        "pdf", "chm", "hlp", "htm", "html", "mht", "txt", "rtf", "md", "doc", "docx", "xps",
+    ];
+    let web = |s: &str| s.starts_with("http:") || s.starts_with("https:");
+    let to = to.to_lowercase();
+    match Path::new(&to).extension().and_then(|e| e.to_str()) {
+        _ if web(&to) => true,
+        Some("url") => text(&to).is_some_and(|t| {
+            t.lines()
+                .filter_map(|l| l.trim().to_lowercase().strip_prefix("url=").map(str::to_string))
+                .any(|u| web(&u))
+        }),
+        Some(e) => READ.contains(&e),
+        None => false,
+    }
+}
+
 /// Every app the Start menu knows, Store apps included.
 pub fn installed_apps() -> Vec<App> {
     let mut out = Vec::new();
@@ -103,7 +124,8 @@ pub fn installed_apps() -> Vec<App> {
                 .unwrap_or_default();
             let (id, name) = (take(id), take(name));
             // Start also lists uninstallers, readmes and web links; they aren't apps.
-            if id.starts_with("http") || name.to_lowercase().contains("uninstall") {
+            let page = |f: &str| std::fs::read(f).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
+            if only_read(&id, page) || only_read(&target, page) || name.to_lowercase().contains("uninstall") {
                 continue;
             }
             out.push(App { id, name, target });
@@ -136,25 +158,194 @@ pub fn launch(id: &str) {
 
 /// Opens a file, folder or URI without blocking the UI.
 pub fn open(target: &str) {
-    if only_says(format_args!("open {target}")) {
+    verb(target, "");
+}
+
+/// What Windows offers to do with an app, by the names it has for that itself. Takes a moment.
+pub fn verbs(id: &str) -> Vec<String> {
+    com_init();
+    let read = || unsafe {
+        let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(shell_path(id)), None)?;
+        let all: IContextMenu = item.BindToHandler(None, &BHID_SFUIObject)?;
+        let menu = CreatePopupMenu()?;
+        let _ = all.QueryContextMenu(menu, 0, 1, 0x7FFF, CMF_NORMAL);
+        let mut v = vec![];
+        for i in 0..GetMenuItemCount(Some(menu)).max(0) {
+            let (n, mut name) = (GetMenuItemID(menu, i), [0u16; 80]);
+            // Lines and submenus have no number.
+            if (1..=0x7FFF).contains(&n)
+                && all
+                    .GetCommandString(
+                        n as usize - 1,
+                        GCS_VERBW,
+                        None,
+                        windows::core::PSTR(name.as_mut_ptr() as _),
+                        80,
+                    )
+                    .is_ok()
+            {
+                let end = name.iter().position(|c| *c == 0).unwrap_or(80);
+                v.push(String::from_utf16_lossy(&name[..end]).to_lowercase());
+            }
+        }
+        let _ = DestroyMenu(menu);
+        windows::core::Result::Ok(v)
+    };
+    read().unwrap_or_default()
+}
+/// The path under which Windows does something with an app.
+pub fn app_path(id: &str) -> String {
+    shell_path(id)
+}
+
+/// Does one of the things Windows' own menu offers for a file or app; "" opens it.
+pub fn verb(target: &str, verb: &'static str) {
+    if only_says(format_args!("{} {target}", if verb.is_empty() { "open" } else { verb })) {
         return;
     }
     let target = target.to_string();
     std::thread::spawn(move || unsafe {
         com_init();
-        let r = ShellExecuteW(
-            None,
-            PCWSTR::null(),
-            &HSTRING::from(target.as_str()),
-            None,
-            None,
-            SW_SHOWNORMAL,
-        );
-        if r.0 as usize <= 32 {
+        let ours = Opener::new();
+        // Whatever opens may come to the front, also if another program does the opening.
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let (file, name) = (HSTRING::from(target.as_str()), HSTRING::from(verb));
+        if verb == "openas" {
+            let ask = OPENASINFO {
+                pcszFile: PCWSTR(file.as_ptr()),
+                pcszClass: PCWSTR::null(),
+                oaifInFlags: OAIF_ALLOW_REGISTRATION | OAIF_REGISTER_EXT | OAIF_EXEC,
+            };
+            let _ = SHOpenWithDialog(Some(ours.0), &ask);
+            return;
+        }
+        let properties = verb == "properties";
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOASYNC
+                | if verb.is_empty() {
+                    Default::default()
+                } else {
+                    SEE_MASK_INVOKEIDLIST
+                },
+            // The properties stay when this window goes.
+            hwnd: if properties { HWND::default() } else { ours.0 },
+            lpVerb: if verb.is_empty() {
+                PCWSTR::null()
+            } else {
+                PCWSTR(name.as_ptr())
+            },
+            lpFile: PCWSTR(file.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        if ShellExecuteExW(&mut info).is_err() {
             eprintln!("could not open {target}");
         }
         // The shell may still be handing the launch over on this apartment.
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        let since = std::time::Instant::now();
+        while since.elapsed().as_millis() < 2000 || properties && has_window(ours.0) {
+            let mut m = MSG::default();
+            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    });
+}
+
+/// Whether this thread shows a window besides this one.
+fn has_window(but: HWND) -> bool {
+    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
+        unsafe {
+            let found = &mut *(l.0 as *mut (HWND, bool));
+            found.1 |= h != found.0 && IsWindowVisible(h).as_bool();
+            (!found.1).into()
+        }
+    }
+    let mut found = (but, false);
+    unsafe {
+        let _ = EnumThreadWindows(GetCurrentThreadId(), Some(each), LPARAM(&mut found as *mut _ as isize));
+    }
+    found.1
+}
+
+/// Windows only lets the program in front bring up new windows, and questions about administrator rights: for any other
+/// they stay behind, or are just a button that blinks in the taskbar, which is hidden. So a window without a size is in
+/// front while something opens, and what was there gets its place back if nothing came.
+struct Opener(HWND, isize);
+static OPENER: std::sync::Mutex<(isize, isize)> = std::sync::Mutex::new((0, 0));
+impl Opener {
+    fn new() -> Self {
+        let (at, before) = (cursor(), foreground());
+        let h = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("Static"),
+                w!("mac larp opens something"),
+                WS_POPUP | WS_VISIBLE,
+                at.0,
+                at.1,
+                0,
+                0,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap_or_default();
+        if !h.is_invalid() {
+            *OPENER.lock().unwrap() = (h.0 as isize, before_opener(before));
+            take_keyboard(h.0 as isize);
+        }
+        Self(h, before)
+    }
+}
+impl Drop for Opener {
+    fn drop(&mut self) {
+        if self.0.is_invalid() {
+            return;
+        }
+        if foreground() == self.0.0 as isize {
+            activate(before_opener(self.1));
+        }
+        unsafe {
+            let _ = DestroyWindow(self.0);
+        }
+        let mut o = OPENER.lock().unwrap();
+        if o.0 == self.0.0 as isize {
+            *o = (0, 0);
+        }
+    }
+}
+/// The window that is really in front: what was there before, if this one is only there to open something.
+pub fn before_opener(h: isize) -> isize {
+    let o = *OPENER.lock().unwrap();
+    if o.0 != 0 && o.0 == h { o.1 } else { h }
+}
+
+/// Windows' question whether a program may have administrator rights, while it is no more than a button in the taskbar.
+pub fn is_uac(class: &str) -> bool {
+    class.starts_with("$$$Secure UAP")
+}
+/// Brings that question up, unless it comes by itself or a game has the screen.
+pub fn show_uac(h: isize) {
+    if AWAY != 0 {
+        return;
+    }
+    std::thread::spawn(move || {
+        for wait in [250, 600, 1200] {
+            std::thread::sleep(std::time::Duration::from_millis(wait));
+            let front = foreground();
+            if front == h || !exists(h) {
+                return;
+            }
+            if !fullscreen(before_opener(front)) {
+                activate(h);
+            }
+        }
     });
 }
 
@@ -282,7 +473,7 @@ pub fn trash_icon(full: bool) -> Option<ColorImage> {
 
 // ------------------------------------------------------------------ windows
 
-fn text(h: HWND) -> String {
+pub fn text(h: HWND) -> String {
     let mut b = [0u16; 512];
     let n = unsafe { GetWindowTextW(h, &mut b) };
     String::from_utf16_lossy(&b[..n.max(0) as usize])
@@ -296,7 +487,7 @@ pub fn class(h: HWND) -> String {
 
 fn is_app_window(h: HWND) -> bool {
     unsafe {
-        if !IsWindowVisible(h).as_bool() || GetWindowTextLengthW(h) == 0 {
+        if !IsWindowVisible(h).as_bool() {
             return false;
         }
         let ex = WINDOW_EX_STYLE(GetWindowLongW(h, GWL_EXSTYLE) as u32);
@@ -304,6 +495,9 @@ fn is_app_window(h: HWND) -> bool {
             return false;
         }
         if GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid()) && !ex.contains(WS_EX_APPWINDOW) {
+            return false;
+        }
+        if GetWindowTextLengthW(h) == 0 {
             return false;
         }
         let mut cloaked = 0u32;
@@ -376,29 +570,9 @@ fn steam(exe: &str) -> Option<String> {
         .find(|d| d.file_name().is_some_and(|f| f.eq_ignore_ascii_case("bin")))?;
     Some(bin.parent()?.join("Steam.exe").to_string_lossy().into_owned())
 }
-/// Every running program of that name.
-fn pids_of(name: &str) -> Vec<u32> {
-    use windows::Win32::System::Diagnostics::ToolHelp::*;
-    let mut v = vec![];
-    unsafe {
-        let Ok(all) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return v;
-        };
-        let mut e = PROCESSENTRY32W {
-            dwSize: size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        let mut more = Process32FirstW(all, &mut e).is_ok();
-        while more {
-            let n = e.szExeFile.iter().position(|c| *c == 0).unwrap_or(260);
-            if String::from_utf16_lossy(&e.szExeFile[..n]).eq_ignore_ascii_case(name) {
-                v.push(e.th32ProcessID);
-            }
-            more = Process32NextW(all, &mut e).is_ok();
-        }
-        let _ = CloseHandle(all);
-    }
-    v
+/// Whether a window is still there.
+pub fn exists(h: isize) -> bool {
+    AWAY != 0 || unsafe { IsWindow(Some(hwnd(h))) }.as_bool()
 }
 
 /// Which app a window belongs to: its own ID, else the Start entry with the same program,
@@ -445,6 +619,34 @@ pub fn resolve(id: Option<&str>, exe: &str, apps: &[App]) -> App {
     }
 }
 
+/// Windows puts the next window in front when one closes. That must not be one of a test, which nobody sees.
+#[cfg(feature = "offscreen")]
+pub fn never_in_front(h: isize) {
+    unsafe {
+        let ex = GetWindowLongW(hwnd(h), GWL_EXSTYLE) | (WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0) as i32;
+        SetWindowLongW(hwnd(h), GWL_EXSTYLE, ex);
+    }
+}
+/// The desktop with the wallpaper, over the whole screen.
+fn is_desktop(h: isize) -> bool {
+    let h = hwnd(h);
+    if !matches!(class(h).as_str(), "Progman" | "WorkerW") || !unsafe { IsWindowVisible(h) }.as_bool() {
+        return false;
+    }
+    let (s, mut r) = (screen(), RECT::default());
+    unsafe { GetWindowRect(h, &mut r) }.is_ok()
+        && r.left <= s.left
+        && r.top <= s.top
+        && r.right >= s.right
+        && r.bottom >= s.bottom
+}
+/// Those behind the desktop, of windows from front to back. Win + D minimizes what it can and puts the desktop in front
+/// of the rest, such as games.
+fn under_desktop(all: &[isize], desktop: impl Fn(isize) -> bool) -> Vec<isize> {
+    let at = all.iter().position(|h| desktop(*h));
+    at.map_or(vec![], |i| all[i + 1..].to_vec())
+}
+
 pub fn list_windows(apps: &[App], known: &mut std::collections::HashMap<isize, App>) -> Vec<Win> {
     unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
         unsafe { (*(l.0 as *mut Vec<isize>)).push(h.0 as isize) };
@@ -455,6 +657,11 @@ pub fn list_windows(apps: &[App], known: &mut std::collections::HashMap<isize, A
         let _ = EnumWindows(Some(each), LPARAM(&mut all as *mut _ as isize));
     }
     let me = std::process::id();
+    let under = if AWAY == 0 {
+        under_desktop(&all, is_desktop)
+    } else {
+        vec![]
+    };
     let mut out: Vec<Win> = all
         .into_iter()
         .filter(|&h| is_app_window(hwnd(h)))
@@ -477,7 +684,7 @@ pub fn list_windows(apps: &[App], known: &mut std::collections::HashMap<isize, A
                 app: app.id.clone(),
                 name: app.name.clone(),
                 z,
-                frame: frame(h),
+                frame: if under.contains(&h) { None } else { frame(h) },
             }
         })
         .collect();
@@ -487,6 +694,8 @@ pub fn list_windows(apps: &[App], known: &mut std::collections::HashMap<isize, A
     out
 }
 
+/// Something other than places has changed since this was last taken back.
+pub static CHANGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 /// Rings whenever a window opens, closes, moves or comes to the front. Never returns.
 pub fn window_changes(ring: std::sync::mpsc::SyncSender<()>) {
     use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
@@ -496,8 +705,19 @@ pub fn window_changes(ring: std::sync::mpsc::SyncSender<()>) {
         if object != 0 || child != 0 || unsafe { GetAncestor(h, GA_ROOT) } != h {
             return;
         }
+        // Many programs keep moving windows nobody sees.
+        let places = event == EVENT_OBJECT_LOCATIONCHANGE;
+        if places && !unsafe { IsWindowVisible(h) }.as_bool() {
+            return;
+        }
+        if !places {
+            CHANGED.store(true, std::sync::atomic::Ordering::Release);
+        }
         if event == EVENT_SYSTEM_MINIMIZESTART {
             crate::stage::heard(h.0 as isize);
+        }
+        if event == EVENT_OBJECT_LOCATIONCHANGE || event == EVENT_OBJECT_SHOW {
+            crate::fill::heard(h.0 as isize);
         }
         RING.with_borrow(|r| {
             if let Some(r) = r {
@@ -600,7 +820,8 @@ pub fn fills(h: isize, m: (i32, i32, i32, i32)) -> bool {
             return false;
         }
         let caption = WINDOW_STYLE(GetWindowLongW(h, GWL_STYLE) as u32).contains(WS_CAPTION);
-        if caption && IsZoomed(h).as_bool() {
+        // Nor is one that only fills the free part, which is all of the screen while the bar and the dock hide.
+        if caption && (IsZoomed(h).as_bool() || crate::fill::filled(h.0 as isize)) {
             return false;
         }
         let mut r = RECT::default();
@@ -608,24 +829,13 @@ pub fn fills(h: isize, m: (i32, i32, i32, i32)) -> bool {
     }
 }
 
-/// Quits the programs of these windows. Closing Steam's window would leave it running, so that one gets the Exit of its tray menu.
+/// Quits the programs of these windows, like their own close button: some, such as Steam, stay in the tray then.
 pub fn quit(windows: &[isize]) {
     if only_says(format_args!("quit {windows:?}")) {
         return;
     }
-    let mut told = false;
     for &h in windows {
-        match steam(&program(owner(h)).1) {
-            Some(_) if told => {}
-            Some(exe) => {
-                told = true;
-                if let Err(e) = std::process::Command::new(&exe).arg("-shutdown").spawn() {
-                    crate::config::log(&format!("couldn't quit Steam: {e}"));
-                    close(h);
-                }
-            }
-            None => close(h),
-        }
+        close(h);
     }
 }
 
@@ -658,15 +868,124 @@ pub fn activate(h: isize) {
     if only_says(format_args!("activate {h}")) {
         return;
     }
+    CALLS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    to_front(h);
+}
+fn to_front(h: isize) {
     unsafe {
         let h = hwnd(h);
-        if IsIconic(h).as_bool() && !come_back(h) {
-            let _ = ShowWindowAsync(h, SW_RESTORE);
-        }
-        if !SetForegroundWindow(h).as_bool() {
+        // Windows of programs run as administrator can't be told to open. Put in front all the same they would get the
+        // keyboard and stay minimized. Switching to them, as Alt+Tab does, opens them too.
+        let refused = IsIconic(h).as_bool() && !come_back(h) && !ShowWindowAsync(h, SW_RESTORE).as_bool();
+        if refused || !SetForegroundWindow(h).as_bool() {
             SwitchToThisWindow(h, true);
         }
     }
+}
+/// How many windows have been asked to come to the front; only the latest one still may.
+static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// What to do about a window that was asked to come to the front.
+#[derive(PartialEq, Debug)]
+enum Front {
+    /// It is there, or was.
+    Done,
+    /// Somebody has gone somewhere else since. It must not take the front from there.
+    Late,
+    Wait,
+    Again,
+}
+/// A window that was asked to come to the front.
+pub struct Call {
+    h: isize,
+    number: u64,
+    /// What was in front then; None while that is one of our own windows, which only leaves.
+    front: Option<isize>,
+    /// The mouse button has been up since, so the next press is meant for something else.
+    up: bool,
+}
+/// One of ours that is about to leave, or one of Windows' own that only comes up in between, like its switcher.
+fn passes(front: isize) -> bool {
+    is_ours(front) || is_shell(hwnd(front))
+}
+impl Call {
+    pub fn new(h: isize) -> Self {
+        let front = foreground();
+        Self {
+            h,
+            number: CALLS.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1,
+            front: (!passes(front)).then_some(front),
+            up: false,
+        }
+    }
+    fn look(&mut self, now: isize, newest: u64, down: bool, minimized: bool) -> Front {
+        if now == self.h {
+            return Front::Done;
+        }
+        if newest != self.number || down && self.up {
+            return Front::Late;
+        }
+        self.up |= !down;
+        if now != 0 && *self.front.get_or_insert(now) != now {
+            Front::Late
+        } else if minimized {
+            Front::Wait
+        } else {
+            Front::Again
+        }
+    }
+    fn now(&mut self) -> Front {
+        let now = foreground();
+        let now = if self.front.is_none() && passes(now) { 0 } else { now };
+        let newest = CALLS.load(std::sync::atomic::Ordering::Acquire);
+        self.look(now, newest, mouse_down(), is_minimized(self.h))
+    }
+    /// Brings it to the front and sees to it that it gets there: Windows may refuse when the click was a moment ago,
+    /// and then the window stays behind the others. If somebody has gone somewhere else meanwhile, it only opens.
+    pub fn bring(mut self) {
+        let h = self.h;
+        if h == 0 || only_says(format_args!("activate {h}")) {
+            return;
+        }
+        if self.now() == Front::Late {
+            if is_minimized(h) {
+                show(h, SW_SHOWNOACTIVATE);
+            }
+            return;
+        }
+        to_front(h);
+        std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            // A program that was asleep takes its time to come back.
+            let mut tries = [30, 80, 160, 280, 480, 780, 1280, 1980].into_iter().peekable();
+            while let Some(&next) = tries.peek() {
+                // Looks often: it may come and be left again between two tries.
+                std::thread::sleep(std::time::Duration::from_millis(8));
+                let what = self.now();
+                if matches!(what, Front::Done | Front::Late) || !exists(h) {
+                    return;
+                }
+                if start.elapsed().as_millis() < next {
+                    continue;
+                }
+                tries.next();
+                if what == Front::Again {
+                    // Whoever has pressed a key last may do it.
+                    send_keys(&[0xFF]);
+                    to_front(h);
+                }
+            }
+            crate::config::log("a window did not come to the front");
+        });
+    }
+}
+/// Brings a window to the front, see `Call::bring`.
+pub fn bring(h: isize) {
+    Call::new(h).bring();
+}
+pub fn is_ours(h: isize) -> bool {
+    let mut p = 0;
+    unsafe { GetWindowThreadProcessId(hwnd(h), Some(&mut p)) };
+    p != 0 && p == std::process::id()
 }
 type Edges = (i32, i32, i32, i32);
 
@@ -800,6 +1119,11 @@ pub fn show(h: isize, cmd: SHOW_WINDOW_CMD) {
         let _ = ShowWindowAsync(hwnd(h), cmd);
     }
 }
+/// Whether Windows keeps us from changing a window, as with those of programs run as administrator. Asked with
+/// something that changes nothing about a window that is there already.
+pub fn is_out_of_reach(h: isize) -> bool {
+    AWAY == 0 && unsafe { IsWindowVisible(hwnd(h)).as_bool() && !ShowWindowAsync(hwnd(h), SW_SHOWNA).as_bool() }
+}
 pub fn is_minimized(h: isize) -> bool {
     unsafe { IsIconic(hwnd(h)).as_bool() }
 }
@@ -851,16 +1175,12 @@ pub fn force_quit(windows: &[isize]) {
     }
     let mut done = vec![0, std::process::id()];
     let mut all: Vec<(isize, u32)> = windows.iter().map(|&h| (h, owner(h))).collect();
-    // All of Steam, itself first: it would start its helpers again.
-    if let Some(&(h, _)) = all.iter().find(|a| steam(&program(a.1).1).is_some()) {
-        all.splice(
-            0..0,
-            ["steam.exe", "steamwebhelper.exe"]
-                .iter()
-                .flat_map(|n| pids_of(n))
-                .map(|p| (h, p))
-                .collect::<Vec<_>>(),
-        );
+    // Steam quits by itself, which saves its things and ends its helpers too; closing its window wouldn't.
+    if let Some(exe) = all.iter().find_map(|a| steam(&program(a.1).1)) {
+        match std::process::Command::new(&exe).arg("-shutdown").spawn() {
+            Ok(_) => all.retain(|a| steam(&program(a.1).1).is_none()),
+            Err(e) => crate::config::log(&format!("couldn't quit Steam: {e}")),
+        }
     }
     for (h, pid) in all {
         // File Explorer is also the desktop: only its windows go.
@@ -910,6 +1230,8 @@ pub fn send_keys(keys: &[u16]) {
     if only_says(format_args!("press {keys:X?}")) {
         return;
     }
+    // It may be for a screenshot.
+    stop_fading(None);
     let down = keys.iter().map(|&k| (k, true));
     let up = keys.iter().rev().map(|&k| (k, false));
     press(&down.chain(up).collect::<Vec<_>>());
@@ -1076,10 +1398,17 @@ fn monitor_names() -> std::collections::HashMap<String, (String, String)> {
             if DisplayConfigGetDeviceInfo(&mut s.header) != 0 || DisplayConfigGetDeviceInfo(&mut t.header) != 0 {
                 continue;
             }
-            out.insert(
-                text(&s.viewGdiDeviceName),
-                (text(&t.monitorFriendlyDeviceName), text(&t.monitorDevicePath)),
-            );
+            let mut name = text(&t.monitorFriendlyDeviceName);
+            // Those of laptops have no name.
+            let inside = [
+                DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL,
+                DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
+                DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS,
+            ];
+            if name.is_empty() && inside.contains(&t.outputTechnology) {
+                name = "Built-in Display".into();
+            }
+            out.insert(text(&s.viewGdiDeviceName), (name, text(&t.monitorDevicePath)));
         }
     }
     out
@@ -1135,7 +1464,9 @@ pub fn wallpaper_of(rect: (i32, i32, i32, i32)) -> Option<String> {
     unsafe {
         let d: IDesktopWallpaper = CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL).ok()?;
         for i in 0..d.GetMonitorDevicePathCount().ok()? {
-            let Ok(id) = d.GetMonitorDevicePathAt(i) else { continue };
+            let Ok(id) = d.GetMonitorDevicePathAt(i) else {
+                continue;
+            };
             let p = PCWSTR(id.0);
             // Fails for monitors that aren't connected right now.
             let here = d
@@ -1362,6 +1693,33 @@ pub fn clipboard() -> String {
         text.unwrap_or_default()
     }
 }
+/// Puts a text on the clipboard.
+pub fn copy_text(text: &str) {
+    use windows::Win32::Foundation::{GlobalFree, HANDLE};
+    use windows::Win32::System::{DataExchange::*, Memory::*};
+    if only_says(format_args!("copy {text}")) {
+        return;
+    }
+    let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return;
+        }
+        let _ = EmptyClipboard();
+        if let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, text.len() * 2) {
+            let p = GlobalLock(h) as *mut u16;
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(text.as_ptr(), p, text.len());
+                let _ = GlobalUnlock(h);
+            }
+            // From here on it belongs to the clipboard.
+            if p.is_null() || SetClipboardData(13, Some(HANDLE(h.0))).is_err() {
+                let _ = GlobalFree(Some(h));
+            }
+        }
+        let _ = CloseClipboard();
+    }
+}
 pub fn shift_down() -> bool {
     #[cfg(feature = "drive")]
     if let Some(f) = std::env::var_os("MACLARP_DRIVE") {
@@ -1444,81 +1802,13 @@ pub fn end_thread(id: u32) {
 /// Asks for a shortcut on this thread; false if another program has it.
 pub fn take_hotkey(k: crate::config::Hotkey) -> bool {
     use crate::config::Hotkey::*;
-    // Windows keeps this one for itself (the keyboard language), so it is caught before Windows sees it.
-    if k == WinSpace {
-        return catch_win_space();
-    }
     let m = match k {
-        WinSpace => MOD_WIN,
         AltSpace => MOD_ALT,
         CtrlSpace => MOD_CONTROL,
         CtrlAltSpace => MOD_CONTROL | MOD_ALT,
         WinAltSpace => MOD_WIN | MOD_ALT,
     };
     unsafe { RegisterHotKey(None, 1, m | MOD_NOREPEAT, VK_SPACE.0 as u32) }.is_ok()
-}
-/// A key no keyboard has. Win + this stands in for Win + Space: a real shortcut may bring its window to the front,
-/// and it keeps the Start menu from opening when Win is let go.
-const STAND_IN: u16 = 0xE8;
-thread_local! { static HOOK: std::cell::Cell<Option<HHOOK>> = const { std::cell::Cell::new(None) }; static HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
-#[derive(PartialEq, Debug)]
-enum Space {
-    Pass,
-    Swallow,
-    Open,
-}
-/// What happens to a press or release of Space; `held` is a press that was caught and is still down.
-fn space_key(down: bool, win: bool, others: bool, held: &mut bool) -> Space {
-    if *held {
-        *held = down;
-        return Space::Swallow;
-    }
-    if down && win && !others {
-        *held = true;
-        return Space::Open;
-    }
-    Space::Pass
-}
-unsafe extern "system" fn on_key(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
-    unsafe {
-        if code == HC_ACTION as i32 && (*(l.0 as *const KBDLLHOOKSTRUCT)).vkCode == VK_SPACE.0 as u32 {
-            let on = |k: VIRTUAL_KEY| GetAsyncKeyState(k.0 as i32) < 0;
-            let mut held = HELD.get();
-            let what = space_key(
-                matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN),
-                on(VK_LWIN) || on(VK_RWIN),
-                on(VK_CONTROL) || on(VK_MENU) || on(VK_SHIFT),
-                &mut held,
-            );
-            HELD.set(held);
-            if what == Space::Open {
-                send_keys(&[STAND_IN]);
-            }
-            if what != Space::Pass {
-                return LRESULT(1);
-            }
-        }
-        CallNextHookEx(None, code, w, l)
-    }
-}
-fn catch_win_space() -> bool {
-    unsafe {
-        if RegisterHotKey(None, 1, MOD_WIN | MOD_NOREPEAT, STAND_IN as u32).is_err() {
-            return false;
-        }
-        // Every key waits for this thread, so it must not wait behind busy programs.
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-        match SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_key), None, 0) {
-            Ok(h) => {
-                HOOK.set(Some(h));
-                true
-            }
-            Err(_) => {
-                let _ = UnregisterHotKey(None, 1);
-                false
-            }
-        }
-    }
 }
 /// Calls `f` on every press until it says no or the thread is ended.
 pub fn wait_hotkey(f: impl Fn() -> bool) {
@@ -1530,9 +1820,6 @@ pub fn wait_hotkey(f: impl Fn() -> bool) {
             }
         }
         let _ = UnregisterHotKey(None, 1);
-        if let Some(h) = HOOK.take() {
-            let _ = UnhookWindowsHookEx(h);
-        }
     }
 }
 /// Win + Down and Win + Up, for the animation into the dock.
@@ -1585,6 +1872,188 @@ impl Arrows {
         }
     }
 }
+/// Sends a window where an arrow leads. False if that is up to somebody else.
+fn arrow_moves(h: isize, key: u16) -> bool {
+    use crate::{fill, tile};
+    let key = match VIRTUAL_KEY(key) {
+        VK_LEFT => tile::Arrow::Left,
+        VK_RIGHT => tile::Arrow::Right,
+        VK_UP => tile::Arrow::Up,
+        _ => tile::Arrow::Down,
+    };
+    let now = fill::spot(h);
+    match tile::step(now, key) {
+        tile::Step::To(s) if now == Some(s) => true,
+        tile::Step::To(s) => {
+            let goes = fill::send(h, fill::Goal::To(s));
+            if goes {
+                tile::offer(h, s);
+            }
+            goes
+        }
+        tile::Step::Back => {
+            // Nothing is free beside it any more.
+            tile::offer(h, tile::Spot::Fill);
+            fill::send(h, fill::Goal::Back)
+        }
+        tile::Step::Minimize => false,
+    }
+}
+/// The window that is being moved or resized with the mouse right now.
+pub fn in_hand() -> Option<isize> {
+    // What somebody drags on the real screen is nothing to a test.
+    if AWAY != 0 {
+        return None;
+    }
+    // The frame around one of Windows' own apps belongs to another thread than what is in it.
+    held_by(0).or_else(|| held_by(unsafe { GetWindowThreadProcessId(GetForegroundWindow(), None) }))
+}
+/// Whether it is this one, whatever is in front.
+pub fn is_in_hand(h: isize) -> bool {
+    held_by(unsafe { GetWindowThreadProcessId(hwnd(h), None) }) == Some(h)
+}
+fn held_by(thread: u32) -> Option<isize> {
+    let mut i = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetGUIThreadInfo(thread, &mut i) }.ok()?;
+    i.flags
+        .contains(GUI_INMOVESIZE)
+        .then(|| unsafe { GetAncestor(i.hwndMoveSize, GA_ROOT) }.0 as isize)
+}
+pub fn left_down() -> bool {
+    unsafe {
+        // With the buttons swapped, this one still tells of the real ones.
+        let swapped = GetSystemMetrics(SM_SWAPBUTTON) != 0;
+        GetAsyncKeyState(if swapped { VK_RBUTTON } else { VK_LBUTTON }.0 as i32) < 0
+    }
+}
+/// The monitor at a point: all of it, what is free, and its scale.
+pub fn monitor_info(at: (i32, i32)) -> ((i32, i32, i32, i32), (i32, i32, i32, i32), f32) {
+    let mut i = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let of = |r: RECT| (r.left, r.top, r.right, r.bottom);
+    let scale = unsafe {
+        let m = MonitorFromPoint(POINT { x: at.0, y: at.1 }, MONITOR_DEFAULTTONEAREST);
+        let _ = GetMonitorInfoW(m, &mut i);
+        let (mut x, mut y) = (96, 96);
+        let kind = windows::Win32::UI::HiDpi::MDT_EFFECTIVE_DPI;
+        let _ = windows::Win32::UI::HiDpi::GetDpiForMonitor(m, kind, &mut x, &mut y);
+        x as f32 / 96.0
+    };
+    (of(i.rcMonitor), of(i.rcWork), scale)
+}
+pub fn monitor_at(at: (i32, i32)) -> ((i32, i32, i32, i32), f32) {
+    let m = monitor_info(at);
+    (m.0, m.2)
+}
+pub fn has_monitor(at: (i32, i32)) -> bool {
+    !unsafe { MonitorFromPoint(POINT { x: at.0, y: at.1 }, MONITOR_DEFAULTTONULL) }.is_invalid()
+}
+pub fn scale_of(h: isize) -> f32 {
+    unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd(h)) }.max(96) as f32 / 96.0
+}
+
+/// Windows' own Snap is off because of us.
+static UNSNAPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn snap_is_on() -> bool {
+    let mut on = windows::core::BOOL(0);
+    let how = SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0);
+    let _ = unsafe { SystemParametersInfoW(SPI_GETWINARRANGING, 0, Some(&mut on as *mut _ as *mut c_void), how) };
+    on.as_bool()
+}
+fn set_snap(on: bool) {
+    // Only until the user signs out: what is saved in Windows' settings stays as it is.
+    let how = SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0);
+    let _ = unsafe { SystemParametersInfoW(SPI_SETWINARRANGING, on as u32, Some(on as usize as *mut c_void), how) };
+}
+/// Our tiles take the place of Windows' Snap while `off`.
+pub fn keep_snap_off(off: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if AWAY != 0 {
+        return;
+    }
+    if !off {
+        if UNSNAPPED.swap(false, Relaxed) {
+            give_snap_back();
+        }
+    } else if snap_is_on() {
+        static ONCE: [std::sync::Once; 2] = [std::sync::Once::new(), std::sync::Once::new()];
+        set_snap(false);
+        UNSNAPPED.store(true, Relaxed);
+        let still = snap_is_on();
+        ONCE[still as usize].call_once(|| {
+            crate::config::log(if still {
+                "Windows' Snap can't be switched off"
+            } else {
+                "Windows' Snap is off while our tiles are on"
+            })
+        });
+    }
+}
+/// As it is saved in Windows' settings. The helper calls this too, in case nobody else could.
+pub fn give_snap_back() {
+    let saved = reg_string(w!("Control Panel\\Desktop"), w!("WindowArrangementActive"));
+    if AWAY == 0 && saved.as_deref() != Some("0") && !snap_is_on() {
+        set_snap(true);
+    }
+}
+/// Windows' shadow behind windows is off because of us.
+static UNSHADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn shadow_is_on() -> bool {
+    let mut on = windows::core::BOOL(1);
+    let how = SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0);
+    let _ = unsafe { SystemParametersInfoW(SPI_GETDROPSHADOW, 0, Some(&mut on as *mut _ as *mut c_void), how) };
+    on.as_bool()
+}
+fn set_shadow(on: bool) {
+    // Only until the user signs out, as with Snap.
+    let how = SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0);
+    let _ = unsafe { SystemParametersInfoW(SPI_SETDROPSHADOW, 0, Some(on as usize as *mut c_void), how) };
+}
+/// Whether windows have a shadow of Windows' own.
+pub fn shaded() -> bool {
+    !UNSHADED.load(std::sync::atomic::Ordering::Relaxed)
+}
+pub fn keep_shadow_off(off: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if AWAY != 0 {
+        return;
+    }
+    if !off {
+        if UNSHADED.swap(false, Relaxed) {
+            give_shadow_back();
+        }
+    } else {
+        // Windows sets it anew when something else in its visual effects is changed.
+        if shadow_is_on() {
+            set_shadow(false);
+        }
+        UNSHADED.store(!shadow_is_on(), Relaxed);
+    }
+}
+/// As it is saved in Windows' settings. The helper calls this too, in case nobody else could.
+pub fn give_shadow_back() {
+    let (mut v, mut n) = ([0u8; 16], 16u32);
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Control Panel\\Desktop"),
+            w!("UserPreferencesMask"),
+            RRF_RT_REG_BINARY,
+            None,
+            Some(v.as_mut_ptr() as _),
+            Some(&mut n),
+        )
+    };
+    let saved = read.is_err() || v[2] & 4 != 0;
+    if AWAY == 0 && saved && !shadow_is_on() {
+        set_shadow(true);
+    }
+}
 /// The window in front, if Windows would minimize it for Win + Down.
 fn plain_window() -> Option<isize> {
     unsafe {
@@ -1615,15 +2084,41 @@ pub fn catch_arrows() {
             if [VK_DOWN.0, VK_UP.0, VK_LEFT.0, VK_RIGHT.0].contains(&k) && crate::stage::is_on() {
                 let on = |k: VIRTUAL_KEY| GetAsyncKeyState(k.0 as i32) < 0;
                 let lone = (on(VK_LWIN) || on(VK_RWIN)) && !on(VK_CONTROL) && !on(VK_MENU) && !on(VK_SHIFT);
+                let press = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+                use std::sync::atomic::Ordering::Relaxed;
+                // They maximize the window in front, put it beside another and give it its old size back.
+                static ZOOMED: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+                if ZOOMED.load(Relaxed) == k {
+                    if !press {
+                        ZOOMED.store(0, Relaxed);
+                    }
+                    return LRESULT(1);
+                }
                 let what = ARROWS.with_borrow_mut(|a| {
                     a.look(
                         k,
-                        matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN),
+                        press,
                         lone,
-                        plain_window,
+                        || {
+                            let key = crate::tile::Arrow::Down;
+                            plain_window().filter(|h| {
+                                crate::tile::step(crate::fill::spot(*h), key) == crate::tile::Step::Minimize
+                            })
+                        },
                         is_minimized,
                     )
                 });
+                if what == Arrow::Pass
+                    && press
+                    && lone
+                    && (crate::tile::how().is_some_and(|h| h.keys) || [VK_UP.0, VK_DOWN.0].contains(&k))
+                    && let Some(h) = plain_window()
+                    && arrow_moves(h, k)
+                {
+                    ZOOMED.store(k, Relaxed);
+                    send_keys(&[0xFF]);
+                    return LRESULT(1);
+                }
                 match what {
                     Arrow::Lower(h) => crate::stage::lower(h),
                     Arrow::Raise(h) => crate::stage::raise(h),
@@ -1685,36 +2180,6 @@ mod arrows {
         assert_eq!(a.look(up, true, true, some, |_| true), Arrow::Pass);
     }
 }
-#[cfg(test)]
-mod win_space {
-    use super::*;
-    /// Windows lets the program have the keys, and gets them back afterwards. Presses nothing.
-    #[test]
-    #[ignore = "takes Win + Space for a moment"]
-    fn windows_gives_it() {
-        for _ in 0..2 {
-            assert!(catch_win_space());
-            end_thread(thread());
-            wait_hotkey(|| true);
-            assert!(HOOK.get().is_none());
-        }
-    }
-    #[test]
-    fn only_win_and_space_alone_opens() {
-        let mut held = false;
-        assert_eq!(space_key(true, false, false, &mut held), Space::Pass);
-        assert_eq!(space_key(false, false, false, &mut held), Space::Pass);
-        assert_eq!(space_key(true, true, true, &mut held), Space::Pass);
-        assert_eq!(space_key(true, true, false, &mut held), Space::Open);
-        // Held down, also after Win is let go: opens once and types nothing.
-        assert_eq!(space_key(true, true, false, &mut held), Space::Swallow);
-        assert_eq!(space_key(true, false, false, &mut held), Space::Swallow);
-        assert_eq!(space_key(false, false, false, &mut held), Space::Swallow);
-        assert_eq!(space_key(true, false, false, &mut held), Space::Pass);
-        assert_eq!(space_key(true, true, false, &mut held), Space::Open);
-    }
-}
-/// Desktop, Documents and so on, wherever they are.
 /// Processor time this program has used so far.
 #[cfg(test)]
 pub fn cpu_time() -> std::time::Duration {
@@ -1762,6 +2227,13 @@ pub fn set_chrome(h: isize, through: bool) {
         SetWindowLongPtrW(hwnd(h), GWL_EXSTYLE, ex.0 as isize);
     }
 }
+/// Makes a window part of the desktop: behind all others, and clicks pass through it.
+pub fn set_beneath(h: isize) {
+    let ex = WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP;
+    unsafe {
+        SetWindowLongPtrW(hwnd(h), GWL_EXSTYLE, ex.0 as isize);
+    }
+}
 /// Lets clicks pass to whatever is underneath, and changes nothing else about the window.
 pub fn let_through(h: isize, on: bool) {
     let bits = (WS_EX_TRANSPARENT | WS_EX_LAYERED).0 as isize;
@@ -1780,13 +2252,75 @@ pub const AWAY: i32 = if cfg!(any(feature = "drive", feature = "offscreen")) {
     0
 };
 pub fn place(h: isize, x: i32, y: i32, w: i32, ht: i32) {
+    place_at(HWND_TOPMOST, h, x, y, w, ht)
+}
+/// Puts one of our own windows right below another one, whether it is shown or not.
+/// Below everything else of ours there, too, such as a notification that is just showing.
+pub fn place_under(above: isize, h: isize, (x, y, w, ht): (i32, i32, i32, i32)) {
+    let (mut last, mut at) = (hwnd(above), hwnd(above));
+    for _ in 0..500 {
+        let Ok(n) = (unsafe { GetWindow(at, GW_HWNDNEXT) }) else {
+            break;
+        };
+        let on_top = unsafe { GetWindowLongW(n, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 != 0;
+        if n.is_invalid() || !on_top {
+            break;
+        }
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(n, Some(&mut pid)) };
+        if pid == std::process::id() {
+            if n != hwnd(h) {
+                last = n;
+            }
+        } else if frame(n.0 as isize)
+            .filter(|_| is_shown(n.0 as isize))
+            .is_some_and(|f| f.0 <= x && f.1 <= y && f.2 >= x + w && f.3 >= y + ht)
+        {
+            // This may be what it has to be over.
+            break;
+        }
+        at = n;
+    }
+    place_at(last, h, x, y, w, ht);
+}
+/// Puts one of our own windows right above that of an app, and so below whatever is in front of that.
+pub fn place_over(app: isize, h: isize, (x, y, w, ht): (i32, i32, i32, i32)) {
+    let mut before = unsafe { GetWindow(hwnd(app), GW_HWNDPREV) }.unwrap_or_default();
+    if before == hwnd(h) {
+        before = unsafe { GetWindow(before, GW_HWNDPREV) }.unwrap_or_default();
+    }
+    let top = |w: HWND| unsafe { GetWindowLongW(w, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 != 0;
+    // Behind one that is always on top it would be so as well, and cover what is in front of the app.
+    let order = if before.is_invalid() || top(before) && !top(hwnd(app)) {
+        HWND_NOTOPMOST
+    } else {
+        before
+    };
+    place_at(order, h, x, y, w, ht);
+}
+/// Shows it right below another window.
+pub fn place_below(above: isize, h: isize, (x, y, w, ht): (i32, i32, i32, i32)) {
+    // That one may be gone, or a test's.
+    let order = if AWAY == 0 && exists(above) {
+        hwnd(above)
+    } else {
+        HWND_TOPMOST
+    };
+    set_visible(h, false);
+    place_at(order, h, x, y, w, ht);
+    set_visible(h, true);
+}
+pub fn place_beneath(h: isize, x: i32, y: i32, w: i32, ht: i32) {
+    place_at(HWND_BOTTOM, h, x, y, w, ht)
+}
+fn place_at(order: HWND, h: isize, x: i32, y: i32, w: i32, ht: i32) {
     // On its way to a monitor of another scale a window is made another size; the second time it is there already.
     for _ in 0..2 {
         let mut r = RECT::default();
         unsafe {
             let _ = SetWindowPos(
                 hwnd(h),
-                Some(HWND_TOPMOST),
+                Some(order),
                 x + AWAY,
                 y,
                 w,
@@ -1801,7 +2335,35 @@ pub fn place(h: isize, x: i32, y: i32, w: i32, ht: i32) {
         }
     }
 }
+/// Panels that are closed but still fade out: they must be in no picture of the screen.
+static FADING: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(vec![]);
+/// A panel starts to fade out: it is out of the way already, so clicks go to what is behind it.
+pub fn fades(h: isize) {
+    let_through(h, true);
+    let mut v = FADING.lock().unwrap();
+    v.retain(|&x| x != h);
+    v.push(h);
+}
+/// Takes those at once that are still fading, all or the ones in an area (left, top, width, height).
+fn stop_fading(area: Option<(i32, i32, i32, i32)>) {
+    let all = FADING.lock().unwrap().clone();
+    for h in all {
+        let mut r = RECT::default();
+        let _ = unsafe { GetWindowRect(hwnd(h), &mut r) };
+        if area.is_none_or(|(x, y, w, t)| r.left < x + w && r.right > x && r.top < y + t && r.bottom > y) {
+            set_visible(h, false);
+        }
+    }
+}
+/// Whether a window is drawn straight by the graphics card and may be see-through, as all of our glass is.
+pub fn is_glass(h: isize) -> bool {
+    WINDOW_EX_STYLE(unsafe { GetWindowLongW(hwnd(h), GWL_EXSTYLE) } as u32).contains(WS_EX_NOREDIRECTIONBITMAP)
+}
+pub fn is_shown(h: isize) -> bool {
+    unsafe { IsWindowVisible(hwnd(h)) }.as_bool()
+}
 pub fn set_visible(h: isize, on: bool) {
+    FADING.lock().unwrap().retain(|&x| x != h);
     unsafe {
         let _ = ShowWindow(hwnd(h), if on { SW_SHOWNOACTIVATE } else { SW_HIDE });
     }
@@ -1815,35 +2377,65 @@ fn bar_data(h: isize) -> APPBARDATA {
     }
 }
 
-/// Reserves `size` px at the top or bottom so maximized windows stay clear; returns the strip.
-pub fn reserve(h: isize, top: bool, size: i32, registered: &mut bool) -> RECT {
-    if AWAY != 0 {
-        let mut r = screen();
-        if top {
-            r.bottom = r.top + size
-        } else {
-            r.top = r.bottom - size
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Edge {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+impl Edge {
+    /// The outermost `size` px of this rectangle.
+    fn strip(self, mut r: RECT, size: i32) -> RECT {
+        match self {
+            Edge::Top => r.bottom = r.top + size,
+            Edge::Bottom => r.top = r.bottom - size,
+            Edge::Left => r.right = r.left + size,
+            Edge::Right => r.left = r.right - size,
         }
-        return r;
+        r
+    }
+}
+/// A window nobody sees, for a strip of the screen to belong to.
+pub fn strip() -> Option<isize> {
+    unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            w!("Static"),
+            w!("mac larp keeps this free"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+    .ok()
+    .map(|h| h.0 as isize)
+}
+/// Reserves `size` px at an edge so maximized windows stay clear; returns the strip.
+pub fn reserve(h: isize, edge: Edge, size: i32, registered: &mut bool) -> RECT {
+    if AWAY != 0 {
+        return edge.strip(screen(), size);
     }
     unsafe {
         let mut d = bar_data(h);
         if !*registered {
             *registered = SHAppBarMessage(ABM_NEW, &mut d) != 0;
         }
-        d.uEdge = if top { ABE_TOP } else { ABE_BOTTOM };
-        d.rc = screen();
-        if top {
-            d.rc.bottom = d.rc.top + size
-        } else {
-            d.rc.top = d.rc.bottom - size
-        }
+        d.uEdge = match edge {
+            Edge::Top => ABE_TOP,
+            Edge::Bottom => ABE_BOTTOM,
+            Edge::Left => ABE_LEFT,
+            Edge::Right => ABE_RIGHT,
+        };
+        d.rc = edge.strip(screen(), size);
         SHAppBarMessage(ABM_QUERYPOS, &mut d);
-        if top {
-            d.rc.bottom = d.rc.top + size
-        } else {
-            d.rc.top = d.rc.bottom - size
-        }
+        d.rc = edge.strip(d.rc, size);
         SHAppBarMessage(ABM_SETPOS, &mut d);
         d.rc
     }
@@ -1886,10 +2478,10 @@ pub fn floor() -> i32 {
     }
 }
 
-/// Windows' accent colour, dark enough to be seen on white.
-pub fn accent() -> egui::Color32 {
+/// Windows' accent colour.
+pub fn accent() -> Option<[u8; 3]> {
     let (mut c, mut n) = (0u32, 4u32);
-    let ok = unsafe {
+    unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
             w!("Software\\Microsoft\\Windows\\DWM"),
@@ -1900,41 +2492,11 @@ pub fn accent() -> egui::Color32 {
             Some(&mut n),
         )
     }
-    .is_ok();
-    if !ok {
-        return egui::Color32::from_rgb(0, 120, 212);
-    }
-    let [r, g, b, _] = c.to_le_bytes();
-    on_white(r, g, b)
-}
-/// The accent colour the way Windows' own controls show it: light on dark, dark on light.
-pub fn accent_on(dark: bool) -> egui::Color32 {
-    let (mut c, mut n) = (0u32, 4u32);
-    let ok = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            w!("Software\\Microsoft\\Windows\\DWM"),
-            w!("AccentColor"),
-            RRF_RT_REG_DWORD,
-            None,
-            Some(&mut c as *mut _ as _),
-            Some(&mut n),
-        )
-    }
-    .is_ok();
-    let [r, g, b, _] = if ok { c.to_le_bytes() } else { [0, 120, 212, 255] };
-    if !dark {
-        return on_white(r, g, b);
-    }
-    let light = (r as f32 * 0.3 + g as f32 * 0.59 + b as f32 * 0.11) / 255.0;
-    let k = ((0.62 - light) / (1.0 - light).max(0.01)).clamp(0.0, 1.0);
-    let up = |c: u8| (c as f32 + (255.0 - c as f32) * k) as u8;
-    egui::Color32::from_rgb(up(r), up(g), up(b))
-}
-fn on_white(r: u8, g: u8, b: u8) -> egui::Color32 {
-    let light = (r as f32 * 0.3 + g as f32 * 0.59 + b as f32 * 0.11) / 255.0;
-    let k = (0.55 / light.max(0.01)).min(1.0);
-    egui::Color32::from_rgb((r as f32 * k) as u8, (g as f32 * k) as u8, (b as f32 * k) as u8)
+    .is_ok()
+    .then(|| {
+        let [r, g, b, _] = c.to_le_bytes();
+        [r, g, b]
+    })
 }
 
 /// The real taskbar. Our tray icons and other programs have windows of the same class.
@@ -1996,6 +2558,97 @@ pub fn is_start(h: HWND) -> bool {
             .to_lowercase()
             .ends_with("\\startmenuexperiencehost.exe")
 }
+/// Windows' Start menu or taskbar, or the search that takes the keyboard whenever the Start menu opens.
+pub fn is_shell(h: HWND) -> bool {
+    let c = class(h);
+    c == "Shell_TrayWnd"
+        || c == SWITCHER
+        || c == "ForegroundStaging"
+        || c == "Windows.UI.Core.CoreWindow" && opens_with_start(&program_of(h.0 as isize))
+}
+/// The class of the window that Windows' own Alt + Tab is in, and its Win + Tab.
+pub const SWITCHER: &str = "XamlExplorerHostIslandWindow";
+/// Makes such a window invisible, or gives it back. It keeps the keyboard, so that we see the keys while it is up.
+pub fn hide_switcher(h: isize, hide: bool) {
+    if AWAY != 0 {
+        return;
+    }
+    let (w, bit) = (hwnd(h), WS_EX_LAYERED.0 as isize);
+    unsafe {
+        let old = GetWindowLongPtrW(w, GWL_EXSTYLE);
+        if hide {
+            SetWindowLongPtrW(w, GWL_EXSTYLE, old | bit);
+            let _ = SetLayeredWindowAttributes(w, COLORREF(0), 0, LWA_ALPHA);
+        } else if old & bit != 0 {
+            let _ = SetLayeredWindowAttributes(w, COLORREF(0), 255, LWA_ALPHA);
+            SetWindowLongPtrW(w, GWL_EXSTYLE, old & !bit);
+        }
+    }
+}
+/// Also when mac larp ended without tidying up.
+pub fn give_switcher_back() {
+    let mut prev = None;
+    while let Ok(h) = unsafe { FindWindowExW(None, prev, w!("XamlExplorerHostIslandWindow"), None) } {
+        prev = Some(h);
+        hide_switcher(h.0 as isize, false);
+    }
+}
+/// Windows' own search stays hidden like its Start menu, because ours takes its place.
+static SEARCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn replaces_search() -> bool {
+    SEARCH.load(std::sync::atomic::Ordering::Relaxed)
+}
+/// Whether ours does from now on.
+pub fn replace_search(on: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if AWAY != 0 || SEARCH.load(Relaxed) == on {
+        return;
+    }
+    SEARCH.store(on, Relaxed);
+    if on {
+        hide_search();
+    } else {
+        give_search_back();
+    }
+}
+/// Also when mac larp ended without tidying up, so whoever calls this needn't have hidden it.
+pub fn give_search_back() {
+    if AWAY == 0 {
+        SEARCH.store(false, std::sync::atomic::Ordering::Relaxed);
+        each_core(|h| {
+            if is_search(h) && !unsafe { IsWindowVisible(h) }.as_bool() {
+                let _ = unsafe { ShowWindowAsync(h, SW_SHOWNOACTIVATE) };
+            }
+        });
+    }
+}
+/// Hides it if it is to stay hidden; it may have come up again.
+pub fn hide_search() {
+    if AWAY == 0 && SEARCH.load(std::sync::atomic::Ordering::Relaxed) {
+        each_core(|h| {
+            if is_search(h) && unsafe { IsWindowVisible(h) }.as_bool() {
+                let _ = unsafe { ShowWindowAsync(h, SW_HIDE) };
+            }
+        });
+    }
+}
+pub fn is_search(h: HWND) -> bool {
+    class(h) == "Windows.UI.Core.CoreWindow" && opens_with_start(&program_of(h.0 as isize)) && !is_start(h)
+}
+/// Every window of the kind that the parts of Windows itself have.
+fn each_core(mut f: impl FnMut(HWND)) {
+    let mut prev = None;
+    while let Ok(h) = unsafe { FindWindowExW(None, prev, w!("Windows.UI.Core.CoreWindow"), None) } {
+        prev = Some(h);
+        f(h);
+    }
+}
+fn opens_with_start(program: &str) -> bool {
+    let p = program.to_lowercase();
+    ["startmenuexperiencehost.exe", "searchhost.exe", "searchapp.exe"]
+        .iter()
+        .any(|n| p.rsplit('\\').next() == Some(n))
+}
 /// Hides the window of Windows' Start menu like the taskbar, or gives it back. It is there all the time, only out
 /// of view, and Windows doesn't show it again by itself.
 pub fn hide_start(hide: bool) {
@@ -2010,6 +2663,62 @@ pub fn hide_start(hide: bool) {
             let _ = unsafe { ShowWindowAsync(h, if hide { SW_HIDE } else { SW_SHOWNOACTIVATE }) };
         }
     }
+}
+/// The window that shows Windows' notifications, once it was asked to hide.
+static NOTICES: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+/// Whether to ask it to hide: once is enough, for it may be asleep, and what it is asked then waits until it wakes.
+/// Only if it can be seen all the same it is asked again.
+fn ask_to_hide(visible: bool, asked: bool, cloaked: bool) -> bool {
+    visible && !(asked && cloaked)
+}
+/// Whether that window is to stay hidden.
+pub fn notices_hidden() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    NOTICES.load(Relaxed) != 0
+}
+/// Hides the window Windows shows its notifications in, or gives it back. Like the Start menu's it is there all the
+/// time, out of view.
+pub fn hide_notices(hide: bool) {
+    if AWAY != 0 {
+        return;
+    }
+    use std::sync::atomic::Ordering::Relaxed;
+    let known = NOTICES.load(Relaxed);
+    let mut prev = None;
+    while let Ok(h) = unsafe { FindWindowExW(None, prev, w!("Windows.UI.Core.CoreWindow"), None) } {
+        prev = Some(h);
+        let (id, visible) = (h.0 as isize, unsafe { IsWindowVisible(h) }.as_bool());
+        // Its name is in the language of Windows, but with nothing to show it has a width and no height.
+        let mut r = RECT::default();
+        let _ = unsafe { GetWindowRect(h, &mut r) };
+        let notices = id == known || text(h) == "New notification" || (r.right - r.left > 100 && r.bottom == r.top);
+        let ask = if hide {
+            let mut cloaked = 0u32;
+            let _ = unsafe { DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut c_void, 4) };
+            notices && ask_to_hide(visible, id == known, cloaked != 0)
+        } else {
+            // Also while it can still be seen: it may not have heard yet that it was to hide.
+            notices || !visible
+        };
+        if ask && program_of(id).to_lowercase().ends_with("\\shellexperiencehost.exe") {
+            let _ = unsafe { ShowWindowAsync(h, if hide { SW_HIDE } else { SW_SHOWNOACTIVATE }) };
+            if hide {
+                NOTICES.store(id, Relaxed);
+            }
+        }
+    }
+    if !hide {
+        NOTICES.store(0, Relaxed);
+    }
+}
+#[cfg(test)]
+#[test]
+fn a_sleeping_window_is_asked_to_hide_once() {
+    // Out of view: once, and never again while it sleeps or has gone.
+    assert!(ask_to_hide(true, false, true));
+    assert!(!ask_to_hide(true, true, true) && !ask_to_hide(false, true, true));
+    // Windows shows it all the same.
+    assert!(ask_to_hide(true, true, false));
 }
 pub fn hide_taskbar(first: bool) {
     // Auto-hide gives its strip of the screen back; hiding alone would leave a gap.
@@ -2053,7 +2762,7 @@ pub fn crashed(code: u32) -> bool {
 // ------------------------------------------------------------------ pixels behind us
 
 /// Lets `draw` fill a picture and returns it as RGBA with alpha 0.
-fn picture(w: i32, h: i32, draw: impl FnOnce(HDC) -> bool) -> Option<Vec<u8>> {
+pub fn picture(w: i32, h: i32, draw: impl FnOnce(HDC) -> bool) -> Option<Vec<u8>> {
     if w <= 0 || h <= 0 {
         return None;
     }
@@ -2089,6 +2798,10 @@ fn copy(from: Option<HWND>, x: i32, y: i32, w: i32, h: i32) -> Option<Vec<u8>> {
         ReleaseDC(from, src);
         ok
     })
+}
+/// The same as `grab`, for a look at an app and not for something of ours to appear on it.
+pub fn look_at(x: i32, y: i32, w: i32, h: i32) -> Option<Vec<u8>> {
+    copy(None, x, y, w, h)
 }
 /// The part of Windows that was asked to close, and when.
 static SHELL: std::sync::Mutex<Option<(isize, std::time::Instant)>> = std::sync::Mutex::new(None);
@@ -2190,6 +2903,7 @@ pub fn grab(x: i32, y: i32, w: i32, h: i32) -> Option<Vec<u8>> {
         return Some(checks(x, y, w, h));
     }
     shell_gone();
+    stop_fading(Some((x, y, w, h)));
     let _t = crate::clock::timed("screen copy");
     crate::clock::hold();
     copy(None, x, y, w, h)
@@ -2247,6 +2961,26 @@ pub fn paint_window(window: isize, out: &mut [u8], (x, y, w, h): (i32, i32, i32,
     true
 }
 
+/// Whether the desktop has no icons, by its own menu. Something solid may lie over the wallpaper then.
+pub fn no_icons() -> bool {
+    if AWAY != 0 {
+        return true;
+    }
+    use windows::core::w;
+    let (mut v, mut n) = (0u32, 4u32);
+    let done = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"),
+            w!("HideIcons"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut v as *mut _ as _),
+            Some(&mut n),
+        )
+    };
+    done.is_ok() && v != 0
+}
 /// The desktop itself, with the wallpaper and its icons, and where it is.
 pub fn desktop() -> Option<(isize, (i32, i32, i32, i32))> {
     let mut r = RECT::default();
@@ -2355,8 +3089,15 @@ pub fn system_dark() -> bool {
 }
 
 const RUN: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-pub fn starts_at_login() -> bool {
-    reg_string(RUN, w!("mac larp")).is_some()
+/// What Windows' list of startup apps has for us.
+pub fn in_startup_list() -> Option<String> {
+    reg_string(RUN, w!("mac larp"))
+}
+/// Back to usual, after a start with more priority.
+pub fn usual_priority() {
+    unsafe {
+        let _ = SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
+    }
 }
 /// Login items from when the app had another name would start a file that is gone.
 pub fn rename_login_item() {
@@ -2365,12 +3106,12 @@ pub fn rename_login_item() {
             unsafe {
                 let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, old);
             }
-            set_start_at_login(true);
+            list_at_startup(true);
         }
     }
 }
-pub fn set_start_at_login(on: bool) {
-    if only_says(format_args!("open at login: {on}")) {
+pub fn list_at_startup(on: bool) {
+    if AWAY != 0 {
         return;
     }
     unsafe {
@@ -2428,6 +3169,16 @@ pub fn status() -> Status {
         s.trash_full = SHQueryRecycleBinW(None, &mut q).is_ok() && { q.i64NumItems } > 0;
         s
     }
+}
+
+/// How much memory this process has for itself, in KB; for tests that look for leaks.
+#[cfg(test)]
+pub fn memory() -> usize {
+    use windows::Win32::System::{ProcessStatus::*, Threading::GetCurrentProcess};
+    let mut m = PROCESS_MEMORY_COUNTERS_EX::default();
+    let n = size_of_val(&m) as u32;
+    unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut m as *mut _ as _, n) }.unwrap();
+    m.PrivateUsage / 1024
 }
 
 /// Asks for a picture file with the usual Windows dialog; waits for the answer.
@@ -2536,6 +3287,20 @@ mod tests {
     use super::*;
     /// Starts Character Map and ends it again; only that one.
     #[test]
+    fn the_search_belongs_to_the_start_menu() {
+        let at = |n: &str| opens_with_start(&format!(r"C:\Windows\SystemApps\Some_cw5n1h2txyewy\{n}"));
+        assert!(at("SearchHost.exe") && at("StartMenuExperienceHost.exe"));
+        assert!(!at("ShellExperienceHost.exe") && !at("MySearchHost.exe") && !opens_with_start(""));
+    }
+    #[test]
+    fn what_the_desktop_covers_is_gone() {
+        // Usually it is behind everything.
+        assert!(under_desktop(&[1, 2, 9], |h| h == 9).is_empty());
+        // After Win + D only what stays on top is still there.
+        assert_eq!(under_desktop(&[1, 9, 2, 3], |h| h == 9), [2, 3]);
+        assert!(under_desktop(&[1, 2], |_| false).is_empty());
+    }
+    #[test]
     #[ignore]
     fn force_quit_ends_a_program() {
         let mut c = std::process::Command::new("charmap.exe").spawn().unwrap();
@@ -2564,6 +3329,38 @@ mod tests {
                     .unwrap_or_default()
                     .display()
             );
+        }
+    }
+    #[test]
+    fn manuals_and_web_links_are_no_apps() {
+        let file = |f: &str| {
+            Some(
+                if f.contains("game") {
+                    "[InternetShortcut]\r\nURL=steam://rungameid/730\r\n"
+                } else {
+                    "[InternetShortcut]\nURL=https://a.b/\n"
+                }
+                .into(),
+            )
+        };
+        for (to, read) in [
+            (
+                r"C:\Program Files (x86)\MSI Afterburner\SDK\Doc\Localization reference.PDF",
+                true,
+            ),
+            (r"{6D809377-6AF0-444B-8957-A3773F02200E}\7-Zip\7-zip.chm", true),
+            ("https://nodejs.org/", true),
+            (r"C:\VLC\Documentation.url", true),
+            (r"C:\a game.url", false),
+            ("steam://rungameid/730", false),
+            (r"C:\WINDOWS\system32\services.msc", false),
+            (r"C:\Steam\steam.exe", false),
+            ("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App", false),
+            ("Chrome", false),
+            ("com.squirrel.Discord.Discord", false),
+            ("", false),
+        ] {
+            assert_eq!(only_read(to, file), read, "{to}");
         }
     }
     #[test]
@@ -2675,6 +3472,50 @@ mod tests {
         assert_eq!(wrongly_least((780, 648), (160, 28), 1.0), (780, 648));
     }
     #[test]
+    fn a_window_that_was_called_comes_to_the_front() {
+        // 7 is wanted, 3 was in front.
+        let call = |front| Call {
+            h: 7,
+            number: 4,
+            front,
+            up: false,
+        };
+        let look = |now, minimized| call(Some(3)).look(now, 4, false, minimized);
+        assert_eq!(look(7, false), Front::Done);
+        assert_eq!(look(3, true), Front::Wait, "still on its way");
+        assert_eq!(look(3, false), Front::Again, "it came back behind the others");
+        assert_eq!(look(0, false), Front::Again, "nobody is in front");
+        // Our own menu was in front: whatever comes after it is where it started from.
+        let mut c = call(None);
+        assert_eq!(c.look(0, 4, false, false), Front::Again);
+        assert_eq!(c.look(3, 4, false, false), Front::Again);
+        assert_eq!(c.look(5, 4, false, false), Front::Late);
+    }
+    #[test]
+    fn a_window_never_takes_the_front_from_where_somebody_went() {
+        let call = || Call {
+            h: 7,
+            number: 4,
+            front: Some(3),
+            up: false,
+        };
+        assert_eq!(
+            call().look(5, 4, false, false),
+            Front::Late,
+            "another window was chosen"
+        );
+        assert_eq!(
+            call().look(3, 5, false, false),
+            Front::Late,
+            "another one was asked for since"
+        );
+        // The click it was asked with may still go on; the next one is meant for something else.
+        let mut c = call();
+        assert_eq!(c.look(3, 4, true, false), Front::Again);
+        assert_eq!(c.look(3, 4, false, false), Front::Again);
+        assert_eq!(c.look(3, 4, true, false), Front::Late);
+    }
+    #[test]
     fn out_of_sight_is_on_no_other_monitor() {
         let main = (0, 0, 1920, 1080);
         let (size, at) = ((1090, 958), (486, 107));
@@ -2689,6 +3530,26 @@ mod tests {
             Some((486, -957))
         );
         assert_eq!(out_of_sight(main, size, at, &[main, below, right, left, above]), None);
+    }
+    /// Only looks at what is open.
+    #[test]
+    #[ignore]
+    fn listing_windows_is_quick() {
+        let mut known = Default::default();
+        list_windows(&[], &mut known);
+        let t = std::time::Instant::now();
+        for _ in 0..200 {
+            list_windows(&[], &mut known);
+        }
+        println!("COST listing {:?}", t.elapsed() / 200);
+        let v = list_windows(&[], &mut known);
+        let t = std::time::Instant::now();
+        for _ in 0..200 {
+            for w in &v {
+                std::hint::black_box(frame(w.hwnd));
+            }
+        }
+        println!("COST places of {} {:?}", v.len(), t.elapsed() / 200);
     }
     /// HWND=…: minimizes a window and brings it back, and says its sizes.
     #[test]

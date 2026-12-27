@@ -1,6 +1,7 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! The macOS icon look: every app on the same rounded tile, in its own colours, with a
 //! soft shadow and no line of light along the edge. As glass, the same tiles are clear and the artwork on them is white.
-use crate::clear::{BLEED, Plate, dist, from_shades, luma, pane, smooth, straight};
+use crate::clear::{BLEED, Plate, dist, luma, pane, shades, smooth, straight};
 use crate::worker::{bounds, fit};
 use image::{Rgba, RgbaImage, imageops};
 
@@ -98,10 +99,10 @@ pub fn glass(img: &RgbaImage, s: u32, free: bool) -> (RgbaImage, Option<RgbaImag
             let solid = icon.pixels().filter(|p| p.0[3] > 230).count() as f32 / (b.2 * b.3) as f32;
             let full = b.2.min(b.3) as f32 / b.2.max(b.3) as f32 > 0.94 && solid > 0.9;
             lay(
-                &from_shades(&icon),
+                &shades(&icon, 0.42, 0.6),
                 b.2,
                 b.3,
-                if full { n } else { (n as f32 * 0.72) as u32 },
+                if full { n } else { (n as f32 * 0.75) as u32 },
             );
         }
     }
@@ -114,13 +115,13 @@ pub fn glass(img: &RgbaImage, s: u32, free: bool) -> (RgbaImage, Option<RgbaImag
         let cover = (0.5 - d).clamp(0.0, 1.0);
         let down = ((y as f32 + 0.5 - mid) / half).clamp(-1.0, 1.0);
         // The face is frosted and a little brighter at the top.
-        let face = 0.24 - 0.09 * down;
+        let face = 0.17 - 0.09 * down;
         let under = if y >= s / 64 {
-            shadow.get_pixel(x, y - s / 64).0[3] as f32 / 255.0 * 0.3
+            shadow.get_pixel(x, y - s / 64).0[3] as f32 / 255.0 * 0.42
         } else {
             0.0
         };
-        let i = ink.get_pixel(x, y).0[3] as f32 / 255.0 * (0.94 - 0.08 * down).min(1.0);
+        let i = ink.get_pixel(x, y).0[3] as f32 / 255.0 * (0.98 - 0.06 * down).min(1.0);
         let white = i + (1.0 - i) * (1.0 - under) * face;
         let all = 1.0 - (1.0 - i) * (1.0 - under) * (1.0 - face);
         let w = (white * cover * 255.0) as u8;
@@ -135,12 +136,19 @@ pub fn glass(img: &RgbaImage, s: u32, free: bool) -> (RgbaImage, Option<RgbaImag
 
 /// `s` x `s`, premultiplied, from a premultiplied icon. `free` icons (the bin) get no tile.
 pub fn artwork(img: &RgbaImage, s: u32, free: bool) -> RgbaImage {
+    on_tile(img, s, free, false)
+}
+/// The same tile, a little larger and entirely flat: no light, no shadow.
+pub fn flat(img: &RgbaImage, s: u32, free: bool) -> RgbaImage {
+    on_tile(img, s, free, true)
+}
+fn on_tile(img: &RgbaImage, s: u32, free: bool, flat: bool) -> RgbaImage {
     if free {
         return fit(img, s);
     }
     let b = bounds(img);
     let icon = imageops::crop_imm(img, b.0, b.1, b.2, b.3).to_image();
-    let n = (s as f32 * TILE) as u32;
+    let n = (s as f32 * if flat { 0.94 } else { TILE }) as u32;
     let solid = icon.pixels().filter(|p| p.0[3] > 230).count() as f32 / (b.2 * b.3) as f32;
     let square = b.2.min(b.3) as f32 / b.2.max(b.3) as f32 > 0.94;
     let tile = on_plate(&icon, n).unwrap_or_else(|| {
@@ -158,6 +166,11 @@ pub fn artwork(img: &RgbaImage, s: u32, free: bool) -> RgbaImage {
         } else {
             ([1.0; 3], [0.90, 0.90, 0.92])
         };
+        let (top, bottom) = match (flat, pale) {
+            (false, _) => (top, bottom),
+            (true, true) => ([0.17, 0.17, 0.19], [0.17, 0.17, 0.19]),
+            (true, false) => ([0.97, 0.97, 0.98], [0.97, 0.97, 0.98]),
+        };
         let g = if full { n } else { (n as f32 * 0.72) as u32 };
         let logo = if full {
             imageops::resize(&icon, n, n, imageops::FilterType::CatmullRom)
@@ -166,7 +179,7 @@ pub fn artwork(img: &RgbaImage, s: u32, free: bool) -> RgbaImage {
         };
         let off = (n - g) / 2;
         // Logos lie on the tile, so they throw a small shadow on it.
-        let shade = if full {
+        let shade = if full || flat {
             None
         } else {
             let mut on = RgbaImage::new(n, n);
@@ -192,20 +205,22 @@ pub fn artwork(img: &RgbaImage, s: u32, free: bool) -> RgbaImage {
     });
     let half = n as f32 / 2.0;
     let (mid, soft, drop) = (s as f32 / 2.0, s as f32 * 0.035, s as f32 * 0.014);
-    let up = s as f32 * 0.008;
+    let up = if flat { 0.0 } else { s as f32 * 0.008 };
     RgbaImage::from_fn(s, s, |x, y| {
         let (fx, fy) = (x as f32 + 0.5 - mid, y as f32 + 0.5 - mid + up);
         let d = away(fx, fy, half);
         let cover = (0.5 - d).clamp(0.0, 1.0);
-        let shadow = 0.34 * (1.0 - smooth(-soft * 0.6, soft, away(fx, fy - drop, half)));
+        let shadow = if flat { 0.0 } else { 0.34 } * (1.0 - smooth(-soft * 0.6, soft, away(fx, fy - drop, half)));
         let mut c = [0.0; 3];
         if cover > 0.0 {
             let q = |f: f32| ((f + half) as i32).clamp(0, n as i32 - 1) as u32;
             c = tile[(q(fy) * n + q(fx)) as usize];
             let down = (fy / half).clamp(-1.0, 1.0);
             // Light from above: a little brighter at the top, a little darker at the bottom.
-            c = if down < 0.0 {
-                mix(c, [1.0; 3], 0.10 * down * down)
+            c = if flat {
+                c
+            } else if down < 0.0 {
+                mix(c, [1.0; 3], 0.12 * down * down)
             } else {
                 mix(c, [0.0; 3], 0.10 * down * down)
             };

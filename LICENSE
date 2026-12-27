@@ -1,21 +1,30 @@
-MIT License
+mac larp
+Copyright (c) 2026 alternatefunction. All rights reserved.
 
-Copyright (c) 2026 mac larp contributors
+The source code is published so that everyone can see what the program does. It
+is not open source.
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+You may:
+  - download, install and use the unchanged releases of mac larp, free of charge;
+  - read the source code here on GitHub, and use the functions of GitHub that its
+    terms of service give everyone, such as viewing and forking.
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+Without written permission of the copyright holder you may not, in whole or in
+part:
+  - copy the source code, the icons or the design into another project;
+  - change mac larp or make anything based on it, or publish such a version;
+  - distribute mac larp or its source code, under this name or another;
+  - sell it, or offer it as a part of something that is paid for;
+  - remove or change this notice or the copyright notices in the files;
+  - use the source code to train or fine-tune machine learning models.
+
+The packages that mac larp is built from belong to their authors and keep their
+own licenses. The installer brings those along as LICENSES.txt. Version 0.7.0 was
+published under the MIT License, which still applies to that version.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE COPYRIGHT
+HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

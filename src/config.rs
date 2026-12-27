@@ -1,3 +1,4 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! Settings, stored as JSON in `%USERPROFILE%\.maclarp\config.json`.
 use liquid_rust::{Color, Material};
 use serde::{Deserialize, Serialize};
@@ -111,31 +112,54 @@ pub enum Look {
         alias = "Stained"
     )]
     Mono,
+    /// Mono in one colour.
+    MonoTinted,
 }
 impl Look {
-    pub const ALL: [(Self, &str); 6] = [
+    pub const ALL: [(Self, &str); 7] = [
         (Self::Default, "Default"),
         (Self::Mono, "Mono"),
+        (Self::MonoTinted, "Tinted"),
         (Self::MacOs, "macOS"),
         (Self::MacGlass, "macOS Glass"),
         (Self::MacTinted, "macOS Tinted"),
         (Self::Squircle, "Squircle"),
     ];
     pub fn clear(self) -> bool {
-        self == Self::Mono
+        matches!(self, Self::Mono | Self::MonoTinted)
     }
     /// The dock draws glass under these icons.
     pub fn glass(self) -> bool {
-        matches!(self, Self::Mono | Self::MacGlass | Self::MacTinted)
+        matches!(self, Self::Mono | Self::MonoTinted | Self::MacGlass | Self::MacTinted)
+    }
+    /// They take one colour, picked in the settings.
+    pub fn tinted(self) -> bool {
+        matches!(self, Self::MonoTinted | Self::MacTinted)
     }
     /// How much the glass under an icon is darkened.
     pub fn shade(self) -> f32 {
         match self {
-            Self::MacTinted => 0.35,
-            Self::MacGlass => 0.08,
+            Self::MacTinted => 0.45,
+            Self::MacGlass => 0.16,
             _ => 0.22,
         }
     }
+}
+
+/// Where the accent colour comes from.
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize, Debug)]
+pub enum Accent {
+    /// The wallpaper's main colour.
+    Auto,
+    Manual,
+    Windows,
+}
+impl Accent {
+    pub const ALL: [(Self, &str); 3] = [
+        (Self::Auto, "Auto"),
+        (Self::Manual, "Manual"),
+        (Self::Windows, "Windows"),
+    ];
 }
 
 /// How icon images are prepared.
@@ -172,6 +196,8 @@ pub struct DockCfg {
     pub look: Look,
     /// Colour of tinted icons.
     pub icon_tint: [u8; 3],
+    /// `Look::MonoTinted` takes the accent colour instead.
+    pub icon_accent: bool,
     /// Older settings files said how icons look in two more places.
     #[serde(skip_serializing)]
     icon_style: Option<OldStyle>,
@@ -212,15 +238,16 @@ impl Default for DockCfg {
             icon: 30.0,
             magnify: false,
             magnified: 50.0,
-            spacing: 11.7,
+            spacing: 10.0,
             padding: 9.5,
             gap: 5.0,
-            radius: 10.0,
+            radius: 15.0,
             look: Look::Mono,
             icon_tint: [255; 3],
+            icon_accent: true,
             icon_style: None,
             tiles: None,
-            hide: Hide::Covered,
+            hide: Hide::Never,
             hide_speed: 1.0,
             auto_hide: None,
             indicators: true,
@@ -245,13 +272,16 @@ impl DockCfg {
             Look::Squircle => Art::Tile,
             Look::MacOs => Art::Mac,
             Look::MacGlass | Look::MacTinted => Art::MacGlass,
-            Look::Mono => Art::Glass,
+            Look::Mono | Look::MonoTinted => Art::Glass,
         }
     }
     /// What icon images are multiplied with.
     pub fn colour(&self) -> egui::Color32 {
+        if self.look == Look::MonoTinted && self.icon_accent {
+            return crate::accent::on(true);
+        }
         let [r, g, b] = self.icon_tint;
-        if self.look == Look::MacTinted {
+        if self.look.tinted() {
             egui::Color32::from_rgb(r, g, b)
         } else {
             egui::Color32::WHITE
@@ -274,6 +304,8 @@ pub struct GlassCfg {
     pub light_angle: f32,
     /// How much of the preset's outline shows.
     pub border: f32,
+    /// How much a bright wallpaper is darkened behind white text, and a dark one lightened behind black text.
+    pub darken: f32,
     pub tint: bool,
     pub tint_rgb: [u8; 3],
     pub tint_strength: f32,
@@ -289,8 +321,9 @@ impl Default for GlassCfg {
             frost: 6.0,
             splay: 0.0,
             specular: 0.0,
-            light_angle: -180.0,
+            light_angle: 0.0,
             border: 0.3,
+            darken: 0.5,
             tint_rgb: [255; 3],
             ..Self::from_preset(Preset::Clear)
         }
@@ -318,6 +351,7 @@ impl GlassCfg {
             specular: m.specular,
             light_angle: -45.0,
             border: 1.0,
+            darken: 0.75,
             tint: false,
             tint_rgb: [0, 136, 255],
             tint_strength: 0.5,
@@ -330,6 +364,7 @@ impl GlassCfg {
             transparency: self.transparency,
             light_angle: self.light_angle,
             border: self.border,
+            darken: self.darken,
             tint: self.tint,
             tint_rgb: self.tint_rgb,
             tint_strength: self.tint_strength,
@@ -376,19 +411,31 @@ pub struct BarCfg {
     pub logo_white: bool,
     pub surface: Surface,
     pub paint: Paint,
+    pub text: TextColor,
     /// Older settings files only had glass or nothing.
     #[serde(skip_serializing)]
     glass: Option<bool>,
     pub menus: bool,
+    /// How large the logo is; 1 is normal.
+    pub logo_size: f32,
     pub clock_24h: bool,
     pub seconds: bool,
     pub date: bool,
     pub battery: bool,
+    pub battery_look: BatteryLook,
     pub network: bool,
     /// The microphone, next to the network; a click mutes it.
     pub mic: bool,
     pub volume: bool,
     pub search: bool,
+    /// The song or video that plays; a click opens the player.
+    pub playing: bool,
+    /// It stays while that is paused.
+    pub paused: bool,
+    /// How much room its name gets, 1 for some 35 letters.
+    pub song: f32,
+    /// How dark the top of a bright wallpaper gets for light text.
+    pub shade: f32,
     /// Icons of running programs, as in the taskbar's corner.
     pub tray: bool,
     pub tray_look: TrayLook,
@@ -414,15 +461,22 @@ impl Default for BarCfg {
                 acrylic: 0.0,
                 ..Default::default()
             },
+            text: TextColor::Light,
             glass: None,
             menus: true,
+            logo_size: 1.0,
             clock_24h: false,
             seconds: false,
             date: true,
             battery: false,
+            battery_look: BatteryLook::Beside,
             network: true,
             volume: false,
             search: false,
+            playing: true,
+            paused: true,
+            song: 2.0,
+            shade: crate::fade::BLACK,
             mic: true,
             tray: true,
             tray_look: TrayLook::Mono,
@@ -432,6 +486,32 @@ impl Default for BarCfg {
             tray_order: vec![],
         }
     }
+}
+
+/// The text and the icons of the menu bar: by what is behind them, or always the same.
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize, Debug)]
+pub enum TextColor {
+    Auto,
+    Light,
+    Dark,
+}
+impl TextColor {
+    pub const ALL: [(Self, &str); 3] = [(Self::Auto, "Automatic"), (Self::Light, "Light"), (Self::Dark, "Dark")];
+}
+
+/// Where the battery's percentage is.
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize, Debug)]
+pub enum BatteryLook {
+    Beside,
+    Inside,
+    Hidden,
+}
+impl BatteryLook {
+    pub const ALL: [(Self, &str); 3] = [
+        (Self::Beside, "Next to the battery"),
+        (Self::Inside, "Inside the battery"),
+        (Self::Hidden, "Hidden"),
+    ];
 }
 
 /// The tray icons in the color of the bar's text, in one of the user's, or as their programs draw them.
@@ -524,15 +604,15 @@ impl Default for ControlCfg {
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize, Debug)]
 #[allow(clippy::enum_variant_names)]
 pub enum Hotkey {
-    WinSpace,
+    /// Win + Space was one once, but Windows keeps that for the keyboard language.
+    #[serde(alias = "WinSpace")]
     AltSpace,
     CtrlSpace,
     CtrlAltSpace,
     WinAltSpace,
 }
 impl Hotkey {
-    pub const ALL: [(Self, &str); 5] = [
-        (Self::WinSpace, "Win + Space"),
+    pub const ALL: [(Self, &str); 4] = [
         (Self::AltSpace, "Alt + Space"),
         (Self::CtrlSpace, "Ctrl + Space"),
         (Self::CtrlAltSpace, "Ctrl + Alt + Space"),
@@ -549,24 +629,27 @@ pub struct SearchCfg {
     pub web: bool,
     /// Opens over full-screen games too.
     pub fullscreen: bool,
+    /// A button below the empty search that lists every app.
+    pub apps: bool,
 }
 impl Default for SearchCfg {
     fn default() -> Self {
         Self {
             enabled: true,
-            key: Hotkey::WinSpace,
+            key: Hotkey::AltSpace,
             files: true,
             web: true,
             fullscreen: false,
+            apps: false,
         }
     }
 }
 
-/// The Start menu that the Windows key opens.
+/// What the Windows key does.
 #[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
 #[serde(default)]
 pub struct StartCfg {
-    /// Ours instead of Windows'.
+    /// Brings out the menu bar and the dock, instead of opening Windows' Start menu.
     pub enabled: bool,
 }
 impl Default for StartCfg {
@@ -599,7 +682,7 @@ impl Default for SwitchCfg {
         Self {
             enabled: true,
             look: SwitchLook::Previews,
-            size: 1.0,
+            size: 0.9,
         }
     }
 }
@@ -608,6 +691,10 @@ impl Default for SwitchCfg {
 #[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
 #[serde(default)]
 pub struct NotesCfg {
+    /// Nothing of Windows' own notifications shows while mac larp runs.
+    pub hide: bool,
+    /// Do not disturb goes on by itself while an app fills a screen.
+    pub quiet: bool,
     /// Ours instead of Windows'.
     pub popups: bool,
     pub seconds: f32,
@@ -616,13 +703,32 @@ pub struct NotesCfg {
     /// Shows what they say, not just who from.
     pub text: bool,
     pub fullscreen: bool,
-    /// The clock opens our Notification Center instead of Windows'.
+    /// Our Notification Center instead of Windows'.
     pub center: bool,
     pub calendar: bool,
+    /// What a click on the clock opens, with the left and with the right button.
+    pub clock_left: ClockClick,
+    pub clock_right: ClockClick,
+}
+/// What a click on the clock opens.
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize, Debug)]
+pub enum ClockClick {
+    Notes,
+    Calendar,
+    Nothing,
+}
+impl ClockClick {
+    pub const ALL: [(Self, &str); 3] = [
+        (Self::Notes, "Notification Center"),
+        (Self::Calendar, "Calendar"),
+        (Self::Nothing, "Nothing"),
+    ];
 }
 impl Default for NotesCfg {
     fn default() -> Self {
         Self {
+            hide: true,
+            quiet: true,
             popups: true,
             seconds: 3.0,
             most: 3,
@@ -631,6 +737,8 @@ impl Default for NotesCfg {
             fullscreen: false,
             center: true,
             calendar: false,
+            clock_left: ClockClick::Notes,
+            clock_right: ClockClick::Calendar,
         }
     }
 }
@@ -646,6 +754,14 @@ pub struct MonitorsCfg {
     /// The name and the menus of the app in front are on the monitor it is on, and only there.
     pub follow: bool,
     pub control: bool,
+    /// The icons on the right of the bar; None is as on the main monitor.
+    pub search: Option<bool>,
+    pub tray: Option<bool>,
+    pub network: Option<bool>,
+    pub mic: Option<bool>,
+    pub volume: Option<bool>,
+    pub battery: Option<bool>,
+    pub playing: Option<bool>,
     pub dock: bool,
     pub dock_hide: Hide,
     pub dock_hide_speed: f32,
@@ -661,6 +777,13 @@ impl Default for MonitorsCfg {
             bar_hide_speed: 1.0,
             follow: true,
             control: true,
+            search: None,
+            tray: None,
+            network: None,
+            mic: None,
+            volume: None,
+            battery: None,
+            playing: None,
             dock: true,
             dock_hide: Hide::Covered,
             dock_hide_speed: 1.0,
@@ -689,9 +812,43 @@ impl Default for TextCfg {
     }
 }
 
+/// The popup that shows the volume and the brightness, in place of Windows' own.
+#[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
+#[serde(default)]
+pub struct LevelCfg {
+    pub enabled: bool,
+    pub seconds: f32,
+    pub size: f32,
+}
+impl Default for LevelCfg {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            seconds: 1.4,
+            size: 1.0,
+        }
+    }
+}
+
+/// How strong the accent color is in menus, and how fast things leave.
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize, Debug)]
+#[serde(default)]
+pub struct Feel {
+    /// How much of the accent color lies behind the entry of a menu.
+    pub menu: f32,
+    /// How fast menus and panels fade out.
+    pub leave: f32,
+}
+impl Default for Feel {
+    fn default() -> Self {
+        Self { menu: 0.25, leave: 1.0 }
+    }
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
 #[serde(default)]
 pub struct Config {
+    pub feel: Feel,
     pub dock: DockCfg,
     pub text: TextCfg,
     pub glass: GlassCfg,
@@ -701,12 +858,63 @@ pub struct Config {
     pub start: StartCfg,
     pub switch: SwitchCfg,
     pub notes: NotesCfg,
+    pub level: LevelCfg,
     pub monitors: MonitorsCfg,
     pub theme: Theme,
+    pub accent: Accent,
+    /// The colour of `Accent::Manual`.
+    pub accent_rgb: [u8; 3],
+    /// Asks GitHub now and then whether there is a new version.
+    pub updates: bool,
     pub hide_taskbar: bool,
+    /// Maximized windows keep round corners and leave room at the sides: so much, or as much as there is above the dock.
+    pub round: bool,
+    pub sides: Option<f32>,
+    /// Windows go side by side at the edges of the screen, instead of with Windows' Snap.
+    pub tiles: bool,
+    /// After that, the other windows are offered for what is still free.
+    pub beside: bool,
+    pub tiling: TilingCfg,
+    /// Windows' own shadow behind every window.
+    pub shadow: bool,
     pub reduce_motion: bool,
+    /// The log says more than what went wrong.
+    pub detail: bool,
     /// The apps kept in the dock; none until someone adds one.
     pub pins: Option<Vec<Pin>>,
+}
+/// How windows get to their place at an edge.
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TilingCfg {
+    /// By being dragged to an edge; to the top to fill the screen, and to a corner for a quarter of it.
+    pub drag: bool,
+    pub top: bool,
+    pub corners: bool,
+    /// Shows where a dragged window will go.
+    pub preview: bool,
+    /// How much of what is behind it that hides.
+    pub opacity: f32,
+    /// From darkening what is behind it to lightening it.
+    pub brightness: f32,
+    /// With the Windows key and an arrow.
+    pub keys: bool,
+    /// The room between two of them, if it isn't the same as at the sides.
+    pub gap: Option<f32>,
+}
+impl Default for TilingCfg {
+    fn default() -> Self {
+        Self {
+            drag: true,
+            top: true,
+            corners: true,
+            preview: true,
+            opacity: 0.2,
+            brightness: 0.66,
+            keys: true,
+            gap: None,
+        }
+    }
 }
 impl Default for Config {
     fn default() -> Self {
@@ -720,13 +928,74 @@ impl Default for Config {
             start: Default::default(),
             switch: Default::default(),
             notes: Default::default(),
+            level: Default::default(),
             monitors: Default::default(),
+            feel: Feel::default(),
             theme: Theme::Auto,
+            accent: Accent::Auto,
+            accent_rgb: crate::accent::BLUE,
+            updates: true,
             hide_taskbar: true,
+            round: true,
+            sides: None,
+            tiles: true,
+            beside: true,
+            tiling: Default::default(),
+            shadow: false,
             reduce_motion: false,
+            detail: false,
             pins: None,
         }
     }
+}
+
+static DETAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn set_detail(on: bool) {
+    if DETAIL.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
+        log(if on {
+            "the detailed log is on"
+        } else {
+            "the detailed log is off"
+        });
+    }
+}
+pub fn detailed() -> bool {
+    DETAIL.load(std::sync::atomic::Ordering::Relaxed)
+}
+/// Logged only while the settings ask for details.
+pub fn detail(what: impl FnOnce() -> String) {
+    if detailed() {
+        let s = what();
+        log(&s.chars().take(300).collect::<String>());
+    }
+}
+pub fn log_file() -> PathBuf {
+    path().with_file_name("log.txt")
+}
+/// The newest part of the log to send to somebody, without the name of the user's folder.
+pub fn report() -> String {
+    let all = |p: PathBuf| std::fs::read(p).map_or(String::new(), |b| String::from_utf8_lossy(&b).into_owned());
+    let s = all(log_file().with_file_name("log-old.txt")) + &all(log_file());
+    let home = std::env::var("USERPROFILE").unwrap_or_default();
+    without_home(&newest(&s, 800), &home)
+}
+fn newest(s: &str, lines: usize) -> String {
+    let v: Vec<&str> = s.lines().collect();
+    v[v.len().saturating_sub(lines)..].join("\r\n")
+}
+/// Paths are written in small letters here and there, and with two backslashes where they are quoted.
+fn without_home(s: &str, home: &str) -> String {
+    let mut s = s.to_string();
+    for h in [home.replace('\\', "\\\\"), home.to_string()] {
+        if h.is_empty() {
+            continue;
+        }
+        let small = h.to_ascii_lowercase();
+        while let Some(i) = s.to_ascii_lowercase().find(&small) {
+            s.replace_range(i..i + h.len(), "~");
+        }
+    }
+    s
 }
 
 /// Adds a line to `log.txt` next to the settings, so that a dock that is gone leaves a reason.
@@ -736,9 +1005,9 @@ pub fn log(what: &str) {
     if cfg!(test) {
         return;
     }
-    let p = path().with_file_name("log.txt");
-    if std::fs::metadata(&p).is_ok_and(|m| m.len() > 200_000) {
-        let _ = std::fs::remove_file(&p);
+    let p = log_file();
+    if std::fs::metadata(&p).is_ok_and(|m| m.len() > 500_000) {
+        let _ = std::fs::rename(&p, p.with_file_name("log-old.txt"));
     }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
         let _ = writeln!(f, "{} {what}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
@@ -818,6 +1087,15 @@ impl Config {
         d.spacing = d.spacing.clamp(0.0, 30.0);
         d.padding = d.padding.clamp(2.0, 30.0);
         d.gap = d.gap.clamp(0.0, 40.0);
+        let l = &mut self.level;
+        (l.seconds, l.size) = (l.seconds.clamp(0.5, 5.0), l.size.clamp(0.7, 1.6));
+        let f = &mut self.feel;
+        f.menu = f.menu.clamp(0.2, 1.0);
+        f.leave = f.leave.clamp(0.25, 3.0);
+        self.bar.song = self.bar.song.clamp(0.4, 2.5);
+        self.bar.shade = self.bar.shade.clamp(0.0, 0.8);
+        self.glass.darken = self.glass.darken.clamp(0.0, 1.0);
+        self.sides = self.sides.map(|s| s.clamp(0.0, 40.0));
         d.radius = d.radius.clamp(0.0, 60.0);
         d.hide_speed = d.hide_speed.clamp(0.5, 2.0);
         d.shrink_speed = d.shrink_speed.clamp(0.25, 2.0);
@@ -895,6 +1173,20 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_log_to_send_names_no_user() {
+        let s = without_home(
+            "a C:\\Users\\Ann\\x.exe b c:\\users\\ann\\y \"C:\\\\Users\\\\Ann\\\\z\"",
+            "C:\\Users\\Ann",
+        );
+        assert_eq!(s, "a ~\\x.exe b ~\\y \"~\\\\z\"");
+        assert_eq!(newest("1\n2\n3", 2), "2\r\n3");
+    }
+    #[test]
+    fn a_shortcut_that_is_gone_becomes_the_usual_one() {
+        let c: SearchCfg = serde_json::from_str(r#"{"key":"WinSpace","web":false}"#).unwrap();
+        assert!(c.key == Hotkey::AltSpace && !c.web && c.key == SearchCfg::default().key);
+    }
     #[test]
     fn partial_and_wild_configs_load() {
         let c: Config = serde_json::from_str(r#"{"dock":{"icon":500,"magnified":10}}"#).unwrap();

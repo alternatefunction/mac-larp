@@ -1,3 +1,4 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! The names of every file and folder on this PC's own drives, for the search.
 //!
 //! They are read once, slowly and only while nobody else needs the drives. From then on Windows
@@ -254,7 +255,9 @@ struct Kid {
 }
 fn read(dir: &Path) -> Vec<Kid> {
     use std::os::windows::fs::MetadataExt;
-    let Ok(all) = std::fs::read_dir(dir) else { return vec![] };
+    let Ok(all) = std::fs::read_dir(dir) else {
+        return vec![];
+    };
     all.flatten()
         .filter_map(|f| {
             let (name, m) = (f.file_name().into_string().ok()?, f.metadata().ok()?);

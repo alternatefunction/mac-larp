@@ -1,9 +1,13 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! One shared wgpu device, and `GlassSurface`: a see-through window that draws Liquid Glass
 //! with egui text and icons on top.
 use crate::config::Surface;
 use crate::skin::Skin;
+use crate::win;
 use liquid_rust::{Frame, Renderer as Liquid, Scene};
 use std::sync::Arc;
+use windows::Win32::Graphics::DirectComposition::*;
+use windows::core::Interface;
 use winit::window::Window;
 
 pub struct Gpu {
@@ -27,6 +31,8 @@ const COMPOSITE: &str = r#"
 }
 @fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     let t = textureLoad(glass, vec2i(pos.xy), 0);
+    // Where a sum has no result, graphics cards of different makers show different colours. Clear is always right.
+    if any((bitcast<vec4u>(t) & vec4u(0x7f800000u)) == vec4u(0x7f800000u)) { return vec4f(0.0); }
     let a = clamp(t.a, 0.0, 1.0);
     if a < 0.002 { return vec4f(0.0); }
     let c = textureLoad(back, vec2i(pos.xy), 0).rgb;
@@ -117,6 +123,23 @@ impl Plate {
     }
 }
 
+/// The graphics card the main monitor is connected to. Laptops often have two: drawn on the other one, every picture
+/// has to be carried over first, which costs time and battery and shows.
+fn beside_the_screen(instance: &wgpu::Instance) -> Option<wgpu::Adapter> {
+    use windows::Win32::Graphics::Dxgi::*;
+    // Windows lists the one with the main monitor first.
+    let main = unsafe {
+        let all: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        all.EnumAdapters1(0).ok()?.GetDesc1().ok()?
+    };
+    pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12))
+        .into_iter()
+        .find(|a| {
+            let i = a.get_info();
+            (i.vendor, i.device) == (main.VendorId, main.DeviceId) && i.device_type != wgpu::DeviceType::Cpu
+        })
+}
+
 /// The graphics card was reset, its driver updated or it was taken out: nothing can be drawn any more.
 pub static LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 impl Gpu {
@@ -126,21 +149,33 @@ impl Gpu {
         // DirectComposition swapchains are the ones that can be transparent on Windows.
         desc.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
         let instance = wgpu::Instance::new(desc);
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        }))
-        .or_else(|_| {
-            // No graphics card of that kind: Windows can draw it with the processor.
-            crate::config::log("no DirectX 12 graphics card; drawing with the processor");
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                force_fallback_adapter: true,
-                ..Default::default()
-            }))
-        })
-        .expect("DirectX 12");
+        // The full test can be drawn with the processor, to compare two makers' pictures.
+        let slow = win::AWAY != 0 && std::env::var_os("MACLARP_PROCESSOR").is_some();
+        let near = if slow { None } else { beside_the_screen(&instance) };
+        let adapter = near
+            .map_or_else(
+                || {
+                    pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                        force_fallback_adapter: slow,
+                        power_preference: wgpu::PowerPreference::HighPerformance,
+                        ..Default::default()
+                    }))
+                },
+                Ok,
+            )
+            .or_else(|_| {
+                // No graphics card of that kind: Windows can draw it with the processor.
+                crate::config::log("no DirectX 12 graphics card; drawing with the processor");
+                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    force_fallback_adapter: true,
+                    ..Default::default()
+                }))
+            })
+            .expect("DirectX 12");
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             required_limits: adapter.limits(),
+            // Otherwise it sets hundreds of megabytes aside, which is meant for games.
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
             ..Default::default()
         }))
         .expect("a DirectX 12 device");
@@ -154,21 +189,79 @@ impl Gpu {
     }
 }
 
+/// The colour effect that `Blend` tells of.
+fn no_overlay(device: &IDCompositionDesktopDevice) -> windows::core::Result<IDCompositionColorMatrixEffect> {
+    unsafe {
+        let same = device.cast::<IDCompositionDevice3>()?.CreateColorMatrixEffect()?;
+        for i in 0..3 {
+            // Not quite one, or Windows could see that it does nothing.
+            same.SetMatrixElement2(i, i, 0.99999)?;
+        }
+        Ok(same)
+    }
+}
+/// Puts what is drawn into a see-through window. Windows may hand such a window to the graphics card as a layer of its
+/// own (an overlay), and some drivers then lose what is half transparent in it: it is in every screenshot, but not on
+/// the monitor. A colour effect is something no overlay can do, so Windows always blends the window itself. This one
+/// changes no colour.
+pub struct Blend {
+    device: IDCompositionDesktopDevice,
+    _target: IDCompositionTarget,
+    visual: IDCompositionVisual2,
+}
+impl Blend {
+    fn new(window: isize) -> windows::core::Result<Self> {
+        unsafe {
+            let device: IDCompositionDesktopDevice = DCompositionCreateDevice3(None)?;
+            let target = device.CreateTargetForHwnd(win::hwnd(window), false)?;
+            let visual = device.CreateVisual()?;
+            visual.SetEffect(&no_overlay(&device)?)?;
+            target.SetRoot(&visual)?;
+            Ok(Self {
+                device,
+                _target: target,
+                visual,
+            })
+        }
+    }
+    /// The same for whoever draws without wgpu.
+    pub fn of(window: isize, picture: &windows::core::IUnknown) -> windows::core::Result<Self> {
+        let b = Self::new(window)?;
+        unsafe {
+            b.visual.SetContent(picture)?;
+            b.device.Commit()?;
+        }
+        Ok(b)
+    }
+}
+
 /// Swapchain plus egui painting; all a normal window needs.
 pub struct UiSurface {
     pub surface: wgpu::Surface<'static>,
     pub config: wgpu::SurfaceConfiguration,
     pub egui: egui_wgpu::Renderer,
-    #[cfg(feature = "offscreen")]
     window: isize,
+    /// These have to stay for as long as the surface does.
+    _blend: Option<Blend>,
+    _window: Arc<Window>,
+    /// Whether its last picture came to the monitor as an overlay, and how many there have been.
+    overlay: (bool, u32),
 }
 
 impl UiSurface {
     pub fn new(gpu: &Gpu, window: Arc<Window>, transparent: bool) -> Self {
         let size = window.inner_size();
-        #[cfg(feature = "offscreen")]
         let id = crate::handle(&window);
-        let surface = gpu.instance.create_surface(window).expect("window surface");
+        let blend = transparent.then(|| Blend::new(id)).and_then(|b| {
+            b.inspect_err(|e| crate::config::log(&format!("windows are blended the usual way: {e}")))
+                .ok()
+        });
+        let own = blend.as_ref().and_then(|b| {
+            let visual = wgpu::SurfaceTargetUnsafe::CompositionVisual(b.visual.as_raw());
+            unsafe { gpu.instance.create_surface_unsafe(visual) }.ok()
+        });
+        let blend = blend.filter(|_| own.is_some());
+        let surface = own.unwrap_or_else(|| gpu.instance.create_surface(window.clone()).expect("window surface"));
         let mut config = surface
             .get_default_config(&gpu.adapter, size.width.max(1), size.height.max(1))
             .expect("surface config");
@@ -187,13 +280,41 @@ impl UiSurface {
             wgpu::CompositeAlphaMode::Auto
         };
         surface.configure(&gpu.device, &config);
+        // The surface is in it from here on.
+        if let Some(b) = &blend {
+            let _ = unsafe { b.device.Commit() };
+        }
         let egui = egui_wgpu::Renderer::new(&gpu.device, SURFACE_FORMAT, egui_wgpu::RendererOptions::default());
         Self {
             surface,
             config,
             egui,
-            #[cfg(feature = "offscreen")]
             window: id,
+            _blend: blend,
+            _window: window,
+            overlay: (false, 0),
+        }
+    }
+    /// Notes in the log when Windows makes an overlay of this window.
+    fn look(&mut self) {
+        use windows::Win32::Graphics::Dxgi::*;
+        self.overlay.1 = self.overlay.1.wrapping_add(1);
+        if win::AWAY != 0 || !self.overlay.1.is_multiple_of(20) {
+            return;
+        }
+        let mut s = DXGI_FRAME_STATISTICS_MEDIA::default();
+        let known = unsafe {
+            self.surface
+                .as_hal::<wgpu::hal::api::Dx12>()
+                .and_then(|h| h.swap_chain())
+                .and_then(|c| c.cast::<IDXGISwapChainMedia>().ok())
+                .is_some_and(|c| c.GetFrameStatisticsMedia(&mut s).is_ok())
+        };
+        let now = known && s.CompositionMode == DXGI_FRAME_PRESENTATION_MODE_OVERLAY;
+        if now != self.overlay.0 {
+            self.overlay.0 = now;
+            let size = (self.config.width, self.config.height);
+            crate::config::log(&format!("the window of {size:?} is an overlay: {now}"));
         }
     }
     pub fn resize(&mut self, gpu: &Gpu, w: u32, h: u32) -> bool {
@@ -224,7 +345,14 @@ impl UiSurface {
         }
         let next = {
             let _t = crate::clock::timed("wait for display");
-            self.surface.get_current_texture()
+            match self.surface.get_current_texture() {
+                // Once more at once, or a window that is about to show would show nothing.
+                T::Outdated | T::Lost => {
+                    self.surface.configure(&gpu.device, &self.config);
+                    self.surface.get_current_texture()
+                }
+                t => t,
+            }
         };
         let shown = match next {
             T::Success(t) | T::Suboptimal(t) => Some(t),
@@ -258,6 +386,12 @@ impl UiSurface {
             #[cfg(feature = "offscreen")]
             shots::keep(gpu, self.window, copy, (self.config.width, self.config.height));
             gpu.queue.present(tex);
+            self.look();
+            // About to be shown: slower cards may not be done yet, and what was there before would flash up.
+            if win::AWAY == 0 && !win::is_shown(self.window) {
+                let _t = crate::clock::timed("first picture");
+                let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+            }
         }
         for id in &out.textures_delta.free {
             self.egui.free_texture(id);
@@ -325,6 +459,10 @@ pub fn flow(scene: &mut Scene, mut dt: f32) -> bool {
     scene.update(dt)
 }
 
+/// What is under a window's drawing when nothing is: it starts out clear.
+pub fn nothing(enc: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
+    drop(pass(enc, view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)));
+}
 pub fn pass<'a>(
     enc: &'a mut wgpu::CommandEncoder,
     view: &'a wgpu::TextureView,
@@ -365,12 +503,58 @@ pub fn in_bands(px: &[u8], out: &mut [u8], row: usize, work: impl Fn(&[u8], &mut
         return work(px, out);
     }
     let part = rows.div_ceil(4) * row;
-    std::thread::scope(|s| {
-        for (a, b) in px.chunks(part).zip(out.chunks_mut(part)) {
-            let work = &work;
-            s.spawn(move || work(a, b));
-        }
+    let work = &work;
+    together(
+        px.chunks(part)
+            .zip(out.chunks_mut(part))
+            .map(|(a, b)| Box::new(move || work(a, b)) as Job)
+            .collect(),
+    );
+}
+type Job<'a> = Box<dyn FnOnce() + Send + 'a>;
+/// Does all of these at once, on threads that stay: graphics drivers keep something for every thread there ever was,
+/// and with some for every picture that became gigabytes.
+fn together(mut jobs: Vec<Job>) {
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    type Work = (Job<'static>, Sender<()>);
+    static HANDS: std::sync::OnceLock<Vec<std::sync::Mutex<Sender<Work>>>> = std::sync::OnceLock::new();
+    let hands = HANDS.get_or_init(|| {
+        let hand = |_| {
+            let (tx, rx) = channel::<Work>();
+            let _ = std::thread::Builder::new().name("pictures".into()).spawn(move || {
+                for (job, done) in rx {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                    drop(done);
+                }
+            });
+            std::sync::Mutex::new(tx)
+        };
+        (0..3).map(hand).collect()
     });
+    /// Waits until everybody is done, whatever happens here.
+    struct Wait(Receiver<()>);
+    impl Drop for Wait {
+        fn drop(&mut self) {
+            while self.0.recv().is_ok() {}
+        }
+    }
+    let mine = jobs.pop();
+    let (done, all) = channel();
+    let wait = Wait(all);
+    for (i, job) in jobs.into_iter().enumerate() {
+        // SAFETY: `wait` lets nobody leave before every job is over and dropped, so what they borrow is still there.
+        let job = unsafe { std::mem::transmute::<Job<'_>, Job<'static>>(job) };
+        let to = hands[i % hands.len()].lock().unwrap_or_else(|e| e.into_inner());
+        // Without that thread it is done here.
+        if let Err(e) = to.send((job, done.clone())) {
+            (e.0.0)();
+        }
+    }
+    drop(done);
+    if let Some(job) = mine {
+        job();
+    }
+    drop(wait);
 }
 fn plain_rows(px: &[u8], out: &mut [u8], width: usize) {
     const R: usize = 4;
@@ -439,6 +623,8 @@ pub struct GlassSurface {
     empty: Scene,
     layers: Layers,
     content_changed: bool,
+    /// Shows what is behind it just as it is, text too.
+    pub exact: bool,
 }
 
 impl GlassSurface {
@@ -534,6 +720,7 @@ impl GlassSurface {
             empty: Scene::new(),
             layers,
             content_changed: true,
+            exact: false,
         }
     }
 
@@ -693,13 +880,26 @@ impl GlassSurface {
 
     /// `rgba` is `size()` pixels with alpha 0 (see `COMPOSITE`).
     pub fn set_backdrop(&mut self, gpu: &Gpu, rgba: &[u8]) {
-        let rgba = &plain_text(rgba, self.ui.config.width as usize);
-        let (w, h) = self.layers.size;
-        if rgba.len() != (w * h * 4) as usize {
+        self.set_part(gpu, rgba, 0, self.layers.size.0);
+    }
+    /// The same for a part of it, `w` pixels wide and as high as it is; the rest stays.
+    pub fn set_part(&mut self, gpu: &Gpu, rgba: &[u8], x: u32, w: u32) {
+        let (all, h) = self.layers.size;
+        if x + w > all || rgba.len() != (w * h * 4) as usize {
             return;
         }
+        let plain;
+        let rgba = if self.exact {
+            rgba
+        } else {
+            plain = plain_text(rgba, w as usize);
+            &plain
+        };
         gpu.queue.write_texture(
-            self.layers.content.as_image_copy(),
+            wgpu::TexelCopyTextureInfo {
+                origin: wgpu::Origin3d { x, y: 0, z: 0 },
+                ..self.layers.content.as_image_copy()
+            },
             rgba,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
@@ -734,6 +934,7 @@ impl GlassSurface {
             empty,
             layers,
             content_changed,
+            ..
         } = self;
         // A tinted surface has no glass under it.
         let scene = if plates.iter().any(|p| p.skin.kind == Surface::Tinted) {
@@ -912,6 +1113,19 @@ pub fn mac_context() -> egui::Context {
     )
 }
 
+/// A font file. They are large and never change, so all windows share one copy.
+fn font_file(path: &std::path::Path) -> Option<&'static [u8]> {
+    type Files = std::collections::HashMap<std::path::PathBuf, &'static [u8]>;
+    static READ: std::sync::Mutex<Option<Files>> = std::sync::Mutex::new(None);
+    let mut all = READ.lock().unwrap();
+    let all = all.get_or_insert_default();
+    if let Some(d) = all.get(path) {
+        return Some(d);
+    }
+    let d: &'static [u8] = std::fs::read(path).ok()?.leak();
+    all.insert(path.into(), d);
+    Some(d)
+}
 fn context_with(regular: &[&str], semibold: &[&str]) -> egui::Context {
     use egui::{FontData, FontFamily};
     let ctx = egui::Context::default();
@@ -920,15 +1134,11 @@ fn context_with(regular: &[&str], semibold: &[&str]) -> egui::Context {
     let folders = [("WINDIR", "Fonts"), ("LOCALAPPDATA", "Microsoft\\Windows\\Fonts")]
         .map(|(v, d)| std::path::PathBuf::from(std::env::var_os(v).unwrap_or_default()).join(d));
     let mut prop = f.families[&FontFamily::Proportional].clone();
-    // Song and window titles come in every script. These are large, so all windows share them.
-    static OTHERS: std::sync::OnceLock<Vec<(&str, &'static [u8])>> = std::sync::OnceLock::new();
-    let others = OTHERS.get_or_init(|| {
-        ["segoeui.ttf", "msyh.ttc", "malgun.ttf", "seguisym.ttf"]
-            .into_iter()
-            .filter_map(|n| Some((n, &*std::fs::read(folders[0].join(n)).ok()?.leak())))
-            .collect()
-    });
-    for (i, (name, data)) in others.iter().enumerate() {
+    // Song and window titles come in every script.
+    let others = ["segoeui.ttf", "msyh.ttc", "malgun.ttf", "seguisym.ttf"]
+        .into_iter()
+        .filter_map(|n| Some((n, font_file(&folders[0].join(n))?)));
+    for (i, (name, data)) in others.enumerate() {
         f.font_data
             .insert(name.to_string(), Arc::new(FontData::from_static(data)));
         prop.insert(i, name.to_string());
@@ -942,9 +1152,9 @@ fn context_with(regular: &[&str], semibold: &[&str]) -> egui::Context {
         if let Some(d) = first
             .iter()
             .chain(files)
-            .find_map(|n| folders.iter().find_map(|d| std::fs::read(d.join(n)).ok()))
+            .find_map(|n| folders.iter().find_map(|d| font_file(&d.join(n))))
         {
-            f.font_data.insert(name.into(), Arc::new(FontData::from_owned(d)));
+            f.font_data.insert(name.into(), Arc::new(FontData::from_static(d)));
             list.insert(0, name.into());
         }
         let fam = if name == "ui" {
@@ -960,6 +1170,149 @@ fn context_with(regular: &[&str], semibold: &[&str]) -> egui::Context {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    #[test]
+    fn large_pictures_are_whole() {
+        // Several at a time, as the bar, the dock and a panel ask for them.
+        std::thread::scope(|s| {
+            for k in 0..4u8 {
+                s.spawn(move || {
+                    let px: Vec<u8> = (0..1000 * 301 * 4).map(|i| (i % 251) as u8 ^ k).collect();
+                    for _ in 0..20 {
+                        let mut out = vec![0; px.len()];
+                        in_bands(&px, &mut out, 4000, |a, b| {
+                            b.iter_mut().zip(a).for_each(|(b, a)| *b = a.wrapping_add(1))
+                        });
+                        assert!(out.iter().zip(&px).all(|(b, a)| *b == a.wrapping_add(1)));
+                    }
+                });
+            }
+        });
+    }
+    /// Which of the things every picture needs leaves something behind: WHICH=0…8
+    #[test]
+    #[ignore]
+    fn what_a_picture_leaves_behind() {
+        let g = Gpu::new();
+        let which: u32 = std::env::var("WHICH").unwrap().parse().unwrap();
+        let d = &g.device;
+        let size = wgpu::Extent3d {
+            width: 256,
+            height: 128,
+            depth_or_array_layers: 1,
+        };
+        let tex = d.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: SURFACE_FORMAT,
+            usage: wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let keep = tex.create_view(&Default::default());
+        let buf = |n| {
+            d.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: n,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::UNIFORM,
+                mapped_at_creation: false,
+            })
+        };
+        let kept = buf(256);
+        let layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let px = vec![7u8; 256 * 128 * 4];
+        let mut last = 0;
+        // A window nobody sees.
+        let shown = (which >= 10).then(|| {
+            use wgpu::rwh::*;
+            let h = std::num::NonZeroIsize::new(crate::stage::window()).unwrap();
+            let s = unsafe {
+                g.instance
+                    .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+                        raw_display_handle: Some(RawDisplayHandle::Windows(WindowsDisplayHandle::new())),
+                        raw_window_handle: RawWindowHandle::Win32(Win32WindowHandle::new(h)),
+                    })
+                    .unwrap()
+            };
+            let mut c = s.get_default_config(&g.adapter, 256, 128).unwrap();
+            c.format = SURFACE_FORMAT;
+            c.present_mode = wgpu::PresentMode::Immediate;
+            s.configure(d, &c);
+            s
+        });
+        for round in 0..5 {
+            for _ in 0..2000 {
+                let mut enc = d.create_command_encoder(&Default::default());
+                match which {
+                    1 => g.queue.write_texture(
+                        tex.as_image_copy(),
+                        &px,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(1024),
+                            rows_per_image: None,
+                        },
+                        size,
+                    ),
+                    2 => g.queue.write_buffer(&kept, 0, &px[..256]),
+                    3 => drop(buf(256)),
+                    4 => drop(tex.create_view(&Default::default())),
+                    5 => nothing(&mut enc, &keep),
+                    6 => drop(d.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: None,
+                        layout: &layout,
+                        entries: &[wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&keep),
+                        }],
+                    })),
+                    7 => drop(buf(200_000)),
+                    9 => std::thread::spawn(|| {}).join().unwrap(),
+                    8 => nothing(&mut enc, &tex.create_view(&Default::default())),
+                    _ => {}
+                }
+                if let Some(s) = &shown {
+                    let t = match s.get_current_texture() {
+                        wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
+                        _ => panic!("nothing to draw to"),
+                    };
+                    if which > 10 {
+                        nothing(&mut enc, &t.texture.create_view(&Default::default()));
+                    }
+                    g.queue.submit([enc.finish()]);
+                    g.queue.present(t);
+                    if which == 12 {
+                        let _ = d.poll(wgpu::PollType::wait_indefinitely());
+                    }
+                    continue;
+                }
+                g.queue.submit([enc.finish()]);
+                let _ = d.poll(wgpu::PollType::wait_indefinitely());
+            }
+            let now = win::memory();
+            println!(
+                "MEMORY {which} round {round}: {now} KB, {} bytes each",
+                (now as i64 - last as i64) * 1024 / 2000
+            );
+            last = now;
+        }
+    }
     #[test]
     fn titles_in_other_scripts_have_letters() {
         let ctx = super::mac_context();

@@ -1,3 +1,4 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! Wi-Fi networks and Bluetooth devices around: finding them, joining and pairing. Works on its own
 //! thread, and looks around only while one of the two lists is open.
 use crate::win;

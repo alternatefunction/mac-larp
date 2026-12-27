@@ -1,3 +1,4 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! What installing and removing have in common: where things are, and closing the running app.
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
@@ -22,6 +23,26 @@ pub const LICENSES: &str = "LICENSES.txt";
 const OLD_APP: &str = "wacslop.exe";
 /// Where Windows lists installed programs, for this user only.
 pub const LISTED: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\MacLarp");
+/// The task that starts it at login, which the app makes itself (see its `login.rs`).
+fn task(what: &[&str]) -> bool {
+    use std::os::windows::process::CommandExt;
+    let name = format!("mac larp ({})", std::env::var("USERNAME").unwrap_or_default());
+    std::process::Command::new("schtasks.exe")
+        .args(what)
+        .args(["/tn", &name])
+        // No window.
+        .creation_flags(0x0800_0000)
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+pub fn has_task() -> bool {
+    task(&["/query"])
+}
+pub fn forget_task() {
+    if has_task() {
+        task(&["/delete", "/f"]);
+    }
+}
 pub const RUN: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 
 pub type Result<T> = std::result::Result<T, String>;

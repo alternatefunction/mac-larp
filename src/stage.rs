@@ -1,11 +1,13 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! Pictures of other programs' windows: for windows that shrink into their dock icon and
 //! grow back out of it, and for the previews over the dock. Windows itself draws them (as
 //! "thumbnails"), live and even for minimized windows, into see-through windows of ours.
 use crate::config::Shrink;
+use crate::fill::{self, Goal, Way};
 use crate::live::{Device, Follow};
 use crate::win::{self, hwnd};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -13,7 +15,6 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, ID3DBlob};
 use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -128,7 +129,7 @@ fn still(h: isize, on: bool) -> bool {
     }
 }
 /// Turns off Windows' animation of a window for a moment. False if the window doesn't allow it.
-fn calm(h: isize, ms: u64) -> bool {
+pub fn calm(h: isize, ms: u64) -> bool {
     if win::AWAY != 0 {
         return false;
     }
@@ -152,6 +153,16 @@ fn expect(h: isize, ms: u64) {
     if !c.1 {
         c.0 = c.0.max(until);
     }
+}
+/// It may be maximized soon: a picture of it saves time.
+pub fn soon(h: isize) {
+    // As long as a slow double click takes.
+    expect(h, 700);
+    order(Order::Ready(h));
+}
+/// Lets it glide to its other size. False if nobody is there to do it.
+pub fn zoom(h: isize, goal: Goal) -> bool {
+    win::AWAY == 0 && order(Order::Zoom(h, goal))
 }
 /// It isn't going to be minimized after all.
 fn hurry(h: isize, ms: u64) {
@@ -207,6 +218,11 @@ impl Settled {
         }
         w.1.is_none_or(|t| now.duration_since(t) >= REST)
     }
+}
+/// Whether a part of the canvas, whose corner is at `at` on the screen, lies over this place.
+fn meets(r: [f32; 4], a: Area, at: (i32, i32)) -> bool {
+    let (x, y) = (at.0 as f32, at.1 as f32);
+    r[0] + x < a.2 as f32 && r[2] + x > a.0 as f32 && r[1] + y < a.3 as f32 && r[3] + y > a.1 as f32
 }
 /// Being dragged or resized right now, even while the pointer stands still.
 fn dragged(h: isize) -> bool {
@@ -270,8 +286,12 @@ pub fn heard(h: isize) {
 
 /// How far from the right edge the third button is, where a program doesn't say. Nearer is the one that maximizes.
 const THIRD: std::ops::Range<f32> = 94.0..150.0;
-/// Whether a click at this point of the screen would minimize the window.
-pub fn on_button(h: isize, (x, y): (i32, i32)) -> bool {
+/// What a window has at this point of the screen, near its top, and how far that is from its right edge and its top.
+pub fn hit(h: isize, (x, y): (i32, i32)) -> Option<(u32, f32, f32)> {
+    // Two threads want to know, many times a second. A program that is asked has to stop what it is doing,
+    // so where nothing moved it is left alone for a while.
+    type Asked = (isize, (i32, i32), Area, Instant, Option<(u32, f32, f32)>);
+    static LAST: Mutex<Option<Asked>> = Mutex::new(None);
     let mut r = RECT::default();
     unsafe {
         if DwmGetWindowAttribute(
@@ -282,32 +302,61 @@ pub fn on_button(h: isize, (x, y): (i32, i32)) -> bool {
         )
         .is_err()
         {
-            return false;
+            return None;
         }
         let s = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd(h)).max(96) as f32 / 96.0;
         let (right, down) = ((r.right - x) as f32 / s, (y - r.top) as f32 / s);
-        if !(0.0..52.0).contains(&down) || !(0.0..240.0).contains(&right) {
-            return false;
+        if !(0.0..52.0).contains(&down) || right < 0.0 {
+            return None;
         }
-        let mut hit = 0usize;
-        let at = LPARAM(((y as u16 as u32) << 16 | x as u16 as u32) as isize);
-        if SendMessageTimeoutW(
-            hwnd(h),
-            WM_NCHITTEST,
-            WPARAM(0),
-            at,
-            SMTO_ABORTIFHUNG | SMTO_BLOCK,
-            30,
-            Some(&mut hit),
-        )
-        .0 == 0
+        let place = (r.left, r.top, r.right, r.bottom);
+        if let Some(l) = *LAST.lock().unwrap()
+            && (l.0, l.1, l.2) == (h, (x, y), place)
+            && l.3.elapsed() < Duration::from_millis(100)
         {
-            return false;
+            return l.4;
         }
+        let asked = Instant::now();
+        let keep = |v| {
+            *LAST.lock().unwrap() = Some((h, (x, y), place, asked, v));
+            v
+        };
+        let Some(mut hit) = hit_of(hwnd(h), (x, y)) else {
+            return keep(None);
+        };
+        // Windows Terminal has its buttons in a window of their own. The one around it calls all of that its title
+        // bar, and Windows' own animation would play.
+        if right < 240.0
+            && matches!(hit, HTCAPTION | HTCLIENT)
+            && let Some(b) = button_inside(h, WindowFromPoint(POINT { x, y }), (x, y))
+        {
+            hit = b;
+        }
+        keep(Some((hit, right, down)))
+    }
+}
+/// What a window says it has at this point of the screen.
+fn hit_of(w: HWND, (x, y): (i32, i32)) -> Option<u32> {
+    let mut hit = 0usize;
+    let at = LPARAM(((y as u16 as u32) << 16 | x as u16 as u32) as isize);
+    let said = unsafe { SendMessageTimeoutW(w, WM_NCHITTEST, WPARAM(0), at, SMTO_ABORTIFHUNG, 30, Some(&mut hit)) };
+    (said.0 != 0).then_some(hit as u32)
+}
+/// The button of the title bar that a window inside `h` has there.
+fn button_inside(h: isize, inner: HWND, at: (i32, i32)) -> Option<u32> {
+    let is_inside = inner != hwnd(h) && unsafe { GetAncestor(inner, GA_ROOT) } == hwnd(h);
+    if !is_inside {
+        return None;
+    }
+    hit_of(inner, at).filter(|b| matches!(*b, HTMINBUTTON | HTMAXBUTTON | HTCLOSE))
+}
+/// Whether a click at this point of the screen would minimize the window.
+pub fn on_button(h: isize, at: (i32, i32)) -> bool {
+    hit(h, at).is_some_and(|(hit, right, _)| {
         // Programs that draw their own buttons may only say "somewhere in the window". Where they say
         // "title bar" a window is dragged by, not minimized.
-        hit as u32 == HTMINBUTTON || (hit as u32 == HTCLIENT && THIRD.contains(&right))
-    }
+        right < 240.0 && (hit == HTMINBUTTON || (hit == HTCLIENT && THIRD.contains(&right)))
+    })
 }
 
 /// Windows can't be told where a window shrinks to, so its animation is turned off just before
@@ -322,7 +371,10 @@ pub fn start() {
         unsafe {
             let _ = RoInitialize(RO_INIT_MULTITHREADED);
         }
-        Stage::new().run(orders)
+        let mut s = Stage::new();
+        // Making what it draws with takes longer than anybody would wait for the first window that moves.
+        s.canvas();
+        s.run(orders)
     });
     let _ = std::thread::Builder::new().name("minimize".into()).spawn(|| {
         let (mut keyed, mut settled, mut keys) = (false, Settled::default(), Keys::default());
@@ -437,15 +489,24 @@ struct Shape {
     small: [f32; 4],
     /// Where its top and foot are now, how far it is bent towards the icon, and how solid it is.
     now: [f32; 4],
-    /// Size of the screen, how strong its shadow is, unused.
+    /// Size of the screen, how strong its shadow is, how round its corners are.
     more: [f32; 4],
+    /// Which part of the picture is shown: how much of its width and height, and from where on.
+    part: [f32; 4],
+}
+const WHOLE: [f32; 4] = [1.0, 1.0, 0.0, 0.0];
+/// Which part of a picture of this size is seen in a place when it keeps its size: from its left and its top. Letters
+/// that grow and jump back would look stretched. Where the place is larger, the picture's edge goes on.
+fn fill_part((w, h): (f32, f32), place: [f32; 4]) -> [f32; 4] {
+    let (a, b) = ((place[2] - place[0]).max(1.0), (place[3] - place[1]).max(1.0));
+    [a / w.max(1.0), b / h.max(1.0), 0.0, 0.0]
 }
 /// Where the picture is at `t` (0 the window, 1 the icon).
 fn shape(style: Shrink, big: Area, small: Area, t: f32) -> Shape {
     let t = t.clamp(0.0, 1.0);
     let f = |r: Area| [r.0 as f32, r.1 as f32, r.2 as f32, r.3 as f32];
     let (b, s) = (f(big), f(small));
-    let shadow = 1.0 - smooth(t / 0.5);
+    let shadow = if win::shaded() { 1.0 - smooth(t / 0.5) } else { 0.0 };
     if style == Shrink::Genie {
         // Its foot narrows to the icon, then the rest is pulled after it.
         let (bend, pull) = (smooth(t / 0.5), smooth((t - 0.2) / 0.8));
@@ -459,6 +520,7 @@ fn shape(style: Shrink, big: Area, small: Area, t: f32) -> Shape {
                 1.0 - smooth((t - 0.88) / 0.12),
             ],
             more: [0.0, 0.0, shadow, 0.0],
+            part: WHOLE,
         };
     }
     let k = smooth(t);
@@ -474,13 +536,18 @@ fn shape(style: Shrink, big: Area, small: Area, t: f32) -> Shape {
         small: s,
         now: [r[1], r[3], 0.0, 1.0 - smooth((t - 0.6) / 0.4)],
         more: [0.0, 0.0, shadow, 0.0],
+        part: WHOLE,
     }
 }
 
+/// Under a see-through window lies what is behind it, as blurred as Windows makes it: now.z below 0.
 /// Every pixel works out which part of the window it shows, so edges are smooth however it is bent.
 const SHADER: &str = r#"
-cbuffer Shape : register(b0) { float4 big; float4 icon; float4 now; float4 more; };
+cbuffer Shape : register(b0) { float4 big; float4 icon; float4 now; float4 more; float4 part; };
 Texture2D pic : register(t0);
+// How strong the shadow above a window is next to its corners, from 14 points outside to 10 inside; measured.
+static const float ENDS[25] = { 0, 0.05, 0.09, 0.12, 0.14, 0.17, 0.19, 0.21, 0.24, 0.27, 0.31, 0.36, 0.41, 0.47,
+    0.55, 0.61, 0.66, 0.7, 0.75, 0.8, 0.85, 0.89, 0.94, 0.97, 1 };
 SamplerState soft : register(s0);
 float4 vs(uint i : SV_VertexID) : SV_Position {
     float2 lo = float2(min(big.x, icon.x), min(now.x, now.y)) - 32, hi = float2(max(big.z, icon.z), max(now.x, now.y)) + 32;
@@ -489,14 +556,37 @@ float4 vs(uint i : SV_VertexID) : SV_Position {
 }
 float4 ps(float4 at : SV_Position) : SV_Target {
     float2 p = at.xy;
-    float k = smoothstep(0, 1, saturate((clamp(p.y, now.x, now.y) - big.y) / max(icon.y - big.y, 1))) * now.z;
+    float k = smoothstep(0, 1, saturate((clamp(p.y, now.x, now.y) - big.y) / max(icon.y - big.y, 1))) * max(now.z, 0);
     float l = lerp(big.x, icon.x, k), r = lerp(big.z, icon.z, k);
     float2 uv = float2((p.x - l) / max(r - l, 1), (p.y - now.x) / max(now.y - now.x, 1));
-    float4 c = pic.Sample(soft, uv);
+    float2 of = uv * part.xy + part.zw, dim;
+    pic.GetDimensions(dim.x, dim.y);
+    // The very last pixels are the window's border.
+    of = lerp(of, min(of, 1 - 4 / dim), step(1.0001, part.xy));
+    float4 c = pic.Sample(soft, of);
+    if (now.z < 0) {
+        c = 0;
+        for (int i = 0; i < 24; i++) {
+            float turn = i * 2.39996, wide = 90 * sqrt((i + 0.5) / 24);
+            c += pic.SampleLevel(soft, of + float2(cos(turn), sin(turn)) * wide / dim, 5) / 24;
+        }
+        c.a = 1;
+    }
     float2 out_by = max(float2(l - p.x, now.x - p.y), float2(p.x - r, p.y - now.y));
     // Slanted edges are measured across, not along the row.
     float inside = -out_by.x / max(length(float2(1, ddy(l - p.x))), 1);
     c *= saturate(min(inside, -out_by.y) + 0.5);
+    // Nothing but light, to take a shadow away again.
+    if (more.z < 0) {
+        float i = clamp(min(p.x - l, r - p.x) / more.w - 0.5, 0, 24);
+        float end = lerp(ENDS[(int)i], ENDS[min((int)i + 1, 24)], frac(i));
+        return float4(c.rgb * -more.z * end, 0) * now.w;
+    }
+    if (more.w > 0) {
+        float2 mid = float2(l + r, now.x + now.y) / 2, half_size = float2(r - l, now.y - now.x) / 2;
+        float2 q = abs(p - mid) - half_size + more.w;
+        c *= saturate(0.5 - (length(max(q, 0)) + min(max(q.x, q.y), 0) - more.w));
+    }
     float far = length(max(out_by, 0)) / 28;
     float dark = 0.2 * more.z * pow(saturate(1 - far), 2);
     return float4(c.rgb, c.a + (1 - c.a) * dark) * now.w;
@@ -515,7 +605,7 @@ struct Canvas {
     consts: ID3D11Buffer,
     size: (u32, u32),
     // Whatever is shown disappears with these.
-    _comp: (IDCompositionDevice, IDCompositionTarget, IDCompositionVisual),
+    _comp: crate::gpu::Blend,
 }
 impl Canvas {
     fn new(window: isize, (w, h): (u32, u32)) -> Result<Self> {
@@ -538,11 +628,8 @@ impl Canvas {
             let swap: IDXGISwapChain3 = factory.CreateSwapChainForComposition(&dev.d3d, &desc, None)?.cast()?;
             swap.SetMaximumFrameLatency(1)?;
             let wait = swap.GetFrameLatencyWaitableObject();
-            let comp: IDCompositionDevice = DCompositionCreateDevice(&dev.d3d.cast::<IDXGIDevice>()?)?;
-            let (target, visual) = (comp.CreateTargetForHwnd(hwnd(window), true)?, comp.CreateVisual()?);
-            visual.SetContent(&swap)?;
-            target.SetRoot(&visual)?;
-            comp.Commit()?;
+            // What fades out over a window is half transparent, and so is the shadow around it.
+            let comp = crate::gpu::Blend::of(window, &swap.cast()?)?;
             let build = |entry: PCSTR, kind: PCSTR| -> Result<ID3DBlob> {
                 let mut code = None;
                 D3DCompile(
@@ -610,7 +697,7 @@ impl Canvas {
                 blend: blend.unwrap(),
                 consts: consts.unwrap(),
                 size: (w, h),
-                _comp: (comp, target, visual),
+                _comp: comp,
             })
         }
     }
@@ -657,6 +744,20 @@ impl Canvas {
             Ok(view)
         }
     }
+    /// The same into the room of an older picture of that size. False if it has another.
+    fn renew(&self, old: &ID3D11ShaderResourceView, (from, w, h): &(ID3D11Texture2D, u32, u32)) -> Result<bool> {
+        unsafe {
+            let tex: ID3D11Texture2D = old.GetResource()?.cast()?;
+            let mut d = D3D11_TEXTURE2D_DESC::default();
+            tex.GetDesc(&mut d);
+            if (d.Width, d.Height) != (*w, *h) {
+                return Ok(false);
+            }
+            self.dev.ctx.CopySubresourceRegion(&tex, 0, 0, 0, 0, from, 0, None);
+            self.dev.ctx.GenerateMips(old);
+            Ok(true)
+        }
+    }
     /// A few dots that stand for the whole picture, to tell whether two look the same.
     fn gist(&self, view: &ID3D11ShaderResourceView) -> Result<Vec<u8>> {
         unsafe {
@@ -685,6 +786,12 @@ impl Canvas {
     fn draw<'a>(&mut self, all: impl Iterator<Item = (&'a ID3D11ShaderResourceView, Shape)>) -> Result<()> {
         unsafe {
             WaitForSingleObject(self.wait, 100);
+        }
+        self.paint(all)?;
+        unsafe { self.swap.Present(1, DXGI_PRESENT(0)).ok() }
+    }
+    fn paint<'a>(&mut self, all: impl Iterator<Item = (&'a ID3D11ShaderResourceView, Shape)>) -> Result<()> {
+        unsafe {
             if self.view.is_none() {
                 self.dev.d3d.CreateRenderTargetView(
                     &self.swap.GetBuffer::<ID3D11Texture2D>(0)?,
@@ -714,9 +821,43 @@ impl Canvas {
                 c.PSSetShaderResources(0, Some(&[Some(pic.clone())]));
                 c.Draw(4, 0);
             }
-            self.swap.Present(1, DXGI_PRESENT(0)).ok()
         }
+        Ok(())
     }
+}
+fn alike_size(a: (i32, i32), b: (i32, i32)) -> bool {
+    (a.0 - b.0).abs() <= 3 && (a.1 - b.1).abs() <= 3
+}
+/// The same but for the borders nobody sees, which some windows of Windows' own have in their pictures.
+fn but_for_borders(a: (i32, i32), b: (i32, i32)) -> bool {
+    (a.0 - b.0).abs() <= 20 && (a.1 - b.1).abs() <= 20
+}
+/// Whether a picture of this size shows a window that has changed since it had one `from` before. What it was told to
+/// become doesn't count: terminals only take sizes that whole letters fit in, others have borders nobody sees.
+fn has_changed(now: (i32, i32), from: (i32, i32), to: (i32, i32)) -> bool {
+    alike_size(now, to) || !alike_size(now, from)
+}
+/// Not somewhere else altogether, such as where somebody has dragged it meanwhile.
+fn near_enough(a: Area, b: Area) -> bool {
+    [(a.0, b.0), (a.1, b.1), (a.2, b.2), (a.3, b.3)]
+        .iter()
+        .all(|(a, b)| (a - b).abs() <= 80)
+}
+/// Whether one can see through a window, by a small picture of it. Its corners and its shadow don't count.
+fn see_through(gist: &[u8]) -> bool {
+    let clear = gist.chunks_exact(4).filter(|p| (1..235).contains(&p[3])).count();
+    clear * 16 > gist.len()
+}
+/// Whether there is nothing in it but one color.
+fn plain(gist: &[u8]) -> bool {
+    let Some(first) = gist.get(gist.len() / 8 * 4..).and_then(|g| g.get(..4)) else {
+        return true;
+    };
+    let other = gist
+        .chunks_exact(4)
+        .filter(|p| p.iter().zip(first).any(|(x, y)| x.abs_diff(*y) > 14))
+        .count();
+    other * 4 <= gist.len() / 50
 }
 /// Whether a window has drawn itself again: nearly all of it looks as it did before.
 fn alike(a: &[u8], b: &[u8]) -> bool {
@@ -749,31 +890,61 @@ struct Move {
     small: Area,
     from: Instant,
     up: bool,
+    /// Who asked for it to come up, and what was in front then.
+    call: Option<win::Call>,
     landed: Option<Landed>,
+    /// It comes back in another size, with this part of its old picture.
+    part: Option<[f32; 4]>,
     style: Shrink,
     speed: f32,
 }
 /// The window is back, but may still have to draw itself.
 struct Landed {
+    asked: Instant,
     since: Instant,
     before: Option<Vec<u8>>,
     look: Option<Follow>,
     drawn: Option<Instant>,
+    /// It has the whole monitor, as games do. They take longer to draw again, and never look the same twice.
+    whole: bool,
+    /// How many pictures in a row had something in them.
+    seen: u32,
 }
 impl Landed {
+    /// Whether a game draws again. The first picture is an old one that Windows still had, and then it may be black for
+    /// a moment. One that stands still sends no more of them.
+    fn plays(&self) -> bool {
+        let t = self.since.elapsed();
+        self.seen >= 5 && t > Duration::from_millis(150) || self.seen > 0 && t > Duration::from_millis(600)
+    }
+    /// The longest its picture waits.
+    fn hold(&self) -> Duration {
+        if self.whole { HOLD * 3 } else { HOLD }
+    }
+    /// A program that was asleep may need a while to come back at all; until then its picture must not go.
+    fn wait(&mut self, minimized: bool, now: Instant) {
+        if minimized && now.duration_since(self.asked) < SLEEPY {
+            self.since = now;
+        }
+    }
     /// How solid the picture over it still is.
     fn solid(&self) -> f32 {
-        let from = self.drawn.map_or(HOLD, |d| {
+        let from = self.drawn.map_or(self.hold(), |d| {
             (d + Duration::from_millis(60))
                 .duration_since(self.since)
-                .clamp(Duration::from_millis(110), HOLD)
+                .clamp(Duration::from_millis(110), self.hold())
         });
         1.0 - (self.since.elapsed().saturating_sub(from).as_secs_f32() / 0.08).min(1.0)
     }
 }
 /// The longest a picture waits for its window.
 const HOLD: Duration = Duration::from_millis(500);
+/// And for a program that doesn't answer.
+const SLEEPY: Duration = Duration::from_secs(2);
 impl Move {
+    fn bring(&mut self) {
+        self.call.take().unwrap_or_else(|| win::Call::new(self.hwnd)).bring();
+    }
     fn long(&self) -> f32 {
         let t = times(self.style);
         (if self.up { t.1 } else { t.0 }) / self.speed
@@ -795,15 +966,162 @@ impl Move {
     }
 }
 
+/// A picture and its size.
+type Sized = (ID3D11ShaderResourceView, (f32, f32));
+/// A window on its way to another size. It gets that at the start, so it can draw itself while its picture is over it.
+/// A growing one would show all around its picture; there is a picture of everything behind it as well. Without that
+/// one it gets its size at the end.
+struct Glide {
+    hwnd: isize,
+    way: Way,
+    from: Area,
+    since: Instant,
+    long: f32,
+    picture: Sized,
+    look: Follow,
+    /// What it looks like at its new size, and since when.
+    new: Option<(Sized, Instant)>,
+    /// What the monitor showed before, and whether the window has its new size already.
+    behind: Option<ID3D11ShaderResourceView>,
+    /// The monitor as it was, for a window one can see through: blurred, or its old self would shine through.
+    under: Option<ID3D11ShaderResourceView>,
+    arrived: bool,
+    /// It stays where it is until its new look is there, but not for long.
+    asked: Option<Instant>,
+    /// When it arrived, and when the window was seen there.
+    landed: Option<Instant>,
+    drawn: Option<Instant>,
+    times: Times,
+}
+/// What a glide was like, for the detailed log.
+struct Times {
+    /// When it was asked for, and how long until its picture lay over the window.
+    from: Instant,
+    ready: Duration,
+    /// The last picture of it, how many there were and the longest wait for one, once it moved.
+    last: Option<Instant>,
+    count: u32,
+    longest: Duration,
+    /// Until it moved, and until its new look came.
+    moved: Option<Duration>,
+    new: Option<Duration>,
+}
+impl Times {
+    fn step(&mut self, moves: bool) {
+        if !moves {
+            return;
+        }
+        let now = Instant::now();
+        self.moved.get_or_insert(now - self.from);
+        if let Some(l) = self.last.replace(now) {
+            self.longest = self.longest.max(now - l);
+        }
+        self.count += 1;
+    }
+    fn tell(&self, h: isize) {
+        let ms = |d: Option<Duration>| d.map_or(-1, |d| d.as_millis() as i64);
+        crate::config::detail(|| {
+            format!(
+                "{} glides: picture after {} ms, moves after {} ms, new look after {} ms, {} pictures, longest wait {} ms",
+                win::program_of(h),
+                self.ready.as_millis(),
+                ms(self.moved),
+                ms(self.new),
+                self.count,
+                self.longest.as_millis()
+            )
+        });
+    }
+}
+/// The longest it waits for a program to draw itself anew. Any longer feels as if the click had got lost.
+const STILL: Duration = Duration::from_millis(35);
+/// How far it is: quick at first, then softly to a stop, without going too far.
+fn ease(t: f32) -> f32 {
+    let f = |t: f32| 1.0 - (1.0 + 9.0 * t) * (-9.0 * t).exp();
+    f(t.clamp(0.0, 1.0)) / f(1.0)
+}
+/// How long a window's new look takes to cover the old one.
+const LOOKS: Duration = Duration::from_millis(115);
+impl Glide {
+    fn at(&self) -> f32 {
+        (self.since.elapsed().as_secs_f32() / self.long).min(1.0)
+    }
+    fn area(&self) -> [f32; 4] {
+        between(self.from, self.way.to, self.at())
+    }
+    /// How solid the picture over the window still is.
+    fn solid(&self) -> f32 {
+        let Some(l) = self.landed else { return 1.0 };
+        // A program may need a moment to fill its new size.
+        let last = l + Duration::from_millis(320);
+        let from = self
+            .drawn
+            .map_or(last, |d| (d.max(l) + Duration::from_millis(40)).min(last));
+        // The same as the window below by now, so it can go at once. Half transparent, some graphics cards would show
+        // it darker than both.
+        if let Some((_, since)) = &self.new {
+            let whole = *since + LOOKS;
+            if whole <= last {
+                return if Instant::now() < from.max(whole) { 1.0 } else { 0.0 };
+            }
+        }
+        1.0 - (Instant::now().saturating_duration_since(from).as_secs_f32() / 0.11).min(1.0)
+    }
+}
+/// What lies around a place, `by` far and no farther than the screen goes: below, left and right of it. Not above:
+/// there is the bar, and in a picture of the screen the dark top behind it isn't as dark as on the monitor.
+fn around(r: [f32; 4], by: f32, (w, h): (f32, f32)) -> Vec<[f32; 4]> {
+    let o = [(r[0] - by).max(0.0), r[1], (r[2] + by).min(w), (r[3] + by).min(h)];
+    let mut v = vec![
+        [o[0], r[3], o[2], o[3]],
+        [o[0], r[1], r[0], r[3]],
+        [r[2], r[1], o[2], r[3]],
+    ];
+    v.retain(|s| s[2] - s[0] >= 1.0 && s[3] - s[1] >= 1.0);
+    v
+}
+/// How dark Windows' shadow of the window in front is above it, by the distance in points; measured.
+const ABOVE: [f32; 13] = [
+    0.141, 0.114, 0.103, 0.086, 0.07, 0.054, 0.043, 0.038, 0.027, 0.022, 0.02, 0.005, 0.005,
+];
+/// How far to each side of a window its shadow above it goes, in points. The shader knows how it fades there.
+const ENDS: f32 = 14.0;
+/// The rows above a place that has its shadow already, though the window isn't seen there yet, and how much light each
+/// needs so that nobody sees it. A picture of what is there would show: the bar's dark top isn't the same in it.
+fn lights(r: [f32; 4], scale: f32) -> Vec<([f32; 4], f32)> {
+    (0..(ABOVE.len() as f32 * scale) as usize)
+        .map(|i| {
+            let y = r[1] - 1.0 - i as f32;
+            (
+                [r[0] - ENDS * scale, y, r[2] + ENDS * scale, y + 1.0],
+                ABOVE[(i as f32 / scale) as usize],
+            )
+        })
+        .filter(|(r, _)| r[1] >= 0.0)
+        .collect()
+}
+fn between(a: Area, b: Area, t: f32) -> [f32; 4] {
+    let k = ease(t);
+    [(a.0, b.0), (a.1, b.1), (a.2, b.2), (a.3, b.3)].map(|(a, b)| mix(a as f32, b as f32, k))
+}
+
 enum Order {
+    /// It is maximized, goes beside another or gets its old size back.
+    Zoom(isize, Goal),
+    /// That may happen any moment.
+    Ready(isize),
     /// It may be minimized any moment.
     Watch(isize),
     /// The button is held down on its minimize button.
     Press(isize),
+    /// It may minimize itself without a word.
+    Remember(isize),
     /// Windows has minimized it.
     Gone(isize),
     Lower(isize),
     Raise(isize),
+    /// The same, but it comes back somewhere else.
+    Land(isize, Area),
 }
 static ORDERS: OnceLock<Mutex<Sender<Order>>> = OnceLock::new();
 fn order(o: Order) -> bool {
@@ -829,6 +1147,10 @@ pub fn follow(all: impl Iterator<Item = (isize, Area, Option<Area>)>) {
 }
 /// Minimizes a window into its icon.
 pub fn lower(h: isize) {
+    // It would only look as if it went, and then still be there.
+    if win::is_out_of_reach(h) {
+        return;
+    }
     if !(ON.load(Relaxed) && win::AWAY == 0 && order(Order::Lower(h))) {
         win::show(h, SW_MINIMIZE);
     }
@@ -836,9 +1158,38 @@ pub fn lower(h: isize) {
 /// Brings a window to the front, out of its icon if it was minimized.
 pub fn raise(h: isize) {
     if !(ON.load(Relaxed) && win::AWAY == 0 && win::is_minimized(h) && order(Order::Raise(h))) {
-        win::activate(h);
+        win::bring(h);
     }
 }
+
+/// Brings a minimized window back that has been told another place meanwhile.
+pub fn land(h: isize, to: Area) {
+    if !(ON.load(Relaxed) && win::AWAY == 0 && order(Order::Land(h, to))) {
+        win::bring(h);
+    }
+}
+/// What was visible of a window before it was minimized.
+pub fn last_seen(h: isize) -> Option<Area> {
+    Stage::icon(h).and_then(|i| i.1)
+}
+/// The next glide of this window is a short one: somebody waits for it.
+pub fn quick(h: isize) {
+    QUICK.store(h, Relaxed);
+}
+/// Somebody may be about to leave a full-screen app. Many games minimize themselves then, and come back black: this
+/// is the picture that stays over them until they draw again.
+pub fn remember(h: isize) {
+    if ON.load(Relaxed) && win::AWAY == 0 && h != 0 && !win::is_minimized(h) {
+        order(Order::Remember(h));
+    }
+}
+/// One of our own panes has just left the screen. Pictures of the monitor from before still have it in them, and a
+/// window that glides over one would show it for a moment.
+pub fn pane_left() {
+    *PANE.lock().unwrap() = Some(Instant::now());
+}
+static PANE: Mutex<Option<Instant>> = Mutex::new(None);
+static QUICK: AtomicIsize = AtomicIsize::new(0);
 
 /// Draws everything that moves, on a thread of its own so nothing else can hold it up.
 struct Stage {
@@ -850,7 +1201,16 @@ struct Stage {
     watch: HashMap<isize, (Follow, Area)>,
     /// Pictures of minimized windows, for when they come back.
     kept: HashMap<isize, (ID3D11ShaderResourceView, Area)>,
+    /// What the last full-screen app looked like when one left it.
+    last: Option<(isize, ID3D11ShaderResourceView, Area)>,
     moves: Vec<Move>,
+    glide: Option<Glide>,
+    /// The window whose picture a glide waits for; it stays however long that takes.
+    wanted: Option<isize>,
+    /// Goes somewhere as soon as it is up from the dock.
+    later: Option<(isize, Goal)>,
+    /// The whole monitor, for a window that may grow.
+    screen: Option<(Follow, isize)>,
     /// Its picture is already in place, exactly over it.
     over: Option<(isize, ID3D11ShaderResourceView, Area)>,
     /// Where the window was when the button went down on it, and the last time it was down.
@@ -868,7 +1228,12 @@ impl Stage {
             failed: None,
             watch: HashMap::new(),
             kept: HashMap::new(),
+            last: None,
             moves: vec![],
+            glide: None,
+            wanted: None,
+            later: None,
+            screen: None,
             over: None,
             held: None,
             fresh: false,
@@ -895,19 +1260,240 @@ impl Stage {
     /// The graphics card was reset; everything on it is gone.
     fn lost(&mut self) {
         (self.canvas, self.failed) = (None, Some(Instant::now()));
+        self.settle();
         self.over = None;
+        self.screen = None;
         self.watch.clear();
         self.kept.clear();
-        self.moves.retain(|m| {
+        self.last = None;
+        self.moves.retain_mut(|m| {
             if m.up && m.landed.is_none() {
-                win::activate(m.hwnd);
+                m.bring();
             }
             false
         });
     }
+    /// Ends what glides at once.
+    fn settle(&mut self) {
+        if let Some(g) = self.glide.take()
+            && !g.arrived
+        {
+            fill::arrive(g.hwnd, &g.way);
+        }
+    }
+    /// Follows the monitor a window is on.
+    fn screen(&mut self, h: isize) {
+        use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+        let m = unsafe { MonitorFromWindow(hwnd(h), MONITOR_DEFAULTTONEAREST) };
+        if self.screen.as_ref().is_none_or(|s| s.1 != m.0 as isize)
+            && let Some(c) = &self.canvas
+        {
+            self.screen = Follow::monitor(&c.dev, m).ok().map(|f| (f, m.0 as isize));
+        }
+    }
+    fn zoom(&mut self, h: isize, goal: Goal) {
+        if self.moves.iter().any(|m| m.hwnd == h && m.up) {
+            self.later = Some((h, goal));
+            return;
+        }
+        // Asked again on its way it turns around where it is.
+        if let Some(g) = self.glide.as_mut().filter(|g| g.hwnd == h) {
+            let now = g.area().map(|v| v.round() as i32);
+            // Until it has arrived, the window itself may not be where it was told to go.
+            let way = if g.landed.is_none() && goal == Goal::Toggle {
+                Some(g.way.back())
+            } else {
+                fill::way(h, goal)
+            };
+            if let Some(way) = way {
+                g.from = (now[0], now[1], now[2], now[3]);
+                // It never went, so it is there already.
+                let there = !g.arrived;
+                if g.landed.is_some() {
+                    g.behind = None;
+                }
+                (g.way, g.since, g.landed, g.drawn) = (way, Instant::now(), None, None);
+                g.asked = None;
+                if let Some((v, _)) = g.new.take() {
+                    g.picture = v;
+                }
+                // Growing in the open it would show at once.
+                g.arrived = there || !way.grow || g.behind.is_some();
+                if g.arrived && !there {
+                    fill::arrive(h, &way);
+                }
+                return;
+            }
+        }
+        self.settle();
+        let asked = Instant::now();
+        let Some(way) = fill::way(h, goal) else { return };
+        let glides = self.moves.is_empty() && {
+            expect(h, 300);
+            self.wanted = Some(h);
+            self.watch(h);
+            let left = PANE.lock().unwrap().take();
+            if left.is_some_and(|t| t.elapsed() < Duration::from_millis(700)) {
+                unsafe {
+                    let _ = DwmFlush();
+                    let _ = DwmFlush();
+                }
+                // A new one begins with what is there now.
+                self.screen = None;
+            }
+            self.screen(h);
+            let t = Instant::now();
+            // Pictures from before belong to another size.
+            let size = (way.from.2 - way.from.0, way.from.3 - way.from.1);
+            loop {
+                self.look();
+                let behind = !way.grow || self.screen.as_ref().is_none_or(|s| s.0.picture.is_some());
+                let late = t.elapsed() > Duration::from_millis(80);
+                // The first picture of a window takes longer than any other.
+                let never = t.elapsed() > Duration::from_millis(260);
+                match self.watch.get(&h) {
+                    None => break false,
+                    Some((f, _)) if f.picture.is_some() && but_for_borders(f.size(), size) && (behind || late) => {
+                        break true;
+                    }
+                    // Better one of another size than a jump.
+                    _ if never => break self.watch.get(&h).is_some_and(|w| w.0.picture.is_some()),
+                    _ => std::thread::sleep(Duration::from_millis(1)),
+                }
+            }
+        };
+        self.wanted = None;
+        let picture = |s: &mut Self| {
+            let (look, _) = s.watch.remove(&h)?;
+            let p = look.picture.as_ref()?;
+            let v = s.canvas.as_ref()?.keep(p).ok()?;
+            Some(((v, (p.1 as f32, p.2 as f32)), look))
+        };
+        let Some((picture, look)) = glides.then(|| picture(self)).flatten() else {
+            let has = self.watch.get(&h).map(|(f, _)| (f.picture.is_some(), f.size()));
+            let (what, from) = (win::program_of(h), way.from);
+            crate::config::detail(|| format!("{what} changes its size without gliding: {has:?}, not {from:?}"));
+            return fill::arrive(h, &way);
+        };
+        self.go(way.from);
+        let s = win::screen();
+        let (size, to) = ((s.right - s.left, s.bottom - s.top), way.to);
+        // Only if all of it is on this monitor.
+        let inside = to.0 >= s.left && to.1 >= s.top && to.2 <= s.right && to.3 <= s.bottom;
+        let clear = self
+            .canvas
+            .as_ref()
+            .and_then(|c| c.gist(&picture.0).ok())
+            .is_some_and(|g| see_through(&g));
+        let screen = self
+            .screen
+            .take()
+            .filter(|_| way.grow && inside || clear)
+            .and_then(|(f, _)| {
+                let p = f.picture.as_ref().filter(|p| (p.1 as i32, p.2 as i32) == size)?;
+                self.canvas.as_ref()?.keep(p).ok()
+            });
+        let under = screen.clone().filter(|_| clear);
+        let behind = screen.filter(|_| way.grow && inside);
+        let early = !way.grow || behind.is_some();
+        self.glide = Some(Glide {
+            hwnd: h,
+            way,
+            from: way.from,
+            since: Instant::now(),
+            long: if QUICK.swap(0, Relaxed) == h { 0.2 } else { 0.34 }
+                / (SPEED.load(Relaxed) as f32 / 100.0).clamp(0.25, 2.0),
+            picture,
+            look,
+            new: None,
+            behind,
+            under,
+            arrived: false,
+            asked: None,
+            landed: None,
+            drawn: None,
+            times: Times {
+                from: asked,
+                ready: Duration::ZERO,
+                last: None,
+                count: 0,
+                longest: Duration::ZERO,
+                moved: None,
+                new: None,
+            },
+        });
+        // The picture lies over the window before that changes, so nothing flashes.
+        self.step();
+        let Some(g) = &mut self.glide else { return };
+        g.since = Instant::now();
+        g.times.ready = asked.elapsed();
+        if early {
+            unsafe {
+                // What was just drawn has to be on the screen, not only on its way there.
+                let _ = DwmFlush();
+                let _ = DwmFlush();
+            }
+            fill::arrive(h, &way);
+            (g.arrived, g.asked) = (true, Some(Instant::now()));
+        }
+    }
+    /// One step of what glides.
+    fn glide(&mut self) {
+        let Some(g) = &mut self.glide else { return };
+        if !win::exists(g.hwnd) || win::is_minimized(g.hwnd) {
+            self.glide = None;
+            return;
+        }
+        // A program needs a moment to draw itself at its new size.
+        if let Some(t) = g.asked {
+            if g.new.is_none() && t.elapsed() < STILL {
+                g.since = Instant::now();
+            } else {
+                g.asked = None;
+            }
+        }
+        if g.landed.is_none() && g.at() >= 1.0 {
+            if !std::mem::replace(&mut g.arrived, true) {
+                fill::arrive(g.hwnd, &g.way);
+            }
+            g.landed = Some(Instant::now());
+        }
+        let t = g.way.to;
+        if let Some(c) = &self.canvas
+            && g.arrived
+        {
+            let came = g.look.pull(&c.dev).unwrap_or(false);
+            let size = (t.2 - t.0, t.3 - t.1);
+            let old = (g.picture.1.0 as i32, g.picture.1.1 as i32);
+            let there = |now| has_changed(now, old, size);
+            if there(g.look.size()) {
+                g.drawn.get_or_insert_with(Instant::now);
+            }
+            if came
+                && let Some(p) = &g.look.picture
+                && there((p.1 as i32, p.2 as i32))
+                // A new one for every picture would be hundreds of megabytes a second.
+                && !g.new.as_ref().is_some_and(|n| c.renew(&n.0.0, p).unwrap_or(false))
+                && let Ok(v) = c.keep(p)
+            {
+                let since = g.new.as_ref().map_or_else(Instant::now, |n| n.1);
+                g.times.new.get_or_insert(g.times.from.elapsed());
+                g.new = Some(((v, (p.1 as f32, p.2 as f32)), since));
+                // It goes to where the window really ends, or that would be a jump at the end.
+                if let Some(f) = win::frame(g.hwnd).filter(|f| near_enough(*f, t)) {
+                    g.way.to = f;
+                }
+            }
+        }
+        g.times.step(g.asked.is_none() && g.landed.is_none());
+        if g.solid() <= 0.0 {
+            g.times.tell(g.hwnd);
+            self.glide = None;
+        }
+    }
     /// Works on the monitor this place is on, unless something is still moving on another.
     fn go(&mut self, f: Area) {
-        if !self.moves.is_empty() || self.over.is_some() {
+        if !self.moves.is_empty() || self.over.is_some() || self.glide.is_some() {
             return;
         }
         let s = win::spot_of(f);
@@ -923,7 +1509,10 @@ impl Stage {
         }
     }
     fn watch(&mut self, h: isize) {
-        if self.watch.contains_key(&h) || self.moves.iter().any(|m| m.hwnd == h) {
+        if self.watch.contains_key(&h)
+            || self.glide.as_ref().is_some_and(|g| g.hwnd == h)
+            || self.moves.iter().any(|m| m.hwnd == h)
+        {
             return;
         }
         let Some(f) = win::frame(h) else { return };
@@ -935,13 +1524,22 @@ impl Stage {
     }
     /// Newer pictures, and out with those nobody needs.
     fn look(&mut self) {
-        self.watch.retain(|h, _| is_expected(*h));
+        self.watch.retain(|h, _| self.wanted == Some(*h) || is_expected(*h));
+        if self.last.as_ref().is_some_and(|l| !win::exists(l.0)) {
+            self.last = None;
+        }
+        if self.watch.is_empty() {
+            self.screen = None;
+        }
         if self.over.as_ref().is_some_and(|b| {
             !self.watch.contains_key(&b.0) || self.held.is_none_or(|h| h.2.elapsed() > Duration::from_millis(100))
         }) {
             self.over = None;
         }
         let Some(c) = &self.canvas else { return };
+        if let Some((f, _)) = &mut self.screen {
+            let _ = f.pull(&c.dev);
+        }
         // A minimized window's picture would be of nothing.
         for (h, (f, at)) in &mut self.watch {
             if let Some(now) = win::frame(*h) {
@@ -968,7 +1566,7 @@ impl Stage {
                 let Some(f) = &mut l.look else { continue };
                 // Many programs come back empty and fill their window a moment later.
                 let done = match (f.pull(&c.dev), &m.show) {
-                    (Ok(false), _) => false,
+                    (Ok(false), _) => l.whole && l.plays(),
                     (Ok(true), Show::Picture(old)) => {
                         if l.before.is_none() {
                             l.before = c.gist(old).ok();
@@ -978,14 +1576,38 @@ impl Stage {
                             .as_ref()
                             .and_then(|p| c.keep(p).ok())
                             .and_then(|v| c.gist(&v).ok());
+                        if l.whole {
+                            l.seen = if now.as_deref().is_none_or(plain) {
+                                0
+                            } else {
+                                l.seen + 1
+                            };
+                        }
+                        let now_drawn = now.as_deref().is_some_and(|n| !plain(n));
                         let same = now.zip(l.before.as_ref()).is_none_or(|(a, b)| alike(&a, b));
                         #[cfg(test)]
                         println!("LANDED {} ms: same {same}", l.since.elapsed().as_millis());
-                        same
+                        if l.whole {
+                            l.plays()
+                        } else if m.part.is_some() {
+                            // It can't look the same at another size.
+                            now_drawn
+                        } else {
+                            same
+                        }
                     }
                     _ => true,
                 };
                 if done {
+                    crate::config::detail(|| {
+                        format!(
+                            "{} is back: asked for {} ms ago, drawn after {} ms, whole monitor: {}",
+                            win::program_of(m.hwnd),
+                            l.asked.elapsed().as_millis(),
+                            l.since.elapsed().as_millis(),
+                            l.whole
+                        )
+                    });
                     (l.drawn, l.look) = (Some(Instant::now()), None);
                 }
             }
@@ -1016,6 +1638,11 @@ impl Stage {
         {
             self.kept.insert(h, (v, big));
         }
+        if !self.kept.contains_key(&h)
+            && let Some((_, v, big)) = self.last.as_ref().filter(|l| l.0 == h)
+        {
+            self.kept.insert(h, (v.clone(), *big));
+        }
         let style = if SCALE.load(Relaxed) {
             Shrink::Scale
         } else {
@@ -1028,7 +1655,9 @@ impl Stage {
             small,
             from: Instant::now(),
             up,
+            call: None,
             landed: None,
+            part: None,
             style,
             speed: (SPEED.load(Relaxed) as f32 / 100.0).clamp(0.25, 2.0),
         };
@@ -1047,6 +1676,32 @@ impl Stage {
         self.moves.push(new(Show::Thumb(t), big, Shrink::Scale));
         true
     }
+    fn remember(&mut self, h: isize) {
+        // Nothing that moves may wait for this.
+        if !self.moves.is_empty() || self.glide.is_some() {
+            return;
+        }
+        let Some(at) = win::frame(h) else { return };
+        self.go(at);
+        let Some(c) = self.canvas() else { return };
+        let Ok(mut f) = Follow::quietly(&c.dev, h) else { return };
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_millis(80) && !f.pull(&c.dev).unwrap_or(true) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let seen = f.picture.as_ref().and_then(|p| c.keep(p).ok());
+        // An older one is better than a black one.
+        if let Some(v) = seen.filter(|v| c.gist(v).is_ok_and(|g| !plain(&g))) {
+            crate::config::detail(|| {
+                format!(
+                    "{} is remembered after {} ms",
+                    win::program_of(h),
+                    t.elapsed().as_millis()
+                )
+            });
+            self.last = Some((h, v, at));
+        }
+    }
     /// Lays the window's picture exactly over it: whenever the window goes, the picture is there.
     fn press(&mut self, h: isize) {
         self.watch(h);
@@ -1054,7 +1709,9 @@ impl Stage {
         if let Some(at) = self.watch.get(&h).map(|w| w.1) {
             self.go(at);
         }
-        let Some((f, at)) = self.watch.get(&h) else { return };
+        let Some((f, at)) = self.watch.get(&h) else {
+            return;
+        };
         let from = match self.held {
             Some((w, a, t)) if w == h && t.elapsed() < Duration::from_millis(100) => a,
             _ => *at,
@@ -1075,7 +1732,11 @@ impl Stage {
         }
     }
     fn obey(&mut self, o: Order) {
+        if matches!(o, Order::Gone(_) | Order::Lower(_) | Order::Raise(_) | Order::Land(..)) {
+            self.settle();
+        }
         match o {
+            Order::Zoom(h, goal) => self.zoom(h, goal),
             #[cfg(test)]
             Order::Press(h) if std::env::var_os("FIRST").is_some() => {
                 self.press(h);
@@ -1083,6 +1744,11 @@ impl Stage {
             }
             Order::Press(h) => self.press(h),
             Order::Watch(h) => self.watch(h),
+            Order::Ready(h) => {
+                self.watch(h);
+                self.screen(h);
+            }
+            Order::Remember(h) => self.remember(h),
             Order::Gone(h) => {
                 if !self.moves.iter().any(|m| m.hwnd == h && !m.up) {
                     self.add(h, false);
@@ -1109,15 +1775,30 @@ impl Stage {
                 }
                 win::show(h, SW_MINIMIZE);
             }
-            Order::Raise(h) => {
+            Order::Land(h, to) => {
+                let call = win::Call::new(h);
                 if !self.add(h, true) {
-                    win::activate(h);
+                    call.bring();
+                } else if let Some(m) = self.moves.iter_mut().find(|m| m.hwnd == h) {
+                    let old = ((m.big.2 - m.big.0) as f32, (m.big.3 - m.big.1) as f32);
+                    // Not stretched: its picture is cut off where the new place ends.
+                    m.part = Some(fill_part(old, [to.0, to.1, to.2, to.3].map(|v| v as f32)));
+                    (m.big, m.call) = (to, Some(call));
+                }
+            }
+            Order::Raise(h) => {
+                let call = win::Call::new(h);
+                if !self.add(h, true) {
+                    call.bring();
+                } else if let Some(m) = self.moves.iter_mut().find(|m| m.hwnd == h) {
+                    m.call = Some(call);
                 }
             }
         }
     }
     /// One step of everything that moves; true while something does.
     fn step(&mut self) -> bool {
+        self.glide();
         self.moves.retain_mut(|m| {
             if m.from.elapsed().as_secs_f32() < m.long() {
                 return true;
@@ -1126,23 +1807,30 @@ impl Stage {
                 return false;
             }
             // The picture stays until the window itself has been drawn under it.
-            m.landed
-                .get_or_insert_with(|| {
-                    calm(m.hwnd, 900);
-                    win::activate(m.hwnd);
-                    Landed {
-                        since: Instant::now(),
-                        before: None,
-                        look: None,
-                        drawn: None,
-                    }
-                })
-                .solid()
-                > 0.0
-                || {
-                    hurry(m.hwnd, 0);
-                    false
+            let l = m.landed.get_or_insert_with(|| {
+                calm(m.hwnd, 900);
+                m.call.take().unwrap_or_else(|| win::Call::new(m.hwnd)).bring();
+                Landed {
+                    asked: Instant::now(),
+                    since: Instant::now(),
+                    before: None,
+                    look: None,
+                    drawn: None,
+                    seen: 0,
+                    whole: {
+                        let (b, all) = (
+                            m.big,
+                            win::monitor_at(((m.big.0 + m.big.2) / 2, (m.big.1 + m.big.3) / 2)).0,
+                        );
+                        b.0 <= all.0 && b.1 <= all.1 && b.2 >= all.2 && b.3 >= all.3
+                    },
                 }
+            });
+            l.wait(win::is_minimized(m.hwnd), Instant::now());
+            l.solid() > 0.0 || {
+                hurry(m.hwnd, 0);
+                false
+            }
         });
         *KEPT.lock().unwrap() = self.moves.iter().map(|m| m.hwnd).collect();
         if self.moves.is_empty() {
@@ -1171,11 +1859,13 @@ impl Stage {
             win::set_visible(self.spare, false);
         }
         // Already there while a window may be about to go, so its picture can take over at once.
-        let need = !self.moves.is_empty() || !self.watch.is_empty();
-        if need && !self.shown {
-            cover(self.window);
-        }
-        if !self.moves.is_empty() {
+        // One that may only be maximized can wait: a window over everything costs the programs below time.
+        let soon = self.over.is_some()
+            || self.watch.keys().any(|h| is_calm(*h))
+            || !self.watch.is_empty()
+                && unsafe { GetAsyncKeyState(VK_LWIN.0 as i32) < 0 || GetAsyncKeyState(VK_RWIN.0 as i32) < 0 };
+        let need = !self.moves.is_empty() || soon || self.glide.is_some();
+        if !self.moves.is_empty() || self.glide.is_some() {
             self.over = None;
         }
         // A window that comes back must not come before its picture.
@@ -1204,6 +1894,97 @@ impl Stage {
                 s.more[2] = 0.0;
                 s
             };
+            let mut glides = vec![];
+            if let Some(g) = &self.glide {
+                let (a, t) = (g.area(), g.at());
+                let (a, dpi) = (
+                    [
+                        a[0] - s.left as f32,
+                        a[1] - s.top as f32,
+                        a[2] - s.left as f32,
+                        a[3] - s.top as f32,
+                    ],
+                    unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd(g.hwnd)).max(96) },
+                );
+                // The window has a shadow of its own at both ends. One that grows needs none on its way.
+                let shadow = if g.way.larger() || !win::shaded() {
+                    0.0
+                } else {
+                    smooth(t / 0.2) * smooth((1.0 - t) / 0.25)
+                };
+                let mut one = Shape {
+                    big: a,
+                    small: a,
+                    now: [a[1], a[3], 0.0, g.solid()],
+                    more: [0.0, 0.0, shadow, 8.0 * dpi as f32 / 96.0],
+                    part: fill_part(g.picture.1, a),
+                };
+                let (to, size) = (here(g.way.to), ((s.right - s.left) as f32, (s.bottom - s.top) as f32));
+                let r = [to.0 as f32, to.1 as f32, to.2 as f32, to.3 as f32];
+                let still = |r: [f32; 4], solid: f32| Shape {
+                    big: r,
+                    small: r,
+                    now: [r[1], r[3], 0.0, solid],
+                    more: [0.0; 4],
+                    part: [
+                        (r[2] - r[0]) / size.0,
+                        (r[3] - r[1]) / size.1,
+                        r[0] / size.0,
+                        r[1] / size.1,
+                    ],
+                };
+                if let Some(v) = &g.behind {
+                    // Until the window itself is there.
+                    if g.solid() >= 1.0 {
+                        glides.push((v.clone(), still(r, 1.0)));
+                    }
+                    // It has its full size already, and the shadow of that around it: that only comes at the end, and
+                    // at once. Fading, this would be a dark edge beside the window for a moment.
+                    if g.way.grow && g.solid() >= 1.0 && win::shaded() {
+                        let by = 48.0 * dpi as f32 / 96.0;
+                        glides.extend(
+                            around(r, by, size)
+                                .into_iter()
+                                // Where it was itself, the picture still shows it.
+                                .filter(|o| g.way.fills() || !meets(*o, g.from, (s.left, s.top)))
+                                .map(|r| (v.clone(), still(r, 1.0))),
+                        );
+                        if g.arrived {
+                            glides.extend(lights(r, dpi as f32 / 96.0).into_iter().map(|(r, light)| {
+                                let mut s = still(r, 1.0);
+                                (s.more[2], s.more[3]) = (-light, dpi as f32 / 96.0);
+                                (v.clone(), s)
+                            }));
+                        }
+                    }
+                }
+                if let Some(v) = &g.under {
+                    let mut s = still(a, g.solid());
+                    (s.now[2], s.more[3]) = (-1.0, one.more[3]);
+                    glides.push((v.clone(), s));
+                }
+                // What it draws first may not be all of it yet.
+                let come = g
+                    .new
+                    .as_ref()
+                    .map_or(0.0, |(_, since)| smooth((since.elapsed().as_secs_f32() - 0.025) / 0.09));
+                // The smaller one doesn't fill its place until it is nearly there.
+                let come = if g.way.larger() {
+                    come
+                } else {
+                    come.min(smooth((t - 0.4) / 0.25))
+                };
+                // Once that is all there the old one has to go, or it would shine through again while both fade out.
+                if come < 1.0 {
+                    glides.push((g.picture.0.clone(), one));
+                    one.more[2] = 0.0;
+                }
+                if let Some(((v, size), _)) = &g.new {
+                    one.now[3] *= come;
+                    one.part = fill_part(*size, a);
+                    glides.push((v.clone(), one));
+                }
+            }
             let bad = self.canvas().is_some_and(|c| {
                 c.draw(
                     moves
@@ -1211,6 +1992,7 @@ impl Stage {
                         .filter_map(|m| match &m.show {
                             Show::Picture(v) => {
                                 let mut s = shape(m.style, here(m.big), here(m.small), m.at());
+                                s.part = m.part.unwrap_or(WHOLE);
                                 if let Some(l) = &m.landed {
                                     s.now[3] *= l.solid();
                                     s.more[2] = 0.0;
@@ -1219,7 +2001,8 @@ impl Stage {
                             }
                             _ => None,
                         })
-                        .chain(over.iter().map(|(_, v, big)| (v, still(*big)))),
+                        .chain(over.iter().map(|(_, v, big)| (v, still(*big))))
+                        .chain(glides.iter().map(|(v, s)| (v, *s))),
                 )
                 .is_err()
             });
@@ -1228,11 +2011,15 @@ impl Stage {
                 self.lost();
             }
         }
+        if need && !self.shown {
+            // Only once it is drawn: what a new canvas holds until then differs between graphics cards.
+            cover(self.window);
+        }
         if !need && self.shown {
             win::set_visible(self.window, false);
         }
         self.shown = need;
-        !self.moves.is_empty()
+        !self.moves.is_empty() || self.glide.is_some()
     }
     fn run(mut self, orders: Receiver<Order>) {
         let (mut busy, mut idle, mut held) = (false, false, false);
@@ -1266,12 +2053,18 @@ impl Stage {
             }
             self.look();
             // While only waiting one picture is enough.
-            let calm = self.moves.is_empty() && !self.watch.is_empty() && self.shown;
+            let calm = self.moves.is_empty() && self.glide.is_none() && !self.watch.is_empty() && self.shown;
             if self.over.is_some() != held || std::mem::take(&mut self.fresh) {
                 (held, idle) = (self.over.is_some(), false);
             }
             if !(calm && idle) {
                 busy = self.step();
+            }
+            if self.moves.is_empty()
+                && let Some((h, goal)) = self.later.take()
+            {
+                self.zoom(h, goal);
+                busy = true;
             }
             idle = calm;
         }
@@ -1341,6 +2134,40 @@ mod tests {
         assert!(s.look(1, (0, 0, 1920, 1080), at(860)) && s.look(2, (5, 5, 50, 50), at(860)));
     }
     #[test]
+    fn a_picture_waits_for_a_slow_program() {
+        let t = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+        let ms = |n| t + Duration::from_millis(n);
+        let mut l = Landed {
+            asked: t,
+            since: t,
+            before: None,
+            look: None,
+            drawn: None,
+            whole: false,
+            seen: 0,
+        };
+        l.wait(true, ms(900));
+        l.wait(false, ms(1000));
+        assert_eq!(l.since, ms(900), "counts from when the window was back");
+        l.wait(true, ms(2500));
+        assert_eq!(l.since, ms(900), "but not for ever");
+        assert_eq!(l.solid(), 0.0);
+        (l.since, l.asked) = (Instant::now(), Instant::now());
+        assert_eq!(l.solid(), 1.0);
+        // A game that has the whole monitor gets longer.
+        l.since = Instant::now().checked_sub(Duration::from_millis(900)).unwrap();
+        assert_eq!(l.solid(), 0.0);
+        l.whole = true;
+        assert_eq!(l.solid(), 1.0);
+        // Its first picture is an old one. One that stands still sends nothing more.
+        let mut at = |ms, seen| {
+            (l.since, l.seen) = (Instant::now().checked_sub(Duration::from_millis(ms)).unwrap(), seen);
+            l.plays()
+        };
+        assert!(!at(30, 1) && !at(400, 1) && !at(60, 5) && !at(900, 0));
+        assert!(at(200, 5) && at(700, 1));
+    }
+    #[test]
     fn an_empty_window_is_not_the_same_as_before() {
         let page: Vec<u8> = (0..48 * 27)
             .flat_map(|i| {
@@ -1352,6 +2179,7 @@ mod tests {
             })
             .collect();
         let empty: Vec<u8> = (0..48 * 27).flat_map(|_| [30, 30, 30, 255]).collect();
+        assert!(plain(&empty) && !plain(&page) && plain(&[]));
         // Something small may have changed meanwhile, like a clock.
         let mut later = page.clone();
         later[..200].fill(120);
@@ -1383,6 +2211,287 @@ mod tests {
         }
         let s = shape(Shrink::Scale, big, icon, 0.5);
         assert!(((s.big[2] - s.big[0]) / (s.now[1] - s.now[0]) - 4.0 / 3.0).abs() < 0.01);
+    }
+    #[test]
+    fn what_is_around_a_window_is_covered_once() {
+        let v = around([5.0, 32.0, 1915.0, 1021.0], 48.0, (1920.0, 1080.0));
+        assert_eq!(v.len(), 3);
+        for (x, y, n) in [
+            (2.5, 500.5, 1),
+            (1917.5, 500.5, 1),
+            (900.5, 10.5, 0),
+            (900.5, 1040.5, 1),
+            (900.5, 500.5, 0),
+            (900.5, 1075.5, 0),
+        ] {
+            let on = v
+                .iter()
+                .filter(|r| x > r[0] && x < r[2] && y > r[1] && y < r[3])
+                .count();
+            assert_eq!(on, n, "{x} {y}");
+        }
+        // Where it reaches the edge of the screen there is nothing to cover.
+        assert_eq!(around([0.0, 0.0, 1920.0, 1080.0], 48.0, (1920.0, 1080.0)).len(), 0);
+    }
+    #[test]
+    fn the_shadow_above_is_taken_away_row_by_row() {
+        for scale in [1.0, 1.5, 2.0] {
+            let v = lights([5.0, 60.0, 1915.0, 1021.0], scale);
+            assert_eq!(v.len(), (13.0 * scale) as usize);
+            let by = ENDS * scale;
+            assert!(v[0].0 == [5.0 - by, 59.0, 1915.0 + by, 60.0] && v[0].1 == ABOVE[0]);
+            assert!(v.windows(2).all(|w| w[1].1 <= w[0].1 && w[1].0[3] == w[0].0[1]));
+        }
+        assert_eq!(
+            lights([0.0, 4.0, 100.0, 100.0], 1.0).len(),
+            4,
+            "not past the top of the screen"
+        );
+    }
+    #[test]
+    fn a_window_glides_straight_to_its_new_size() {
+        let (a, b) = ((300, 200, 1300, 900), (5, 30, 1915, 1020));
+        assert_eq!(between(a, b, 0.0), [300.0, 200.0, 1300.0, 900.0]);
+        assert_eq!(between(a, b, 1.0), [5.0, 30.0, 1915.0, 1020.0]);
+        let mut last = 0.0;
+        for i in 1..=100 {
+            let k = ease(i as f32 / 100.0);
+            // Never back, never too far, and no jump at either end.
+            assert!(k > last && k <= 1.0 && k - last < 0.05, "{i}: {last} to {k}");
+            last = k;
+        }
+        assert!(ease(0.01) < 0.01 && 1.0 - ease(0.95) < 0.002);
+    }
+    /// Beside the screen: nothing is stretched, and all around the window is what was there before.
+    #[test]
+    fn any_size_a_window_takes_will_do() {
+        let (small, full) = ((1200, 700), (1910, 991));
+        // To the pixel, a row and a column less, and with borders around it.
+        for now in [full, (1896, 960), (1924, 1005)] {
+            assert!(has_changed(now, small, full), "{now:?}");
+        }
+        assert!(has_changed(small, full, small) && !has_changed(small, small, full));
+        let to = (5, 30, 1915, 1021);
+        assert!(near_enough((5, 30, 1860, 1000), to) && !near_enough((300, 200, 2210, 1191), to));
+    }
+    /// Built like Windows Terminal: the window calls all of its top a title bar, a smaller one in it has the buttons.
+    /// On a desktop of its own, where nobody sees it.
+    #[test]
+    #[ignore]
+    fn buttons_in_a_window_of_their_own_are_found() {
+        use windows::Win32::System::StationsAndDesktops::*;
+        unsafe extern "system" fn outer(w: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRESULT {
+            match m {
+                WM_NCHITTEST => LRESULT(HTCAPTION as isize),
+                _ => unsafe { DefWindowProcW(w, m, a, b) },
+            }
+        }
+        unsafe extern "system" fn inner(w: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRESULT {
+            match m {
+                WM_NCHITTEST => LRESULT(HTMAXBUTTON as isize),
+                _ => unsafe { DefWindowProcW(w, m, a, b) },
+            }
+        }
+        std::thread::spawn(|| unsafe {
+            let d = CreateDesktopW(w!("maclarp buttons"), None, None, Default::default(), 0x10000000, None).unwrap();
+            SetThreadDesktop(d).unwrap();
+            for (name, call) in [
+                (w!("maclarp outer"), outer as unsafe extern "system" fn(_, _, _, _) -> _),
+                (w!("maclarp inner"), inner),
+            ] {
+                RegisterClassW(&WNDCLASSW {
+                    lpfnWndProc: Some(call),
+                    lpszClassName: name,
+                    ..Default::default()
+                });
+            }
+            let make = |name, style, at: Area, parent| {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    name,
+                    w!(""),
+                    style | WS_VISIBLE,
+                    at.0,
+                    at.1,
+                    at.2,
+                    at.3,
+                    parent,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            let o = make(w!("maclarp outer"), WS_POPUP, (100, 100, 600, 400), None);
+            let i = make(w!("maclarp inner"), WS_CHILD, (460, 0, 140, 40), Some(o));
+            let h = o.0 as isize;
+            assert_eq!(hit_of(o, (630, 115)), Some(HTCAPTION));
+            assert_eq!(button_inside(h, i, (630, 115)), Some(HTMAXBUTTON), "the one inside");
+            assert_eq!(button_inside(h, o, (300, 115)), None, "the window itself");
+            assert_eq!(button_inside(i.0 as isize, o, (630, 115)), None, "another window");
+            println!("FOUND {:?}", WindowFromPoint(POINT { x: 630, y: 115 }) == i);
+            println!("HIT {:?}", hit(h, (630, 115)));
+            let _ = DestroyWindow(o);
+        })
+        .join()
+        .unwrap();
+    }
+    fn picture(c: &Canvas, w: u32, h: u32, f: &dyn Fn(u32, u32) -> [u8; 4]) -> ID3D11ShaderResourceView {
+        let px: Vec<u8> = (0..w * h).flat_map(|i| f(i % w, i / w)).collect();
+        let t = c.dev.texture(w, h, false).unwrap();
+        unsafe {
+            c.dev.ctx.UpdateSubresource(&t, 0, None, px.as_ptr() as _, w * 4, 0);
+        }
+        c.keep(&(t, w, h)).unwrap()
+    }
+    /// What is on a canvas of 640 by 360.
+    fn drawn(c: &Canvas) -> Vec<u8> {
+        unsafe {
+            let from: ID3D11Texture2D = c.swap.GetBuffer(0).unwrap();
+            let t = c.dev.texture(640, 360, true).unwrap();
+            c.dev.ctx.CopyResource(&t, &from);
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            c.dev.ctx.Map(&t, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
+            (0..360)
+                .flat_map(|y| {
+                    std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize), 640 * 4).to_vec()
+                })
+                .collect::<Vec<u8>>()
+        }
+    }
+    #[test]
+    #[ignore]
+    fn the_old_window_does_not_shine_through() {
+        unsafe {
+            let _ = RoInitialize(RO_INIT_MULTITHREADED);
+        }
+        let mut c = Canvas::new(window(), (640, 360)).unwrap();
+        // The old window, black with white lines of text, on a grey monitor.
+        let old = |x: u32, y: u32| (200..440).contains(&x) && (100..260).contains(&y);
+        let all = picture(&c, 640, 360, &|x, y| match old(x, y) {
+            true if y % 16 < 8 => [255, 255, 255, 255],
+            true => [0, 0, 0, 255],
+            false => [120, 120, 120, 255],
+        });
+        // The window itself is half see-through and has nothing in it.
+        let win = picture(&c, 240, 160, &|_, _| [20, 20, 20, 128]);
+        assert!(see_through(&c.gist(&win).unwrap()) && !see_through(&c.gist(&all).unwrap()));
+        let r = [20.0, 20.0, 620.0, 340.0];
+        let of = |r: [f32; 4], part, z| Shape {
+            big: r,
+            small: r,
+            now: [r[1], r[3], z, 1.0],
+            more: [0.0; 4],
+            part,
+        };
+        let there = [600.0 / 640.0, 320.0 / 360.0, 20.0 / 640.0, 20.0 / 360.0];
+        // The largest step from one dot to the next, across the old window's edges and its text.
+        let step = |c: &mut Canvas, z: f32| {
+            let front = of(r, fill_part((240.0, 160.0), r), 0.0);
+            c.paint([(&all, of(r, there, 0.0)), (&all, of(r, there, z)), (&win, front)].into_iter())
+                .unwrap();
+            let px = drawn(c);
+            let at = |x: usize, y: usize| px[(y * 640 + x) * 4] as i32;
+            let down = (40..320).map(|y| (at(320, y) - at(320, y + 1)).abs()).max().unwrap();
+            let side = (40..600).map(|x| (at(x, 180) - at(x + 1, 180)).abs()).max().unwrap();
+            assert_eq!(px[(180 * 640 + 320) * 4 + 3], 255);
+            down.max(side)
+        };
+        let (sharp, soft) = (step(&mut c, 0.0), step(&mut c, -1.0));
+        assert!(sharp > 100 && soft <= 6, "{sharp} without, {soft} with it");
+    }
+    #[test]
+    #[ignore]
+    fn a_growing_window_is_not_stretched() {
+        for place in [[100.0, 100.0, 500.0, 400.0], [40.0, 30.0, 900.0, 500.0]] {
+            for size in [(400.0, 300.0), (1000.0, 500.0), (300.0, 900.0)] {
+                let p = fill_part(size, place);
+                // Every dot of it stays one dot on the screen.
+                let (x, y) = (
+                    (place[2] - place[0]) / (size.0 * p[0]),
+                    (place[3] - place[1]) / (size.1 * p[1]),
+                );
+                assert!((x - 1.0).abs() < 0.001 && (y - 1.0).abs() < 0.001 && p[2..] == [0.0, 0.0]);
+            }
+        }
+        unsafe {
+            let _ = RoInitialize(RO_INIT_MULTITHREADED);
+        }
+        let mut c = Canvas::new(window(), (640, 360)).unwrap();
+        // The monitor says at every point which one it is; the window has a square in its corner.
+        let all = picture(&c, 640, 360, &|x, y| [(x / 4) as u8, (y / 4) as u8, 200, 255]);
+        let win = picture(&c, 320, 180, &|x, y| {
+            if x < 60 && y < 60 {
+                [255, 255, 255, 255]
+            } else {
+                [0, 0, 0, 255]
+            }
+        });
+        let of = |r: [f32; 4], part| Shape {
+            big: r,
+            small: r,
+            now: [r[1], r[3], 0.0, 1.0],
+            more: [0.0; 4],
+            part,
+        };
+        let (to, at) = ([20.0, 20.0, 620.0, 340.0], [120.0, 60.0, 600.0, 300.0]);
+        let behind = of(to, [600.0 / 640.0, 320.0 / 360.0, 20.0 / 640.0, 20.0 / 360.0]);
+        // Light for the rows above it.
+        let above: Vec<Shape> = lights(to, 1.0)
+            .into_iter()
+            .map(|(r, light)| {
+                let mut s = of(r, [(r[2] - r[0]) / 640.0, 1.0 / 360.0, r[0] / 640.0, r[1] / 360.0]);
+                (s.more[2], s.more[3]) = (-light, 1.0);
+                s
+            })
+            .collect();
+        c.paint(
+            [(&all, behind), (&win, of(at, fill_part((320.0, 180.0), at)))]
+                .into_iter()
+                .chain(above.iter().map(|s| (&all, *s))),
+        )
+        .unwrap();
+        let px = drawn(&c);
+        let at = |x: usize, y: usize| &px[(y * 640 + x) * 4..][..4];
+        assert_eq!(at(5, 5), [0, 0, 0, 0], "nothing where the window won't be");
+        // A shadow this dark takes away just what is added here: nothing is covered.
+        for (row, dark) in ABOVE.iter().enumerate() {
+            let p = at(300, 19 - row);
+            assert!(p[3] == 0 && (p[2] as f32 - 200.0 * dark).abs() <= 1.0, "{row}: {p:?}");
+        }
+        // And where it fades next to a corner, there is just as much less.
+        for (x, part) in [
+            (8, 0.09),
+            (13, 0.21),
+            (19, 0.47),
+            (20, 0.55),
+            (25, 0.8),
+            (30, 1.0),
+            (619, 0.55),
+            (626, 0.21),
+        ] {
+            let p = at(x, 19);
+            assert!(
+                p[3] == 0 && (p[2] as f32 - 200.0 * ABOVE[0] * part).abs() <= 1.0,
+                "{x}: {p:?}"
+            );
+        }
+        for (x, y) in [(40, 200), (610, 100), (300, 320), (60, 30)] {
+            let p = at(x, y);
+            assert!(
+                p[0].abs_diff((x / 4) as u8) <= 1 && p[1].abs_diff((y / 4) as u8) <= 1 && p[3] == 255,
+                "{x}, {y}: {p:?}"
+            );
+        }
+        // As large as it was, and past its end there is what its edge looks like.
+        let wide = (120..600)
+            .filter(|x| at(*x, 80)[0] > 128 && at(*x, 80)[1] > 128)
+            .count();
+        let high = (60..300)
+            .filter(|y| at(140, *y)[0] > 128 && at(140, *y)[1] > 128)
+            .count();
+        assert!(wide.abs_diff(60) <= 1 && high.abs_diff(60) <= 1, "{wide} x {high}");
+        assert_eq!(at(590, 290), [0, 0, 0, 255], "its edge goes on");
     }
     /// Shows a big window of its own, sends it down and back in both styles and counts the steps shown.
     #[test]

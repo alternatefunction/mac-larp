@@ -1,3 +1,4 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! The Notification Center: what Windows has collected, by app, and a calendar if wanted.
 use crate::banners;
 use crate::config::Art;
@@ -39,8 +40,8 @@ pub enum Cmd {
     Watch(bool),
     Remove(Vec<u32>),
     RemoveAll,
-    /// Looks for new ones all the time, and Windows' own popups are off.
-    Popups(bool),
+    /// Looks for new ones all the time: whether ours show, and whether nothing of Windows' own does.
+    Popups(bool, bool),
 }
 
 fn read(ask: bool) -> Notes {
@@ -156,9 +157,10 @@ fn fresh(seen: &mut HashSet<u32>, v: &[Note], first: bool, now: DateTime<Local>)
 
 fn run(proxy: EventLoopProxy<Event>, rx: Receiver<Cmd>) {
     win::com_init();
-    let (mut watching, mut popups, mut last, mut seen, mut first) = (false, false, None, HashSet::new(), true);
+    let (mut watching, mut popups, mut hide) = (false, false, false);
+    let (mut last, mut seen, mut first) = (None, HashSet::new(), true);
     loop {
-        let c = if watching || popups {
+        let c = if watching || popups || hide {
             rx.recv_timeout(Duration::from_millis(500))
         } else {
             rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
@@ -178,9 +180,12 @@ fn run(proxy: EventLoopProxy<Event>, rx: Receiver<Cmd>) {
                 }
                 (ask, last) = (true, None);
             }
-            Ok(Cmd::Popups(on)) => {
-                popups = on;
-                if !on {
+            Ok(Cmd::Popups(show, none)) => {
+                (popups, hide) = (show, none);
+                if !hide {
+                    win::hide_notices(false);
+                }
+                if !(popups || hide) {
                     banners::on(None);
                     continue;
                 }
@@ -208,15 +213,20 @@ fn run(proxy: EventLoopProxy<Event>, rx: Receiver<Cmd>) {
             }
         }
         let now = read(ask);
-        if popups {
+        if popups || hide {
             match &now {
                 // Windows keeps its popups where it doesn't let us show any.
                 None => {
                     if ask {
                         banners::on(None);
+                        win::hide_notices(false);
                     }
                 }
                 Some(v) => {
+                    // It is a new window whenever Windows starts that part of itself again.
+                    if hide {
+                        win::hide_notices(true);
+                    }
                     if first {
                         banners::off(&[]);
                     }
@@ -225,8 +235,9 @@ fn run(proxy: EventLoopProxy<Event>, rx: Receiver<Cmd>) {
                     if !new.is_empty() {
                         let new: Vec<Note> = new.into_iter().filter(|n| !banners::unwanted(&n.app)).collect();
                         banners::off(&new.iter().map(|n| n.app.as_str()).collect::<Vec<_>>());
-                        if !new.is_empty()
-                            && crate::system::focus() != Some(true)
+                        if popups
+                            && !new.is_empty()
+                            && (crate::system::focus() != Some(true) || crate::system::quieted())
                             && proxy.send_event(Event::Popup(new)).is_err()
                         {
                             return;
@@ -282,7 +293,6 @@ pub fn open(sh: &Shared, n: &Note) -> Option<Act> {
 
 pub const WIDE: f32 = 344.0;
 const GAP: f32 = 10.0;
-const BLUE: Color32 = Color32::from_rgb(10, 116, 240);
 pub const BUTTON: egui::Vec2 = vec2(160.0, 27.0);
 /// Its text, and how much further down it is than a card would be.
 pub const LETTERS: f32 = 11.25;
@@ -294,6 +304,21 @@ const DAYS: u32 = u32::MAX - 1;
 const EMPTY: u32 = u32::MAX - 2;
 const TITLE: u32 = u32::MAX - 3;
 const HEADS: u32 = u32::MAX - 10;
+
+const NAME: &str = "Notification Center";
+/// A blurred shadow made of copies: how far each is moved, a little further down than up, and how much of it there is.
+fn soft() -> impl Iterator<Item = (egui::Vec2, f32)> {
+    const FAR: i32 = 4;
+    (-FAR..=FAR)
+        .flat_map(|y| (-FAR..=FAR).map(move |x| (x, y)))
+        .filter(|(x, y)| x * x + y * y <= FAR * FAR)
+        .map(|(x, y)| {
+            (
+                vec2(x as f32, y as f32 + 1.0),
+                0.045 * (-((x * x + y * y) as f32) / 6.5).exp(),
+            )
+        })
+}
 
 /// Below the menu bar at the right, where popups and the Notification Center both start. Sets the scale, too.
 pub fn corner(f: &mut Float, sh: &Shared) -> (i32, i32) {
@@ -323,8 +348,10 @@ type Shown = (u32, Card, egui::Vec2, egui::Vec2);
 pub struct Center {
     pub float: Float,
     pub tx: Sender<Cmd>,
-    asked: bool,
+    asked: (bool, bool),
     calendar: bool,
+    /// Only the calendar shows, no notifications.
+    only: bool,
     notes: Option<Notes>,
     /// Taken away here; Windows' list follows a moment later.
     gone: HashSet<u32>,
@@ -409,8 +436,9 @@ impl Center {
         Self {
             float: Float::new(gpu, window, hwnd),
             tx,
-            asked: false,
+            asked: (false, false),
             calendar: true,
+            only: false,
             notes: None,
             gone: HashSet::new(),
             unfolded: HashSet::new(),
@@ -433,10 +461,24 @@ impl Center {
         }
     }
     pub fn toggle(&mut self, gpu: &Gpu, sh: &Shared) {
-        // The press that closed it must not open it again.
-        if self.float.open || self.closed.is_some_and(|t| t.elapsed().as_millis() < 250) {
-            return self.close();
+        self.turn(gpu, sh, false);
+    }
+    #[cfg(feature = "offscreen")]
+    pub fn only_days(&self) -> bool {
+        self.only
+    }
+    /// The same for the calendar alone.
+    pub fn toggle_calendar(&mut self, gpu: &Gpu, sh: &Shared) {
+        self.turn(gpu, sh, true);
+    }
+    fn turn(&mut self, gpu: &Gpu, sh: &Shared, only: bool) {
+        // The press that closed it must not open it again, but one may take the other's place.
+        let was = self.float.open || self.closed.is_some_and(|t| t.elapsed().as_millis() < 250);
+        self.close();
+        if was && self.only == only {
+            return;
         }
+        self.only = only;
         let at = corner(&mut self.float, sh);
         self.most = (win::screen().bottom - at.1) as f32 / self.float.scale - 10.0;
         (self.month, self.monday, self.scroll, self.buttons, self.notes) = (
@@ -452,7 +494,7 @@ impl Center {
         self.leaving.clear();
         self.done = false;
         self.unfolded.clear();
-        let _ = self.tx.send(Cmd::Watch(true));
+        let _ = self.tx.send(Cmd::Watch(!only));
         self.float.show_many(gpu, sh, at, vec2(WIDE, self.most));
         self.draw(gpu);
         self.through = true;
@@ -460,11 +502,15 @@ impl Center {
         self.float.appear();
     }
     /// Switches our popups on or off, and Windows' the other way.
-    pub fn popups(&mut self, on: bool) {
-        if self.asked != on {
-            self.asked = on;
-            let _ = self.tx.send(Cmd::Popups(on));
+    /// Whether ours show, and whether Windows' own are gone altogether.
+    pub fn popups(&mut self, show: bool, hide: bool) {
+        if self.asked != (show, hide) {
+            self.asked = (show, hide);
+            let _ = self.tx.send(Cmd::Popups(show, hide));
         }
+    }
+    pub fn mark(&mut self) {
+        self.float.dirty = true;
     }
     /// The next click is on another monitor, so it isn't the one that closed it.
     pub fn elsewhere(&mut self) {
@@ -516,6 +562,9 @@ impl Center {
         self.hits.iter().rev().find(|h| h.0.contains(at)).map(|h| h.1.clone())
     }
     fn list(&self) -> Vec<Note> {
+        if self.only {
+            return vec![];
+        }
         self.notes
             .iter()
             .flatten()
@@ -589,7 +638,7 @@ impl Center {
             win::set_chrome(self.float.hwnd, through);
         }
         let down = win::mouse_down();
-        if (down && !self.buttons && self.through) || win::escape_down() || sh.snap.fullscreen {
+        if (down && !self.buttons && self.through) || win::escape_down() || sh.full() {
             self.close();
             return false;
         }
@@ -618,6 +667,9 @@ impl Center {
 
     /// Everything there is to show, from the top, without the button.
     fn cards(&self) -> Vec<(u32, Card)> {
+        if self.only {
+            return vec![(DAYS, Card::Days(page(self.month, self.monday)))];
+        }
         let list = self.list();
         let mut out = vec![(TITLE, Card::Title)];
         match &self.notes {
@@ -756,7 +808,9 @@ impl Center {
         let button = self.float.pane_of(ALL).filter(|_| clear);
         let live = cards.len();
         for (id, card, from, size) in &self.leaving {
-            let Some(pane) = self.float.leaving(*id) else { continue };
+            let Some(pane) = self.float.leaving(*id) else {
+                continue;
+            };
             place.push((cards.len(), pane, Rect::from_min_size(pane.min + *from, *size)));
             cards.push((*id, card.clone()));
         }
@@ -782,26 +836,22 @@ impl Center {
                 match &cards[*i].1 {
                     // Just text on whatever is behind it, so a soft shadow keeps it readable.
                     Card::Title => {
-                        for (off, c) in [
-                            (
-                                1.0,
-                                if ink == Color32::WHITE {
-                                    Color32::BLACK
-                                } else {
-                                    Color32::WHITE
-                                }
-                                .gamma_multiply(0.35 * fade),
-                            ),
-                            (0.0, pale(1.0)),
-                        ] {
+                        let at = pos2(b.left() + 6.0, b.center().y);
+                        let shade = if ink == Color32::WHITE {
+                            Color32::BLACK
+                        } else {
+                            Color32::WHITE
+                        };
+                        for (off, much) in soft() {
                             p.text(
-                                pos2(b.left() + 6.0, b.center().y + off),
+                                at + off,
                                 Align2::LEFT_CENTER,
-                                "Notification Center",
+                                NAME,
                                 gpu::bold(14.0),
-                                c,
+                                shade.gamma_multiply(much * fade),
                             );
                         }
+                        p.text(at, Align2::LEFT_CENTER, NAME, gpu::bold(14.0), pale(1.0));
                     }
                     Card::Empty => {
                         p.text(
@@ -844,7 +894,15 @@ impl Center {
                                 pos2(right - g.size().x - 18.0, b.center().y - 11.0),
                                 pos2(right, b.center().y + 11.0),
                             );
-                            p.rect_filled(c, 11.0, pale(if hover.as_ref() == Some(&w) { 0.22 } else { 0.1 }));
+                            p.rect_filled(
+                                c,
+                                11.0,
+                                pale(if hover.as_ref() == Some(&w) {
+                                    0.1 + crate::skin::marks().pointed
+                                } else {
+                                    0.1
+                                }),
+                            );
                             p.galley(c.center() - g.size() / 2.0, g, ink);
                             hit(&mut hits, c, w);
                             right = c.left() - 6.0;
@@ -859,7 +917,11 @@ impl Center {
                         let cross = What::Clear(ids.clone());
                         let on = *i < live && (hover.as_ref() == Some(&what) || hover.as_ref() == Some(&cross));
                         if on {
-                            p.rect_filled(*pane, round.min(pane.height() / 2.0), pale(0.07));
+                            p.rect_filled(
+                                *pane,
+                                round.min(pane.height() / 2.0),
+                                pale(crate::skin::marks().pointed),
+                            );
                         }
                         hit(&mut hits, b, what);
                         let pic = Rect::from_center_size(pos2(b.left() + 32.0, b.center().y), vec2(36.0, 36.0));
@@ -900,7 +962,7 @@ impl Center {
                             t += h + 2.0;
                         }
                         if on && b.top() >= pane.top() - 1.0 {
-                            crosses.push((b.right_top() + vec2(-4.0, 4.0), cross));
+                            crosses.push((b.left_top() + vec2(4.0, 4.0), cross));
                         }
                     }
                     Card::Days(days) => {
@@ -920,7 +982,7 @@ impl Center {
                         for (x, g, by) in [(b.right() - 48.0, "\u{E76B}", -1), (b.right() - 20.0, "\u{E76C}", 1)] {
                             let c = Rect::from_center_size(pos2(x, y + 22.0), vec2(26.0, 26.0));
                             if hover == Some(What::Month(by)) {
-                                p.rect_filled(c, 8.0, pale(0.18));
+                                p.rect_filled(c, 8.0, pale(crate::skin::marks().pointed));
                             }
                             p.text(c.center(), Align2::CENTER_CENTER, g, gpu::icons(11.0), pale(0.9));
                             hit(&mut hits, c, What::Month(by));
@@ -941,7 +1003,7 @@ impl Center {
                             }
                             let today = *d == now.date_naive();
                             if today {
-                                p.circle_filled(c, 14.0, BLUE.gamma_multiply(fade));
+                                p.circle_filled(c, 14.0, crate::accent::deep().gamma_multiply(fade));
                             }
                             p.text(
                                 c,
@@ -960,7 +1022,7 @@ impl Center {
             }
             if let Some(b) = button {
                 if hover == Some(What::ClearAll) {
-                    all.rect_filled(b, b.height() / 2.0, pale(0.14));
+                    all.rect_filled(b, b.height() / 2.0, pale(crate::skin::marks().pointed));
                 }
                 all.text(b.center(), Align2::CENTER_CENTER, CLEAR, gpu::bold(LETTERS), pale(1.0));
                 hits.push((b, What::ClearAll));
@@ -1044,6 +1106,10 @@ pub fn lines(e: &winit::event::MouseScrollDelta) -> f32 {
 impl Center {
     pub fn fill(&mut self, sh: &Shared, v: Vec<Note>) {
         self.update(sh, Some(v));
+    }
+    /// Where the title is, before anything is scrolled.
+    pub fn title() -> Rect {
+        Rect::from_min_size(pos2(MARGIN, MARGIN), vec2(WIDE, 30.0))
     }
     /// Clears the first one, or all.
     pub fn clear(&mut self, all: bool) -> usize {

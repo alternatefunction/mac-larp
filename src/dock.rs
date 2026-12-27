@@ -1,3 +1,4 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! The dock: layout, magnification, input and drawing.
 use crate::clear::BLEED;
 use crate::config::{Backdrop, Config, DockCfg, Hide, Pin, Surface};
@@ -29,13 +30,41 @@ pub struct Shared {
     pub links: std::sync::mpsc::Sender<crate::links::Ask>,
     pub wallpaper: Option<Arc<image::RgbaImage>>,
     pub tray: Vec<crate::tray::Icon>,
+    pub badges: Vec<Badge>,
+    pub song: Option<Song>,
+    /// The Windows key has brought out the menu bar and the dock, and they stay until it is pressed again.
+    pub pinned: bool,
+    /// When it was, so that they can slide away over a full-screen app too.
+    pub leaves: Option<std::time::Instant>,
+    /// An app fills a screen, and nothing may disturb it.
+    pub quiet: bool,
+}
+/// What the menu bar says is playing.
+#[derive(Clone, PartialEq)]
+pub struct Song {
+    pub text: String,
+    pub playing: bool,
+}
+/// What a program shows on its button in the taskbar, such as the number of unread messages.
+pub struct Badge {
+    pub window: isize,
+    pub app: String,
+    pub art: Arc<egui::ColorImage>,
 }
 impl Shared {
+    /// A full-screen app has the screen for itself.
+    pub fn full(&self) -> bool {
+        self.snap.fullscreen && !self.pinned && self.leaves.is_none()
+    }
     /// What the live picture behind glass at this place (left, top, width, height) has to show.
     pub fn behind(&self, skin: &Skin, r: (i32, i32, i32, i32)) -> Live {
         if !skin.sees() || self.cfg.glass.backdrop != Backdrop::Live {
             return Live::Off;
         }
+        self.seen(r)
+    }
+    /// The same whatever it is made of.
+    pub fn seen(&self, r: (i32, i32, i32, i32)) -> Live {
         let a = (r.0, r.1, r.0 + r.2, r.1 + r.3);
         let w = self.through(a);
         if w.is_empty() {
@@ -115,6 +144,29 @@ fn landing(t: f32) -> f32 {
     (t / HOP).ceil().max(2.0) * HOP
 }
 
+/// Over an app that has the whole screen, the bar and the dock come out once there is a picture of it. A copy of the
+/// screen wouldn't do: Windows may still have the desktop in it, with the bar and the dock as they were there.
+#[derive(Default)]
+pub struct Waits {
+    since: Option<Instant>,
+    came: bool,
+}
+impl Waits {
+    /// Whether to stay away for now. `out` is that it is all gone and is to come out over such an app.
+    pub fn hold(&mut self, out: bool) -> bool {
+        if !out {
+            *self = Self::default();
+            return false;
+        }
+        let since = *self.since.get_or_insert_with(Instant::now);
+        !self.came && since.elapsed().as_millis() < 250
+    }
+    /// The picture is there.
+    pub fn came(&mut self) {
+        self.came |= self.since.is_some();
+    }
+}
+
 struct Drag {
     id: String,
     from: (f32, f32),
@@ -132,11 +184,13 @@ pub struct Dock {
     bar: GlassId,
     tip: Option<(GlassId, String)>,
     textures: HashMap<(String, usize), TextureHandle>,
+    /// The pictures of the badges that are up.
+    badges: Vec<(Arc<egui::ColorImage>, bool, egui::TextureHandle)>,
     /// Shapes of the glass under clear icons that have a background.
     shapes: HashMap<(String, usize), Option<wgpu::BindGroup>>,
     items: Vec<Item>,
     /// Window rectangle on screen, px.
-    rect: (i32, i32, i32, i32),
+    pub rect: (i32, i32, i32, i32),
     scale: f32,
     reserved: bool,
     /// How much of the screen it keeps free, px.
@@ -148,6 +202,7 @@ pub struct Dock {
     hidden: f32,
     /// Windows were behind it the last time it looked.
     windowed: bool,
+    waits: Waits,
     plain: worker::Plain,
     /// The glass has a live picture, which the still wallpaper never replaces.
     lively: bool,
@@ -249,6 +304,7 @@ impl Dock {
             bar,
             tip: None,
             textures: HashMap::new(),
+            badges: vec![],
             shapes: HashMap::new(),
             items: vec![],
             rect: (0, 0, 1, 1),
@@ -259,6 +315,7 @@ impl Dock {
             mag: 0.0,
             hidden: 0.0,
             windowed: false,
+            waits: Default::default(),
             plain: Default::default(),
             lively: false,
             mouse: (0.0, 0.0),
@@ -299,10 +356,14 @@ impl Dock {
         self.scale = win::scale(&self.window) as f32;
         let s = win::screen();
         let d = &self.fit(&sh.cfg.dock, s.right - s.left);
-        let on = d.enabled && !sh.snap.fullscreen;
+        let on = d.enabled && !sh.full();
+        if d.enabled {
+            // The badges come from there.
+            sh.worker.tray();
+        }
         let bottom = if d.enabled && d.hide == Hide::Never {
             self.thick = self.thickness(d);
-            win::reserve(self.hwnd, false, self.thick, &mut self.reserved).bottom
+            win::reserve(self.hwnd, win::Edge::Bottom, self.thick, &mut self.reserved).bottom
         } else {
             win::unreserve(self.hwnd, &mut self.reserved);
             win::floor()
@@ -328,11 +389,19 @@ impl Dock {
         self.style(sh);
         if on != self.visible {
             self.visible = on;
+            // Over a full-screen app it slides in.
+            if on && sh.pinned {
+                self.hidden = 1.0;
+            }
             win::set_visible(self.hwnd, on);
         }
         self.dirty = true;
     }
 
+    /// It is there, but nobody sees it.
+    pub fn unseen(&self, sh: &Shared) -> bool {
+        sh.cfg.dock.enabled && (!self.visible || self.hidden > 0.5)
+    }
     pub fn style(&mut self, sh: &Shared) {
         let (g, skin) = (&sh.cfg.glass, Skin::dock(&sh.cfg, sh.dark()));
         self.scene.appearance.dark = skin.dark;
@@ -364,7 +433,9 @@ impl Dock {
         self.dirty = true;
     }
     pub fn live(&mut self, gpu: &Gpu, sh: &Shared, px: Option<&[u8]>, rect: (i32, i32, i32, i32)) {
-        if rect != self.rect || sh.cfg.glass.backdrop != Backdrop::Live {
+        let (r, x) = (self.rect, rect.0 - self.rect.0);
+        let mine = (rect.1, rect.3) == (r.1, r.3) && x >= 0 && x + rect.2 <= r.2;
+        if !mine || sh.cfg.glass.backdrop != Backdrop::Live {
             return;
         }
         if !self.windowed {
@@ -373,7 +444,8 @@ impl Dock {
         self.lively = px.is_some();
         match px {
             Some(px) => {
-                self.surface.set_backdrop(gpu, px);
+                self.surface.set_part(gpu, px, x as u32, rect.2 as u32);
+                self.waits.came();
                 self.dirty = true;
             }
             None => self.backdrop(gpu, sh),
@@ -696,15 +768,25 @@ impl Dock {
             && !menu_open
             && !hopping
             && !self.peeking;
-        busy |= ease(&mut self.hidden, hide as u8 as f32, SLIDE * d.hide_speed);
+        let hide = !sh.pinned && (hide || sh.snap.fullscreen);
         let (skin, tip_skin) = (Skin::dock(&sh.cfg, sh.dark()), Skin::menus(&sh.cfg, sh.dark()));
+        let needs = sh.cfg.glass.backdrop == Backdrop::Live && skin.sees();
+        let waits = self.waits.hold(gone && !hide && sh.snap.fullscreen && needs);
+        busy |= waits || ease(&mut self.hidden, hide as u8 as f32, SLIDE * d.hide_speed);
         if sh.cfg.glass.backdrop == Backdrop::Live && skin.sees() {
             // The glass bends a little of what is beside it too.
             let (a, m) = (self.area(&d), (12.0 * self.scale) as i32);
             let now = sh.through((a.0 - m, a.1 - m, a.2 + m, a.3));
+            // It grows under the pointer; otherwise there is no need for what is far beside it.
+            let seen = if d.magnify {
+                self.rect
+            } else {
+                around(self.rect, (a.0, a.2), (150.0 * self.scale) as i32)
+            };
             // Coming out over a window: until its live picture is there, the screen still shows it.
             if gone
                 && self.hidden < 1.0
+                && !sh.snap.fullscreen
                 && !now.is_empty()
                 && let Some(px) = win::grab(self.rect.0, self.rect.1, self.rect.2, self.rect.3)
             {
@@ -713,9 +795,10 @@ impl Dock {
             // Nothing is behind it any more: without a fresh picture, the window that just left
             // would show in the glass for a moment, most of all while the dock slides back out.
             if self.hidden < 1.0 && now.is_empty() && (gone || self.windowed) {
-                match self.plain.get(self.rect) {
+                match self.plain.get(seen) {
                     Some(px) => {
-                        self.surface.set_backdrop(gpu, px);
+                        self.surface
+                            .set_part(gpu, px, (seen.0 - self.rect.0) as u32, seen.2 as u32);
                         self.dirty = true;
                     }
                     None if self.lively => {}
@@ -726,12 +809,12 @@ impl Dock {
             if self.windowed {
                 self.plain.covered();
             }
-            let want = if self.hidden >= 1.0 {
+            let want = if self.hidden >= 1.0 && !waits {
                 Live::Off
             } else if now.is_empty() {
-                Live::Wallpaper(self.rect)
+                Live::Wallpaper(seen)
             } else {
-                Live::Windows(self.rect, now)
+                Live::Windows(seen, now)
             };
             sh.worker.watch(self.place, want);
         } else {
@@ -1001,6 +1084,32 @@ impl Dock {
             .find(|w| w.hwnd == sh.snap.foreground)
             .map(|w| w.app.as_str());
         let away = self.away(sh);
+        self.badges
+            .retain(|b| sh.badges.iter().any(|n| Arc::ptr_eq(&n.art, &b.0)));
+        let mut badges = vec![];
+        for (i, item) in self.items.iter().enumerate() {
+            let Some(b) = sh.badges.iter().rev().find(|b| b.app == item.key()) else {
+                continue;
+            };
+            let t = match self.badges.iter().find(|t| Arc::ptr_eq(&t.0, &b.art) && t.1 == clear) {
+                Some(t) => t.2.id(),
+                None => {
+                    let t = self.ctx.load_texture(
+                        "badge",
+                        if clear {
+                            Arc::new(plain_badge(&b.art))
+                        } else {
+                            b.art.clone()
+                        },
+                        egui::TextureOptions::LINEAR,
+                    );
+                    let id = t.id();
+                    self.badges.push((b.art.clone(), clear, t));
+                    id
+                }
+            };
+            badges.push((i, t));
+        }
         let ink = if skin.dark {
             Color32::WHITE
         } else {
@@ -1044,6 +1153,19 @@ impl Dock {
                     None => {
                         p.rect_filled(r.shrink(sw * 0.03), sw * 0.23, ink.gamma_multiply(0.18));
                     }
+                }
+                if let Some((_, t)) = badges.iter().find(|b| b.0 == *i) {
+                    // On the corner, as large as one can read.
+                    let size = (r.width() * 0.4).max(16.0);
+                    p.image(
+                        *t,
+                        egui::Rect::from_center_size(
+                            r.right_top() + vec2(-r.width() * 0.1, r.width() * 0.1),
+                            vec2(size, size),
+                        ),
+                        egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                        if clear { d.colour() } else { Color32::WHITE },
+                    );
                 }
                 if dragging && away {
                     p.text(
@@ -1113,6 +1235,38 @@ impl Dock {
     }
 }
 
+/// A badge for icons in one colour: what is coloured in it is solid, and the white around it or the number in it lets
+/// the icon through. Without any colour it goes by how bright it is.
+fn plain_badge(i: &egui::ColorImage) -> egui::ColorImage {
+    let seen = |p: &&Color32| p.a() > 40;
+    let of = |p: &Color32| {
+        let (hi, lo) = (p.r().max(p.g()).max(p.b()) as f32, p.r().min(p.g()).min(p.b()) as f32);
+        ((hi - lo) / hi.max(1.0), hi / p.a().max(1) as f32)
+    };
+    let (all, coloured) = i
+        .pixels()
+        .iter()
+        .filter(seen)
+        .fold((0, 0), |(n, c), p| (n + 1, c + (of(p).0 > 0.4) as usize));
+    let colour = coloured * 10 > all;
+    let mut out = i.clone();
+    for p in out.pixels_mut() {
+        let (full, bright) = of(p);
+        let k = if colour { (full / 0.5).min(1.0) } else { bright.min(1.0) };
+        *p = Color32::from_white_alpha((p.a() as f32 * (0.15 + 0.85 * k)).round() as u8);
+    }
+    out
+}
+
+/// The part of the dock's window that its glass can show: from side to side of the dock and `more` beyond, in
+/// large steps, so it stays the same while the dock changes a little.
+fn around(all: (i32, i32, i32, i32), (left, right): (i32, i32), more: i32) -> (i32, i32, i32, i32) {
+    const STEP: i32 = 64;
+    let l = ((left - more - all.0).max(0) / STEP * STEP).min(all.2);
+    let r = ((right + more - all.0 + STEP - 1) / STEP * STEP).clamp(l, all.2);
+    (all.0 + l, all.1, r - l, all.3)
+}
+
 /// Spring used for menus and other small surfaces.
 pub const POP: Spring = Spring::new(0.25, 0.0);
 
@@ -1151,7 +1305,34 @@ impl Dock {
 
 #[cfg(test)]
 mod tests {
-    use super::{HOP, landing, layout, shifts};
+    use super::{HOP, around, landing, layout, plain_badge, shifts};
+    use egui::Color32;
+    #[test]
+    fn a_badge_becomes_one_colour() {
+        let of = |c: &[Color32]| {
+            let i = egui::ColorImage::new([c.len(), 1], c.to_vec());
+            plain_badge(&i).pixels().to_vec()
+        };
+        // A red dot with a white ring, and nothing around it.
+        let v = of(&[Color32::from_rgb(240, 40, 50), Color32::WHITE, Color32::TRANSPARENT]);
+        assert!(v[0].a() > 240 && (20..90).contains(&v[1].a()) && v[2].a() == 0, "{v:?}");
+        assert!(v.iter().all(|p| p.r() == p.g() && p.g() == p.b()));
+        // Black and white alone.
+        let v = of(&[Color32::WHITE, Color32::BLACK]);
+        assert!(v[0].a() == 255 && v[1].a() < 60, "{v:?}");
+    }
+    #[test]
+    fn only_what_the_glass_can_show_is_looked_at() {
+        let all = (1920, 958, 1920, 122);
+        let r = around(all, (2600, 3160), 150);
+        assert!(
+            r.0 <= 2450 && r.0 + r.2 >= 3310 && r.2 < 1100 && (r.1, r.3) == (958, 122),
+            "{r:?}"
+        );
+        assert_eq!(r, around(all, (2598, 3162), 150), "a little wider");
+        assert_eq!(around(all, (1930, 3830), 150), all);
+        assert_eq!(around(all, (1000, 5000), 150), all);
+    }
     #[test]
     fn icons_slide_from_where_they_were() {
         let v = |s: &[(&str, f32)]| s.iter().map(|x| (x.0.to_string(), x.1)).collect::<Vec<_>>();

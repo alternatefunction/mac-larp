@@ -1,3 +1,4 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! The Wi-Fi and Bluetooth lists inside the Control Center.
 use crate::glyph;
 use crate::gpu;
@@ -5,8 +6,8 @@ use crate::links::{Ask, Kind, Links, Lock, Net, Note, fits};
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, pos2, vec2};
 use std::collections::HashMap;
 
-const HEAD: f32 = 52.0;
-const FOOT: f32 = 38.0;
+pub const HEAD: f32 = 52.0;
+pub const FOOT: f32 = 38.0;
 const ROW: f32 = 42.0;
 
 #[derive(Clone, PartialEq, Debug)]
@@ -61,6 +62,42 @@ pub struct List {
 pub fn ease(v: f32, to: f32, dt: f32) -> f32 {
     let v = v + (to - v) * (1.0 - (-14.0 * dt.max(0.0)).exp());
     if (to - v).abs() < 0.3 { to } else { v }
+}
+
+/// The way to Windows' own settings at the bottom of a page.
+pub fn foot(card: Rect) -> Rect {
+    Rect::from_min_max(
+        pos2(card.left() + 8.0, card.bottom() - FOOT + 2.0),
+        card.max - vec2(8.0, 6.0),
+    )
+}
+/// The title of a page and what is at its bottom.
+pub fn frame(p: &Painter, card: Rect, title: &str, below: &str, hot: bool, ink: Color32) {
+    p.text(
+        pos2(card.left() + 18.0, card.top() + 27.0),
+        Align2::LEFT_CENTER,
+        title,
+        gpu::bold(14.0),
+        ink,
+    );
+    let foot = foot(card);
+    p.line_segment(
+        [
+            pos2(card.left() + 16.0, foot.top() - 2.0),
+            pos2(card.right() - 16.0, foot.top() - 2.0),
+        ],
+        (1.0, ink.gamma_multiply(0.12)),
+    );
+    if hot {
+        p.rect_filled(foot, 9.0, ink.gamma_multiply(0.1));
+    }
+    p.text(
+        pos2(card.left() + 18.0, foot.center().y),
+        Align2::LEFT_CENTER,
+        below,
+        gpu::font(12.5),
+        ink,
+    );
 }
 
 impl List {
@@ -195,12 +232,6 @@ impl List {
     fn switch(card: Rect) -> Rect {
         Rect::from_min_size(pos2(card.right() - 16.0 - 40.0, card.top() + 15.0), vec2(40.0, 24.0))
     }
-    fn foot(card: Rect) -> Rect {
-        Rect::from_min_max(
-            pos2(card.left() + 8.0, card.bottom() - FOOT + 2.0),
-            card.max - vec2(8.0, 6.0),
-        )
-    }
     fn view(card: Rect) -> Rect {
         Rect::from_min_max(
             pos2(card.left(), card.top() + HEAD),
@@ -265,7 +296,7 @@ impl List {
         if on.is_some() && Self::switch(card).expand(4.0).contains(p) {
             return Some(Spot::Switch);
         }
-        if Self::foot(card).contains(p) {
+        if foot(card).contains(p) {
             return Some(Spot::Settings);
         }
         if !Self::view(card).contains(p) {
@@ -409,13 +440,12 @@ impl List {
 
     pub fn draw(&self, p: &Painter, card: Rect, on: Option<bool>, (ink, accent): (Color32, Color32), fade: f32) {
         let (faint, white) = (ink.gamma_multiply(0.62), Color32::WHITE.gamma_multiply(fade));
-        p.text(
-            pos2(card.left() + 18.0, card.top() + 27.0),
-            Align2::LEFT_CENTER,
-            if self.kind == Kind::Wifi { "Wi-Fi" } else { "Bluetooth" },
-            gpu::bold(14.0),
-            ink,
-        );
+        let (title, below) = if self.kind == Kind::Wifi {
+            ("Wi-Fi", "Wi-Fi Settings")
+        } else {
+            ("Bluetooth", "Bluetooth Settings")
+        };
+        frame(p, card, title, below, self.over == Some(Spot::Settings), ink);
         if let Some(on) = on {
             let r = Self::switch(card);
             p.rect_filled(
@@ -433,29 +463,6 @@ impl List {
                 white,
             );
         }
-        let foot = Self::foot(card);
-        p.line_segment(
-            [
-                pos2(card.left() + 16.0, foot.top() - 2.0),
-                pos2(card.right() - 16.0, foot.top() - 2.0),
-            ],
-            (1.0, ink.gamma_multiply(0.12)),
-        );
-        if self.over == Some(Spot::Settings) {
-            p.rect_filled(foot, 9.0, ink.gamma_multiply(0.1));
-        }
-        p.text(
-            pos2(card.left() + 18.0, foot.center().y),
-            Align2::LEFT_CENTER,
-            if self.kind == Kind::Wifi {
-                "Wi-Fi Settings"
-            } else {
-                "Bluetooth Settings"
-            },
-            gpu::font(12.5),
-            ink,
-        );
-
         let view = Self::view(card);
         let p = &p.with_clip_rect(view);
         for (l, r) in self.places(card, on) {
@@ -496,7 +503,11 @@ impl List {
                 ),
                 Line::Net(i) | Line::Device(i) => {
                     if self.over == Some(Spot::Row(i)) {
-                        p.rect_filled(r.shrink2(vec2(8.0, 1.0)), 9.0, ink.gamma_multiply(0.1));
+                        p.rect_filled(
+                            r.shrink2(vec2(8.0, 1.0)),
+                            9.0,
+                            ink.gamma_multiply(crate::skin::marks().pointed),
+                        );
                     }
                     let (key, name, live, state) = if self.kind == Kind::Wifi {
                         let n = &self.links.nets[i];
@@ -610,7 +621,7 @@ impl List {
                                 accent.gamma_multiply(fade)
                             } else {
                                 ink.gamma_multiply(if ready && self.over == Some(Spot::Button(n)) {
-                                    0.24
+                                    0.14 + crate::skin::marks().pointed
                                 } else {
                                     0.14
                                 })

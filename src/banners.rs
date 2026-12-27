@@ -1,3 +1,4 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! Windows' own notification popups: turned off app by app, and put back the way they were.
 //! The notifications themselves still reach Windows' list, which is where ours come from.
 use serde::{Deserialize, Serialize};

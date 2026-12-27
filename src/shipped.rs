@@ -1,3 +1,4 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! Menus of apps built on a browser. They hide theirs on Windows, but the shortcuts are listed in the program they ship with.
 use crate::menu::{Act, Entry};
 use std::path::Path;

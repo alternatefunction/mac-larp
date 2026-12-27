@@ -1,3 +1,4 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! The Windows key and Alt + Tab, caught before Windows sees them, for our own Start menu and window switcher.
 use crate::win;
 use crate::worker::Event;
@@ -34,7 +35,12 @@ enum Out {
     Start,
     /// Ctrl + Esc, the other way to Windows' Start menu.
     CtrlEsc,
+    /// Win + N, Windows' notifications.
+    Notes,
+    /// Win + S or Win + Q, Windows' search.
+    Search,
     Switch(Switch),
+    Volume(crate::level::Key),
 }
 
 /// What is held down besides the key itself, and which parts are in use.
@@ -48,6 +54,11 @@ struct With {
     again: bool,
     start: bool,
     switch: bool,
+    notes: bool,
+    volume: bool,
+    search: bool,
+    /// Windows are offered for a free place.
+    choose: bool,
 }
 
 #[derive(Default)]
@@ -55,6 +66,8 @@ struct Keys {
     /// The Windows key is down, and whether it still is alone.
     alone: Option<bool>,
     switching: bool,
+    /// Windows' own switcher is up too, unseen, because the first Tab went past us. It must not switch as well.
+    theirs: bool,
     /// Keys whose press Windows never saw, so it must not see them let go either.
     eaten: Vec<u16>,
 }
@@ -67,6 +80,11 @@ fn is_win(k: u16) -> bool {
 }
 
 impl Keys {
+    /// Windows' own switcher came up. Returns whether ours has to begin now.
+    fn theirs_came(&mut self) -> bool {
+        self.theirs = true;
+        !std::mem::replace(&mut self.switching, true)
+    }
     fn look(&mut self, k: u16, down: bool, w: With) -> Out {
         if !down && let Some(i) = self.eaten.iter().position(|e| *e == k) {
             self.eaten.swap_remove(i);
@@ -74,7 +92,7 @@ impl Keys {
         }
         // Alt may be let go where we can't see it, such as on the lock screen.
         if self.switching && !w.alt && !is_alt(k) {
-            self.switching = false;
+            (self.switching, self.theirs) = (false, false);
         }
         if is_win(k) {
             if !down {
@@ -93,6 +111,24 @@ impl Keys {
         if down && self.alone.is_some() && ![NOTHING, STAND_IN, BETWEEN].contains(&k) {
             self.alone = Some(false);
         }
+        let volume = match VIRTUAL_KEY(k) {
+            VK_VOLUME_UP => Some(crate::level::Key::Up),
+            VK_VOLUME_DOWN => Some(crate::level::Key::Down),
+            VK_VOLUME_MUTE => Some(crate::level::Key::Mute),
+            _ => None,
+        };
+        if let Some(v) = volume.filter(|_| down && w.volume) {
+            let held = self.eaten.contains(&k);
+            if !held {
+                self.eaten.push(k);
+            }
+            // Held down, the volume goes on, but silence doesn't come and go.
+            return if held && v == crate::level::Key::Mute {
+                Out::Swallow
+            } else {
+                Out::Volume(v)
+            };
+        }
         if is_alt(k) {
             return if !down && std::mem::take(&mut self.switching) {
                 Out::Switch(Switch::Go)
@@ -110,6 +146,37 @@ impl Keys {
             }
             self.eaten.push(k);
             return Out::CtrlEsc;
+        }
+        if k == VK_N.0 && w.notes && w.win && !(w.alt || w.ctrl || w.shift) {
+            if self.eaten.contains(&k) {
+                return Out::Swallow;
+            }
+            self.eaten.push(k);
+            return Out::Notes;
+        }
+        if [VK_S.0, VK_Q.0].contains(&k) && w.search && w.win && !(w.alt || w.ctrl || w.shift) {
+            if self.eaten.contains(&k) {
+                return Out::Swallow;
+            }
+            self.eaten.push(k);
+            return Out::Search;
+        }
+        if w.choose && !(self.switching || w.alt || w.ctrl || w.shift || w.win) {
+            let what = match VIRTUAL_KEY(k) {
+                VK_RIGHT => Some(Switch::Step(1)),
+                VK_LEFT => Some(Switch::Step(-1)),
+                VK_DOWN => Some(Switch::Row(1)),
+                VK_UP => Some(Switch::Row(-1)),
+                VK_RETURN => Some(Switch::Go),
+                VK_ESCAPE => Some(Switch::Cancel),
+                _ => None,
+            };
+            if let Some(s) = what {
+                if !self.eaten.contains(&k) {
+                    self.eaten.push(k);
+                }
+                return Out::Switch(s);
+            }
         }
         if !self.switching {
             // Ctrl + Alt + Tab and Win + Tab stay what they are in Windows.
@@ -168,6 +235,13 @@ impl Taps {
 
 static START: AtomicBool = AtomicBool::new(false);
 static SWITCH: AtomicBool = AtomicBool::new(false);
+static NOTES: AtomicBool = AtomicBool::new(false);
+static VOLUME: AtomicBool = AtomicBool::new(false);
+static CHOOSE: AtomicBool = AtomicBool::new(false);
+/// The arrows, Enter and Esc go to the windows that are offered for a free place.
+pub fn choosing(on: bool) {
+    CHOOSE.store(on, Relaxed);
+}
 static PROXY: OnceLock<EventLoopProxy<Event>> = OnceLock::new();
 /// A key no keyboard has. Win + this is a shortcut of ours, because a real shortcut may bring its window to the
 /// front; it also keeps Windows' Start menu closed.
@@ -189,8 +263,8 @@ fn tell(e: Event) {
     }
 }
 
+thread_local! { static KEYS: RefCell<Keys> = RefCell::default(); }
 unsafe extern "system" fn on_key(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
-    thread_local! { static KEYS: RefCell<Keys> = RefCell::default(); }
     unsafe {
         if code == HC_ACTION as i32 {
             let k = (*(l.0 as *const KBDLLHOOKSTRUCT)).vkCode as u16;
@@ -204,6 +278,10 @@ unsafe extern "system" fn on_key(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 again: on(VIRTUAL_KEY(k)),
                 start: START.load(Relaxed),
                 switch: SWITCH.load(Relaxed),
+                notes: NOTES.load(Relaxed),
+                volume: VOLUME.load(Relaxed),
+                search: win::replaces_search(),
+                choose: CHOOSE.load(Relaxed),
             };
             let down = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
             // Never borrowed while keys are sent: those come through here as well.
@@ -212,7 +290,12 @@ unsafe extern "system" fn on_key(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 (s.look(k, down, with), !before && s.switching)
             });
             match out {
-                Out::Pass => {}
+                Out::Pass => {
+                    // Whoever goes on typing doesn't want to choose.
+                    if with.choose && down && k != NOTHING && !is_win(k) && !with.win {
+                        tell(Event::Switch(Switch::Cancel));
+                    }
+                }
                 Out::Swallow => return LRESULT(1),
                 Out::Start => {
                     // Windows gets the release after a key in between, in exactly this order.
@@ -235,12 +318,37 @@ unsafe extern "system" fn on_key(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     tell(Event::Start);
                     return LRESULT(1);
                 }
+                Out::Notes => {
+                    // Windows never sees the N, so it must not take the Windows key for a tap.
+                    win::press(&[(BETWEEN, true), (BETWEEN, false)]);
+                    tell(Event::Center);
+                    return LRESULT(1);
+                }
+                Out::Search => {
+                    win::press(&[(BETWEEN, true), (BETWEEN, false)]);
+                    tell(Event::Search);
+                    return LRESULT(1);
+                }
+                Out::Volume(v) => {
+                    if crate::level::press(v) {
+                        return LRESULT(1);
+                    }
+                }
                 Out::Switch(s) => {
                     // Without a key in between, letting go of Alt would open the menu of the app in front.
                     if first {
                         win::press(&[(NOTHING, true), (NOTHING, false)]);
                     }
                     tell(Event::Switch(s));
+                    let ends = matches!(s, Switch::Go | Switch::Cancel);
+                    if ends && KEYS.with_borrow_mut(|k| std::mem::take(&mut k.theirs)) {
+                        // Theirs has to give up before it hears that Alt was let go.
+                        win::press(&[(VK_ESCAPE.0, true), (VK_ESCAPE.0, false)]);
+                        if is_alt(k) {
+                            win::press(&[(k, false)]);
+                            return LRESULT(1);
+                        }
+                    }
                     if !is_alt(k) {
                         return LRESULT(1);
                     }
@@ -254,10 +362,37 @@ unsafe extern "system" fn on_key(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
 /// Windows' Start menu still opens where we can't see the keys, such as over a program with administrator rights.
 /// It is closed at once, and ours takes its place.
 unsafe extern "system" fn on_front(_: HWINEVENTHOOK, event: u32, h: HWND, object: i32, _: i32, _: u32, _: u32) {
-    if object != 0 || !START.load(Relaxed) || win::class(h) != "Windows.UI.Core.CoreWindow" {
+    if object != 0 {
         return;
     }
-    if win::is_start(h) {
+    let class = win::class(h);
+    if event == EVENT_OBJECT_SHOW && win::is_uac(&class) {
+        win::show_uac(h.0 as isize);
+    }
+    crate::level::shown(h, &class);
+    // Where a program has the whole screen the first Tab may go past us, and Windows opens its own switcher.
+    if class == win::SWITCHER && SWITCH.load(Relaxed) {
+        let on = |k: VIRTUAL_KEY| unsafe { GetAsyncKeyState(k.0 as i32) } < 0;
+        if on(VK_MENU) && !on(VK_CONTROL) {
+            win::hide_switcher(h.0 as isize, true);
+            if KEYS.with_borrow_mut(Keys::theirs_came) {
+                crate::config::detail(|| "Windows' own Alt + Tab came up and was hidden".into());
+                tell(Event::Switch(Switch::Step(if on(VK_SHIFT) { -1 } else { 1 })));
+            }
+        } else if win::is_shown(h.0 as isize) {
+            // Win + Tab stays what it is.
+            win::hide_switcher(h.0 as isize, false);
+        }
+        return;
+    }
+    if class != "Windows.UI.Core.CoreWindow" {
+        return;
+    }
+    if win::notices_hidden() {
+        win::hide_notices(true);
+    }
+    win::hide_search();
+    if START.load(Relaxed) && win::is_start(h) {
         // Hidden, it can't be seen even while Windows takes it for open.
         win::hide_start(true);
         if event != EVENT_OBJECT_SHOW {
@@ -266,14 +401,19 @@ unsafe extern "system" fn on_front(_: HWINEVENTHOOK, event: u32, h: HWND, object
     }
 }
 
-/// Which of the two are ours from now on. The first call that wants any starts listening.
-pub fn set(proxy: &EventLoopProxy<Event>, start: bool, switch: bool) {
+/// Which of them are ours from now on. The first call that wants any starts listening.
+pub fn set(proxy: &EventLoopProxy<Event>, start: bool, switch: bool, notes: bool, volume: bool) {
     if START.swap(start, Relaxed) != start && win::AWAY == 0 {
         win::hide_start(start);
     }
-    SWITCH.store(switch, Relaxed);
+    if SWITCH.swap(switch, Relaxed) && !switch {
+        win::give_switcher_back();
+    }
+    NOTES.store(notes, Relaxed);
+    VOLUME.store(volume, Relaxed);
+    crate::level::set(proxy, volume);
     // Test builds must not take the user's keys.
-    if win::AWAY != 0 || !(start || switch) || PROXY.get().is_some() {
+    if win::AWAY != 0 || !(start || switch || notes || volume) || PROXY.get().is_some() {
         return;
     }
     let _ = PROXY.set(proxy.clone());
@@ -327,8 +467,106 @@ mod tests {
         again: false,
         start: true,
         switch: true,
+        notes: true,
+        volume: true,
+        search: true,
+        choose: false,
     };
+    #[test]
+    fn arrows_choose_only_while_windows_are_offered() {
+        let (mut k, on) = (Keys::default(), With { choose: true, ..ON });
+        for (key, does) in [
+            (VK_RIGHT, Switch::Step(1)),
+            (VK_UP, Switch::Row(-1)),
+            (VK_RETURN, Switch::Go),
+            (VK_ESCAPE, Switch::Cancel),
+        ] {
+            assert_eq!(k.look(key.0, true, ON), Out::Pass);
+            assert_eq!(k.look(key.0, false, ON), Out::Pass);
+            assert_eq!(k.look(key.0, true, on), Out::Switch(does));
+            assert_eq!(k.look(key.0, false, on), Out::Swallow);
+            // Shortcuts and everything else still go to the program.
+            assert_eq!(k.look(key.0, true, With { win: true, ..on }), Out::Pass);
+        }
+        assert_eq!(k.look(VK_N.0, true, on), Out::Pass);
+        assert_eq!(
+            k.look(VK_TAB.0, true, With { alt: true, ..on }),
+            Out::Switch(Switch::Step(1))
+        );
+    }
     const ALT: With = With { alt: true, ..ON };
+    #[test]
+    fn windows_own_switcher_only_starts_ours() {
+        // The first Tab was never seen; from there on it is as if it had been.
+        let mut k = Keys::default();
+        assert!(k.theirs_came());
+        assert!(!k.theirs_came(), "once is enough");
+        assert_eq!(k.look(VK_TAB.0, true, ALT), Out::Switch(Switch::Step(1)));
+        assert_eq!(k.look(VK_TAB.0, false, ALT), Out::Swallow);
+        assert_eq!(k.look(VK_LMENU.0, false, ON), Out::Switch(Switch::Go));
+        assert!(std::mem::take(&mut k.theirs));
+        // What makes theirs give up isn't taken for ours.
+        assert_eq!(k.look(VK_ESCAPE.0, true, ALT), Out::Pass);
+        assert_eq!(k.look(VK_ESCAPE.0, false, ALT), Out::Pass);
+        assert_eq!(k.look(VK_LMENU.0, false, ON), Out::Pass);
+        // Alt was let go where nobody saw it.
+        k.theirs_came();
+        k.look(A, true, ON);
+        assert!(!k.switching && !k.theirs);
+    }
+    #[test]
+    fn volume_keys_are_ours_while_the_popup_is() {
+        use crate::level::Key;
+        let (mut k, up, mute) = (Keys::default(), VK_VOLUME_UP.0, VK_VOLUME_MUTE.0);
+        // Held down it goes on; Windows hears of neither the press nor the release.
+        assert_eq!(k.look(up, true, ON), Out::Volume(Key::Up));
+        assert_eq!(k.look(up, true, ON), Out::Volume(Key::Up));
+        assert_eq!(k.look(up, false, ON), Out::Swallow);
+        assert_eq!(k.look(mute, true, ON), Out::Volume(Key::Mute));
+        assert_eq!(k.look(mute, true, ON), Out::Swallow);
+        assert_eq!(k.look(mute, false, ON), Out::Swallow);
+        let off = With { volume: false, ..ON };
+        assert_eq!((k.look(up, true, off), k.look(up, false, off)), (Out::Pass, Out::Pass));
+    }
+
+    #[test]
+    fn windows_never_hears_of_its_own_search() {
+        let (win, mut k) = (VK_LWIN.0, Keys::default());
+        let held = With { win: true, ..ON };
+        k.look(win, true, ON);
+        // However often it is pressed while the Windows key stays down.
+        for key in [VK_S.0, VK_S.0, VK_Q.0, VK_S.0] {
+            assert_eq!(
+                (k.look(key, true, held), k.look(key, true, held)),
+                (Out::Search, Out::Swallow)
+            );
+            assert_eq!(k.look(key, false, held), Out::Swallow);
+        }
+        assert_eq!(k.look(win, false, ON), Out::Pass);
+        // Win + Shift + S takes a picture of the screen, and typing is typing.
+        for w in [ON, With { shift: true, ..held }, With { search: false, ..held }] {
+            assert_eq!(k.look(VK_S.0, true, w), Out::Pass);
+        }
+    }
+
+    #[test]
+    fn windows_and_n_opens_the_notification_center() {
+        let (win, n, mut k) = (VK_LWIN.0, VK_N.0, Keys::default());
+        let held = With { win: true, ..ON };
+        k.look(win, true, ON);
+        assert_eq!(
+            (k.look(n, true, held), k.look(n, true, held)),
+            (Out::Notes, Out::Swallow)
+        );
+        assert_eq!(
+            (k.look(n, false, held), k.look(win, false, ON)),
+            (Out::Swallow, Out::Pass)
+        );
+        // Typed, with more keys, or not wanted, it is left alone.
+        for w in [ON, With { shift: true, ..held }, With { notes: false, ..held }] {
+            assert_eq!(k.look(n, true, w), Out::Pass);
+        }
+    }
 
     #[test]
     fn only_the_windows_key_alone_opens_start() {

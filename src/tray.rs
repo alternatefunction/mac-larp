@@ -1,3 +1,4 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! Tray icons for the menu bar. Programs send their icons to a window of class "Shell_TrayWnd",
 //! which is the taskbar's. Ours has the same class and sits in front of it, so it hears of every
 //! icon; everything is passed on, and the taskbar works on as if we weren't there.
@@ -407,10 +408,17 @@ unsafe extern "system" fn proc(h: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRESULT
             }
             // Meant for the taskbar.
             _ if m == WM_COMMAND || (WM_USER..0xC000).contains(&m) => {
+                let mut r = 0usize;
                 if let Some(t) = win::taskbar() {
-                    let _ = PostMessageW(Some(t), m, a, b);
+                    // Who waits for an answer gets the taskbar's: whether notifications are welcome is asked this way,
+                    // and Discord sends none without a yes.
+                    if InSendMessageEx(None) & (ISMEX_SEND | ISMEX_REPLIED) == ISMEX_SEND {
+                        SendMessageTimeoutW(t, m, a, b, SMTO_ABORTIFHUNG, 2000, Some(&mut r));
+                    } else {
+                        let _ = PostMessageW(Some(t), m, a, b);
+                    }
                 }
-                LRESULT(0)
+                LRESULT(r as isize)
             }
             _ => DefWindowProcW(h, m, a, b),
         }
@@ -519,7 +527,9 @@ fn adopt(exe: &str, window: u32, number: u32, png: &[u8]) -> bool {
     let Some((message, version, tip)) = learned().lock().unwrap().get(&format!("{exe} {number}")).cloned() else {
         return false;
     };
-    let Some(art) = picture(png) else { return false };
+    let Some(art) = picture(png) else {
+        return false;
+    };
     ADOPT.lock().unwrap().push(Icon {
         window,
         number,
@@ -907,12 +917,79 @@ fn listen(send: Box<dyn Fn(Vec<Icon>)>, announce: bool) -> windows::core::Result
     }
 }
 
+/// Badges travel in this message: the window, and the picture or nothing.
+const BADGE: u32 = WM_USER + 0x4F;
+type Badges = Box<dyn Fn(isize, String, Option<Arc<ColorImage>>)>;
+thread_local! { static BADGES: RefCell<Option<Badges>> = const { RefCell::new(None) }; }
+
+/// Programs ask the taskbar's window for the one with the buttons, and send that their badges. Ours has one too.
+fn buttons(tray: HWND, send: Badges) -> windows::core::Result<()> {
+    unsafe {
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(on_button),
+            lpszClassName: w!("maclarp buttons"),
+            ..Default::default()
+        });
+        let h = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("maclarp buttons"),
+            None,
+            WS_CHILD,
+            0,
+            0,
+            0,
+            0,
+            Some(tray),
+            None,
+            None,
+            None,
+        )?;
+        BADGES.set(Some(send));
+        SetPropW(tray, w!("TaskbandHWND"), Some(HANDLE(h.0)))
+    }
+}
+/// Whether the taskbar can make sense of a message that comes from us. Some hold an address in the memory of the
+/// one they were sent to, which it can't read there.
+fn passes(m: u32, b: isize) -> bool {
+    static HOOK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    matches!(
+        m.wrapping_sub(WM_USER),
+        0x4F | 0x32 | 0x3C | 0x40 | 0x41 | 0x43 | 0x44 | 0x47 | 0x48
+    ) || (m == WM_USER + 0x55 && b == 0)
+        || m == *HOOK.get_or_init(|| unsafe { RegisterWindowMessageW(w!("SHELLHOOK")) })
+}
+unsafe extern "system" fn on_button(h: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRESULT {
+    unsafe {
+        if m == BADGE {
+            let window = a.0 as isize;
+            let art = draw(b.0 as u32);
+            BADGES.with_borrow(|f| {
+                if let Some(f) = f {
+                    f(window, win::program_of(window), art);
+                }
+            });
+        }
+        if passes(m, b.0) {
+            let mut r = 0usize;
+            if let Some(t) = win::taskbar() {
+                let to = HWND(GetPropW(t, w!("TaskbandHWND")).0);
+                if !to.is_invalid() {
+                    SendMessageTimeoutW(to, m, a, b, SMTO_ABORTIFHUNG, 2000, Some(&mut r));
+                }
+            }
+            return LRESULT(r as isize);
+        }
+        DefWindowProcW(h, m, a, b)
+    }
+}
+
 /// Runs for as long as the program does; the icons come as events. Starts only once.
 pub fn start(proxy: EventLoopProxy<Event>) {
     static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
+    let badges = proxy.clone();
     std::thread::spawn(move || {
         match listen(
             Box::new(move |v| {
@@ -921,6 +998,12 @@ pub fn start(proxy: EventLoopProxy<Event>) {
             true,
         ) {
             Ok(h) => {
+                let send = move |w, exe, art| {
+                    let _ = badges.send_event(Event::Badge(w, exe, art));
+                };
+                if let Err(e) = buttons(h, Box::new(send)) {
+                    crate::config::log(&format!("no badges: {e}"));
+                }
                 let h = h.0 as isize;
                 std::thread::spawn(move || compare(h));
             }
@@ -1363,6 +1446,51 @@ mod tests {
         assert_eq!((v.len(), v[0].guid), (1, Some([8; 16])));
     }
     /// For real: a program takes its icon away and puts it back, but only the taskbar hears the second half.
+    /// Asks and sends as other programs do. Nothing of it can be seen.
+    #[test]
+    #[ignore = "stands in for the taskbar for a moment"]
+    fn questions_are_answered_and_badges_arrive() {
+        use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+        use windows::Win32::UI::Shell::{ITaskbarList3, SHQueryUserNotificationState, TaskbarList};
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = listen(Box::new(|_| {}), false).unwrap();
+        buttons(
+            h,
+            Box::new(move |w, exe, art| tx.send((w, exe, art.is_some())).unwrap()),
+        )
+        .unwrap();
+        let ours = h.0 as isize;
+        let other = std::thread::spawn(move || unsafe {
+            win::com_init();
+            let list: ITaskbarList3 = CoCreateInstance(&TaskbarList, None, CLSCTX_ALL).unwrap();
+            list.HrInit().unwrap();
+            let icon = LoadIconW(None, IDI_WARNING).unwrap();
+            let h = win::hwnd(ours);
+            list.SetOverlayIcon(h, icon, w!("3 unread")).unwrap();
+            list.SetOverlayIcon(h, HICON::default(), None).unwrap();
+            SHQueryUserNotificationState().unwrap().0
+        });
+        let mut m = MSG::default();
+        while !other.is_finished() {
+            // A running mac larp wants that place too.
+            front(h);
+            unsafe {
+                while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&m);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let state = other.join().unwrap();
+        unsafe { DestroyWindow(h).unwrap() };
+        let got: Vec<_> = rx.try_iter().collect();
+        println!("state {state}, badges {got:?}");
+        assert!((1..=7).contains(&state), "no answer: {state}");
+        assert_eq!(
+            got.iter().map(|g| (g.0, g.2)).collect::<Vec<_>>(),
+            [(ours, true), (ours, false)]
+        );
+    }
     #[test]
     #[ignore]
     fn one_put_back_behind_our_back_stays() {

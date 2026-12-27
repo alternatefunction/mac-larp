@@ -1,3 +1,4 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! Menus of apps that draw their own (WPF, WinUI, Qt), read the way screen readers do. On a thread of its own, as an app may take its time to answer.
 use crate::menu::{Act, Entry};
 use crate::win;
@@ -25,10 +26,11 @@ pub enum Got {
 }
 enum Ask {
     Look(isize, bool),
-    Files(isize, String),
+    Files(isize, String, bool),
     Grab(isize, usize),
     Press(isize, Vec<usize>),
     Pick(isize, String),
+    Read(isize, Vec<String>),
 }
 static TO: OnceLock<Sender<Ask>> = OnceLock::new();
 
@@ -37,18 +39,32 @@ pub fn start(proxy: EventLoopProxy<Event>) {
     let _ = TO.set(tx);
     std::thread::spawn(move || {
         let Some(ui) = open() else { return };
+        let mut sight = crate::sight::Sight::new();
         // Reading a program's files takes a second or two: once is enough.
         let mut files: std::collections::HashMap<String, Vec<(String, Option<Vec<Entry>>)>> = Default::default();
         while let Ok(a) = rx.recv() {
             match a {
                 Ask::Look(h, unknown) => {
                     let mut v = (look(&ui, h), false);
+                    // What tells nobody about its menus still shows them.
+                    if let Some(s) = &mut sight {
+                        if v.0.is_empty() {
+                            v.0 = s.look(h);
+                        } else {
+                            s.forget(h);
+                        }
+                    }
                     if v.0.is_empty() && unknown {
                         v = (controls(&ui, h), true);
                     }
                     let _ = proxy.send_event(Event::Menus(h, v));
                 }
-                Ask::Files(h, exe) => {
+                Ask::Files(h, exe, unknown) => {
+                    let v = sight.as_mut().map(|s| s.look(h)).unwrap_or_default();
+                    if !v.is_empty() || !unknown {
+                        let _ = proxy.send_event(Event::Menus(h, (v, false)));
+                        continue;
+                    }
                     let v = files
                         .entry(exe)
                         .or_insert_with_key(|e| crate::shipped::menus(e))
@@ -56,11 +72,20 @@ pub fn start(proxy: EventLoopProxy<Event>) {
                     let _ = proxy.send_event(Event::Menus(h, (v, true)));
                 }
                 Ask::Grab(h, i) => {
-                    let g = grab(&ui, h, i).unwrap_or(Got::Nothing);
+                    let g = match sight.as_mut().filter(|s| s.knows(h)) {
+                        Some(s) => s.read(h, i).map(Got::Own),
+                        None => grab(&ui, h, i),
+                    }
+                    .unwrap_or(Got::Nothing);
                     let _ = proxy.send_event(Event::Grabbed(h, i, g));
                 }
                 Ask::Pick(h, name) => {
                     pick(&ui, h, &name);
+                }
+                Ask::Read(h, path) => {
+                    if let Some(s) = &mut sight {
+                        s.choose(h, &path);
+                    }
                 }
                 Ask::Press(h, path) => {
                     press(&ui, h, &path);
@@ -78,9 +103,7 @@ fn ask(a: Ask) {
 pub fn wanted(h: isize, unknown: bool) {
     let class = win::class(win::hwnd(h));
     if class.starts_with("Chrome_WidgetWin") {
-        if unknown {
-            ask(Ask::Files(h, win::program_of(h)));
-        }
+        ask(Ask::Files(h, win::program_of(h), unknown));
     } else if !["Mozilla", "CabinetWClass", "Progman", "WorkerW"]
         .iter()
         .any(|c| class.starts_with(c))
@@ -97,6 +120,13 @@ pub fn choose_control(h: isize, name: String) {
         return println!("would pick {name}");
     }
     ask(Ask::Pick(h, name));
+}
+/// Chooses an entry of a menu that was read off the screen.
+pub fn choose_read(h: isize, path: Vec<String>) {
+    if win::AWAY != 0 {
+        return println!("would choose {path:?}");
+    }
+    ask(Ask::Read(h, path));
 }
 /// Chooses an entry, or opens the app's own menu when the path leads only to that.
 pub fn choose(h: isize, path: Vec<usize>) {
@@ -116,6 +146,48 @@ fn open() -> Option<IUIAutomation> {
         }
         Some(ui)
     }
+}
+/// Asks programs that draw their own title bar what is at a place in it.
+pub struct Asks(IUIAutomation);
+impl Asks {
+    pub fn new() -> Option<Self> {
+        open().map(Self)
+    }
+    /// Whether the button there maximizes the window.
+    pub fn maximizes(&self, at: (i32, i32)) -> bool {
+        unsafe {
+            let Ok(e) = self.0.ElementFromPoint(POINT { x: at.0, y: at.1 }) else {
+                return false;
+            };
+            kind(&e) == UIA_ButtonControlTypeId
+                && [e.CurrentName(), e.CurrentAutomationId(), e.CurrentClassName()]
+                    .into_iter()
+                    .flatten()
+                    .any(|n| says_maximize(&n.to_string()))
+        }
+    }
+}
+fn says_maximize(s: &str) -> bool {
+    let s: String = s.to_lowercase().chars().filter(|c| c.is_alphabetic()).collect();
+    [
+        "maximize",
+        "maximise",
+        "maximieren",
+        "agrandir",
+        "maximizar",
+        "ingrandisci",
+        "maximaliseren",
+        "maksymalizuj",
+        "maximera",
+        "развернуть",
+        "restoredown",
+        "verkleinern",
+        "niveauinférieur",
+        "ripristina",
+        "最大化",
+    ]
+    .iter()
+    .any(|w| s.contains(w))
 }
 fn kind(e: &IUIAutomationElement) -> UIA_CONTROLTYPE_ID {
     unsafe { e.CurrentControlType() }.unwrap_or_default()
@@ -225,7 +297,9 @@ fn read_all(w: &IUIAutomationTreeWalker, h: isize, all: &[IUIAutomationElement],
     crate::appmenu::tidy(v)
 }
 fn look(ui: &IUIAutomation, h: isize) -> Vec<(String, Option<Vec<Entry>>)> {
-    let Some((w, tops)) = bar(ui, h) else { return vec![] };
+    let Some((w, tops)) = bar(ui, h) else {
+        return vec![];
+    };
     tops.iter()
         .enumerate()
         .map(|(i, t)| (name(t), Some(read(&w, h, t, &[i])).filter(|v| !v.is_empty())))
@@ -438,7 +512,9 @@ fn read_open(
         }) {
             continue;
         }
-        let Some(inner) = opened(ui, w, h, k) else { continue };
+        let Some(inner) = opened(ui, w, h, k) else {
+            continue;
+        };
         let items = read_all(w, h, &inner, path);
         if let Some(p) = expander(k) {
             let _ = unsafe { p.Collapse() };
@@ -590,6 +666,21 @@ fn pick(ui: &IUIAutomation, h: isize, name: &str) -> Option<()> {
 mod tests {
     use super::*;
     /// HWND=…: prints the menus of a window, and presses PATH such as 0 or 0,2.
+    #[test]
+    fn a_maximize_button_says_so() {
+        for s in [
+            "Maximize",
+            "PART_MaximizeButton",
+            "Restore Down",
+            "Maximieren",
+            "最大化",
+        ] {
+            assert!(says_maximize(s), "{s}");
+        }
+        for s in ["", "Minimize", "Close", "Restore tabs", "Search", "Max"] {
+            assert!(!says_maximize(s), "{s}");
+        }
+    }
     #[test]
     #[ignore]
     fn see() {

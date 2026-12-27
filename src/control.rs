@@ -1,10 +1,12 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! The Control Center: a grid of glass tiles that switch and open things in Windows.
 use crate::config::Control;
 use crate::dock::{POP, Shared};
+use crate::float::out;
 use crate::gpu::{self, GlassSurface, Gpu, Plate};
 use crate::links::{Ask, Kind, Links};
 use crate::menu::{Act, Owner};
-use crate::nearby::{Do, List, ease};
+use crate::nearby::{self, Do, List, ease};
 use crate::skin::Skin;
 use crate::system::{Cmd, Media, Repeat, State, faded, pretend};
 use crate::win;
@@ -313,8 +315,7 @@ impl Wants {
             self.0
                 .retain(|w| !matches!(w.0, Cmd::Seek(_) | Cmd::Shuffle(_) | Cmd::Repeat(_) | Cmd::Play(_)));
         }
-        self.0
-            .retain(|w| std::mem::discriminant(&w.0) != std::mem::discriminant(&c));
+        self.0.retain(|w| !w.0.same(&c));
         self.0.push((c, Instant::now()));
     }
     fn settle(&mut self, s: &mut State, now: Instant) {
@@ -357,6 +358,29 @@ fn app(sh: &Shared, id: &str) -> Option<(String, String, Option<isize>)> {
         .find(|a| same(a.0))
         .map(|a| (a.0.clone(), a.1.clone(), a.2))
 }
+/// The name of a player's app, or the best guess from its id.
+pub fn app_name(sh: &Shared, id: &str) -> String {
+    app(sh, id).map_or_else(
+        || {
+            let n = id.rsplit(['!', '\\']).next().unwrap_or(id);
+            let n = n.strip_suffix(".exe").unwrap_or(n);
+            // Firefox only gives a number.
+            if n.is_empty() || n.len() > 11 && n.chars().all(|c| c.is_ascii_hexdigit()) {
+                "Media".into()
+            } else {
+                n.into()
+            }
+        },
+        |a| a.1,
+    )
+}
+/// What opens: the tiles, one of the lists, or the player by itself.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Show {
+    Tiles,
+    List(Kind),
+    Player,
+}
 fn clock(d: Duration) -> String {
     let s = d.as_secs();
     if s >= 3600 {
@@ -380,9 +404,11 @@ pub struct Panel {
     edit: egui::Rect,
     pub open: bool,
     closed: Option<Instant>,
-    /// The list it showed when it closed.
-    showed: Option<Kind>,
-    /// The list was opened from the menu bar, not from its tile.
+    /// Closed, but still fading out for so many seconds.
+    fading: Option<f32>,
+    /// What it showed when it closed.
+    showed: Show,
+    /// The list or the player was opened from the menu bar, not from its tile.
     direct: bool,
     opened: Instant,
     rect: (i32, i32, i32, i32),
@@ -400,7 +426,10 @@ pub struct Panel {
     player: bool,
     /// The networks or Bluetooth devices show instead of the tiles.
     list: Option<List>,
-    /// Glass of the list, and whether the panel has the keyboard for a password.
+    /// The brightness of every display shows instead of the tiles.
+    bright: bool,
+    lamps: Vec<Lamp>,
+    /// Glass of the page, and whether the panel has the keyboard for a password.
     card: egui::Rect,
     typing: bool,
     over: Option<Part>,
@@ -410,9 +439,9 @@ pub struct Panel {
     /// What the timeline last showed, in quarter seconds.
     shown: u128,
     art: Option<(Arc<egui::ColorImage>, [TextureHandle; 2])>,
+    beat: crate::beat::Beat,
     icons: HashMap<String, TextureHandle>,
     /// Colour of what is switched on: the one picked in Windows.
-    accent: Color32,
     dirty: bool,
 }
 
@@ -439,6 +468,68 @@ impl Glide {
 fn track(r: egui::Rect) -> egui::Rangef {
     egui::Rangef::new(r.left() + 42.0, r.right() - 46.0)
 }
+/// The bar and knob of a slider; without the knob while nobody knows where it is.
+fn slider(p: &Painter, x: egui::Rangef, y: f32, v: Option<f32>, ink: Color32, fade: f32) {
+    let bar = |a: f32, b: f32| egui::Rect::from_min_max(pos2(a, y - 3.0), pos2(b, y + 3.0));
+    p.rect_filled(bar(x.min, x.max), 3.0, ink.gamma_multiply(0.2));
+    if let Some(v) = v {
+        let at = x.min + x.span() * v;
+        p.rect_filled(bar(x.min, at), 3.0, ink);
+        p.circle_filled(pos2(at, y + 0.8), 9.0, Color32::from_black_alpha((40.0 * fade) as u8));
+        p.circle_filled(pos2(at, y), 8.5, Color32::WHITE.gamma_multiply(fade));
+    }
+}
+
+/// One display on the page with the brightness of each.
+#[derive(Clone, PartialEq)]
+struct Lamp {
+    id: String,
+    name: String,
+    main: bool,
+}
+const LAMP: f32 = 62.0;
+fn lamps(all: &[win::Display]) -> Vec<Lamp> {
+    if all.is_empty() {
+        return vec![Lamp {
+            id: String::new(),
+            name: "Display".into(),
+            main: true,
+        }];
+    }
+    all.iter()
+        .enumerate()
+        .map(|(i, d)| {
+            // Two of the same kind are told apart by a number.
+            let twins = all.iter().filter(|o| o.name == d.name).count();
+            let n = all[..=i].iter().filter(|o| o.name == d.name).count();
+            Lamp {
+                id: d.id.clone(),
+                name: if twins > 1 {
+                    format!("{} ({n})", d.name)
+                } else {
+                    d.name.clone()
+                },
+                main: d.main,
+            }
+        })
+        .collect()
+}
+/// How high the page is with so many displays.
+fn page(n: usize) -> f32 {
+    nearby::HEAD + n as f32 * LAMP + 6.0 + nearby::FOOT
+}
+/// Where the display `i` of `n` is on it; they move closer together when there is no room.
+fn lamp(card: egui::Rect, i: usize, n: usize) -> egui::Rect {
+    let high = ((card.height() - nearby::HEAD - 6.0 - nearby::FOOT) / n as f32).min(LAMP);
+    egui::Rect::from_min_size(
+        pos2(card.left(), card.top() + nearby::HEAD + i as f32 * high),
+        vec2(card.width(), high),
+    )
+}
+/// What the pointer is over on a page.
+const BACK: usize = usize::MAX;
+const FOOT: usize = usize::MAX - 1;
+
 /// Where the round switch in a wide tile is.
 fn knob(r: egui::Rect) -> egui::Pos2 {
     pos2(r.left() + CELL / 2.0, r.center().y)
@@ -462,8 +553,10 @@ impl Panel {
             edit: egui::Rect::NOTHING,
             open: false,
             closed: None,
-            showed: None,
+            fading: None,
+            showed: Show::Tiles,
             direct: false,
+            beat: Default::default(),
             opened: Instant::now(),
             rect: (0, 0, 1, 1),
             scale: 1.0,
@@ -476,6 +569,8 @@ impl Panel {
             wants: Wants::default(),
             player: false,
             list: None,
+            bright: false,
+            lamps: lamps(&[]),
             card: egui::Rect::NOTHING,
             typing: false,
             over: None,
@@ -484,7 +579,6 @@ impl Panel {
             shown: 0,
             art: None,
             icons: HashMap::new(),
-            accent: win::accent(),
             dirty: false,
         }
     }
@@ -500,12 +594,25 @@ impl Panel {
         self.closed = None;
     }
 
-    /// Opens under the menu bar's icon, whose right edge is at `right`, or closes. With `list`, straight at the networks or devices.
-    pub fn toggle(&mut self, gpu: &Gpu, sh: &mut Shared, right: i32, top: i32, list: Option<Kind>) {
-        let showed = self.list.as_ref().map(|l| l.kind);
+    /// What it shows now.
+    fn shows(&self) -> Show {
+        match &self.list {
+            Some(l) => Show::List(l.kind),
+            None if self.player && self.direct => Show::Player,
+            None => Show::Tiles,
+        }
+    }
+    /// Opens under the menu bar's icon, whose right edge is at `right`, or closes. The player opens around `right`.
+    pub fn toggle(&mut self, gpu: &Gpu, sh: &mut Shared, right: i32, top: i32, show: Show) {
+        let (mut showed, alone) = (self.shows(), show == Show::Player);
+        if self.open && showed != show && (alone || showed == Show::Player) {
+            // It belongs somewhere else.
+            self.close(sh);
+            (self.closed, showed) = (None, show);
+        }
         if self.open {
-            if let Some(k) = list
-                && showed != list
+            if let Show::List(k) = show
+                && showed != show
             {
                 self.show_list(sh, k);
                 self.direct = true;
@@ -514,10 +621,15 @@ impl Panel {
             return self.close(sh);
         }
         // The same click has just closed it; only one that asks for something else opens it again.
-        if self.closed.is_some_and(|t| t.elapsed().as_millis() < 250) && (list.is_none() || self.showed == list) {
+        if self.closed.is_some_and(|t| t.elapsed().as_millis() < 250)
+            && (self.showed == show || show == Show::Tiles && self.showed != Show::Player)
+        {
             return;
         }
         win::set_visible(self.hwnd, false);
+        if self.fading.take().is_some() {
+            win::let_through(self.hwnd, false);
+        }
         let (scr, dpi) = (win::screen(), win::scale(&self.window) as f32);
         let (places, rows) = pack(&sh.cfg.control.items);
         let tall = rows as f32 * (CELL + GAP) + EDIT;
@@ -525,14 +637,22 @@ impl Panel {
         let room = (scr.bottom - top) as f32 / dpi - 20.0;
         // Room for the full player, so that changing over doesn't move the window.
         let has = |c: &Control| sh.cfg.control.items.contains(c);
-        let high = if has(&Control::Media) {
+        let high = if alone {
+            PLAYER.y
+        } else if has(&Control::Media) {
             tall.max(PLAYER.y + GAP + EDIT)
         } else {
             tall
         };
         // And for a list one can work with.
-        let high = if list.is_some() || has(&Control::Wifi) || has(&Control::Bluetooth) {
+        let high = if !alone && (show != Show::Tiles || has(&Control::Wifi) || has(&Control::Bluetooth)) {
             high.max(340.0)
+        } else {
+            high
+        };
+        self.lamps = lamps(&sh.snap.displays);
+        let high = if !alone && has(&Control::Brightness) {
+            high.max(page(self.lamps.len()) + GAP + EDIT)
         } else {
             high
         };
@@ -562,7 +682,7 @@ impl Panel {
             ((high + 2.0 * MARGIN) * s).ceil() as i32,
             (MARGIN * s) as i32,
         );
-        let x = (right - w + m)
+        let x = if alone { right - w / 2 } else { right - w + m }
             .min(scr.right - w + m - (10.0 * dpi) as i32)
             .max(scr.left - m);
         self.rect = (x, top - m, w, h);
@@ -576,13 +696,13 @@ impl Panel {
         self.scene.appearance.transparency = self.skin.transparency(&sh.cfg.glass);
         self.scene.appearance.reduce_motion = sh.cfg.reduce_motion;
         self.scene.set_light_angle(sh.cfg.glass.light_angle);
-        self.accent = win::accent();
-        (self.list, self.opened) = (None, Instant::now());
-        if let Some(k) = list {
+        (self.list, self.bright, self.opened) = (None, false, Instant::now());
+        self.direct = alone;
+        if let Show::List(k) = show {
             self.show_list(sh, k);
             self.direct = true;
         } else {
-            self.fill(sh, false);
+            self.fill(sh, alone);
         }
         (self.open, self.hover, self.drag, self.buttons) = (true, None, None, win::mouse_down());
         let _ = sh.system.send(Cmd::Watch(true));
@@ -597,7 +717,7 @@ impl Panel {
             self.scene.remove(g);
         }
         while self.scene.update(0.1) {}
-        let mut m = self.skin.material(&sh.cfg.glass);
+        let mut m = self.skin.panel(&sh.cfg.glass);
         self.places.clear();
         if !sh.cfg.control.edge {
             m = Material {
@@ -610,15 +730,13 @@ impl Panel {
             };
         }
         let card = egui::Rect::from_min_size(pos2(MARGIN, MARGIN), PLAYER);
-        if let Some(l) = &self.list {
-            let most = self.rect.3 as f32 / self.scale - 2.0 * MARGIN - GAP - EDIT;
-            self.card = egui::Rect::from_min_size(
-                pos2(LEFT, MARGIN),
-                vec2(WIDE, l.high(self.radio(l.kind)).clamp(150.0, most)),
-            );
+        if let Some(high) = self.tall() {
+            self.card = egui::Rect::from_min_size(pos2(LEFT, MARGIN), vec2(WIDE, high));
         }
-        let all: Vec<_> = if self.list.is_some() {
+        let all: Vec<_> = if self.paged() {
             vec![self.card, self.back()]
+        } else if player && self.direct {
+            vec![card]
         } else if player {
             vec![card, parts(1).iter().find(|p| p.0 == Part::Back).unwrap().1]
         } else {
@@ -651,32 +769,72 @@ impl Panel {
             (player, Instant::now(), None, None, None, true);
     }
 
+    /// A list or the displays show, with a way back to the tiles.
+    fn paged(&self) -> bool {
+        self.list.is_some() || self.bright
+    }
+    /// How high the glass of that page is meant to be.
+    fn tall(&self) -> Option<f32> {
+        let most = self.rect.3 as f32 / self.scale - 2.0 * MARGIN - GAP - EDIT;
+        let high = match &self.list {
+            Some(l) => l.high(self.radio(l.kind)),
+            None if self.bright => page(self.lamps.len()),
+            None => return None,
+        };
+        Some(high.clamp(150.0, most))
+    }
+    /// How bright a display is as its slider shows it.
+    fn bright_of(&self, l: &Lamp) -> Option<f32> {
+        if l.main {
+            self.lit()
+        } else {
+            self.state.others.get(&l.id).copied()
+        }
+    }
+    fn show_bright(&mut self, sh: &Shared) {
+        (self.bright, self.direct) = (true, false);
+        let _ = sh.system.send(Cmd::Others);
+        self.fill(sh, false);
+    }
+
     /// Which symbol in the menu bar it belongs to while it is open.
     pub fn owner(&self) -> Option<Owner> {
-        self.open.then_some(if self.direct && self.list.is_some() {
-            Owner::Wifi
-        } else {
-            Owner::Control
+        self.open.then_some(match self.shows() {
+            Show::List(_) if self.direct => Owner::Wifi,
+            Show::Player => Owner::Playing,
+            _ => Owner::Control,
         })
     }
     pub fn close(&mut self, sh: &Shared) {
         if !self.open {
             return;
         }
-        (self.open, self.closed, self.drag, self.showed) =
-            (false, Some(Instant::now()), None, self.list.as_ref().map(|l| l.kind));
-        if self.list.take().is_some() {
+        (self.open, self.closed, self.drag, self.showed) = (false, Some(Instant::now()), None, self.shows());
+        // The list stays in view while it fades.
+        if self.list.is_some() {
             let _ = sh.links.send(Ask::Look(None));
         }
-        win::set_visible(self.hwnd, false);
         self.keyboard();
         let _ = sh.system.send(Cmd::Watch(false));
+        (self.hover, self.over, self.pressed, self.pull) = (None, None, None, None);
+        if self.scene.appearance.reduce_motion {
+            (self.list, self.bright) = (None, false);
+            return win::set_visible(self.hwnd, false);
+        }
+        self.fading = Some(0.0);
+        win::fades(self.hwnd);
+        for g in self.glass.drain(..) {
+            self.scene.remove(g);
+        }
+    }
+    pub fn fading(&self) -> bool {
+        self.fading.is_some()
     }
 
     /// A new picture of what is behind it.
     pub fn live(&mut self, gpu: &Gpu, px: Option<&[u8]>, rect: (i32, i32, i32, i32)) {
         if let Some(px) = px
-            && self.open
+            && (self.open || self.fading())
             && rect == self.rect
         {
             self.surface
@@ -688,6 +846,7 @@ impl Panel {
     pub fn update(&mut self, mut s: State) {
         if self.moved.is_some_and(|t| t.elapsed().as_millis() < 900) {
             (s.brightness, s.volume) = (self.state.brightness, self.state.volume);
+            s.others.clone_from(&self.state.others);
         }
         self.wants.settle(&mut s, Instant::now());
         self.dirty |= s != self.state;
@@ -712,6 +871,7 @@ impl Panel {
     }
     pub fn links(&mut self, l: Links) {
         if let Some(v) = &mut self.list
+            && self.open
             && v.links != l
         {
             v.update(l);
@@ -726,7 +886,7 @@ impl Panel {
     }
     /// Takes the keyboard only while there is something to type.
     fn keyboard(&mut self) {
-        let want = self.list.as_ref().is_some_and(|l| l.typing());
+        let want = self.open && self.list.as_ref().is_some_and(|l| l.typing());
         if want == self.typing {
             return;
         }
@@ -826,9 +986,13 @@ impl Panel {
 
     /// Follows the pointer with the slider that is held.
     fn slide(&mut self, sh: &Shared, x: f32) {
-        let Some(t) = self.drag.map(|i| &self.tiles[i]) else {
+        let Some(i) = self.drag else {
             return;
         };
+        if self.bright {
+            return self.slide_lamp(sh, i, x);
+        }
+        let t = &self.tiles[i];
         let r = track(t.rect);
         let v = ((x - r.min) / r.span()).clamp(0.0, 1.0);
         if t.what == Control::Brightness {
@@ -853,13 +1017,35 @@ impl Panel {
         (self.moved, self.dirty) = (Some(Instant::now()), true);
     }
 
-    /// Shows the result at once and sends the command.
+    fn slide_lamp(&mut self, sh: &Shared, i: usize, x: f32) {
+        let Some(l) = self.lamps.get(i).cloned() else {
+            return;
+        };
+        let r = track(lamp(self.card, i, self.lamps.len()));
+        let v = ((x - r.min) / r.span()).clamp(0.0, 1.0);
+        if l.main {
+            self.glide = None;
+        }
+        if self.bright_of(&l).is_none_or(|n| (n - v).abs() < 0.004) {
+            return;
+        }
+        let c = if l.main {
+            Cmd::Brightness(v)
+        } else {
+            Cmd::Other(l.id, v)
+        };
+        pretend(&mut self.state, &c);
+        let _ = sh.system.send(c);
+        (self.moved, self.dirty) = (Some(Instant::now()), true);
+    }
+
     /// The brightness as the slider shows it.
     fn lit(&self) -> Option<f32> {
         self.state
             .brightness
             .map(|to| self.glide.as_ref().map_or(to, |g| g.at(to, Instant::now())))
     }
+    /// Shows the result at once and sends the command.
     fn ask(&mut self, sh: &Shared, c: Cmd) {
         let lit = self.lit();
         pretend(&mut self.state, &c);
@@ -881,7 +1067,7 @@ impl Panel {
     fn part(&self, p: egui::Pos2) -> Option<Part> {
         parts(self.state.media.as_ref().map_or(1, |m| m.players.len()))
             .into_iter()
-            .find(|r| r.1.contains(p))
+            .find(|r| r.1.contains(p) && !(self.direct && r.0 == Part::Back))
             .map(|r| r.0)
     }
     /// Follows the pointer with the player's timeline.
@@ -934,8 +1120,16 @@ impl Panel {
 
     pub fn press(&mut self, sh: &Shared, c: (i32, i32)) {
         let p = self.at(c);
-        if self.list.is_some() {
+        if self.list.is_some() || !self.open {
             return;
+        }
+        if self.bright {
+            let n = self.lamps.len();
+            self.drag = (0..n).find(|&i| {
+                let r = lamp(self.card, i, n);
+                r.contains(p) && track(r).expand(8.0).contains(p.x) && self.bright_of(&self.lamps[i]).is_some()
+            });
+            return self.slide(sh, p.x);
         }
         if self.player {
             self.pressed = self.part(p);
@@ -957,10 +1151,19 @@ impl Panel {
     }
 
     pub fn release(&mut self, sh: &Shared, c: (i32, i32)) -> Option<Act> {
-        if self.drag.take().is_some() {
+        if self.drag.take().is_some() || !self.open {
             return None;
         }
         let p = self.at(c);
+        if self.bright {
+            if self.back().contains(p) {
+                self.bright = false;
+                self.fill(sh, false);
+            } else if nearby::foot(self.card).contains(p) {
+                return self.finish(sh, Some(Act::Open("ms-settings:display".into())));
+            }
+            return None;
+        }
         if let Some(l) = &self.list {
             if self.back().contains(p) {
                 self.list = None;
@@ -990,6 +1193,7 @@ impl Panel {
         let cmd = match what {
             Control::Media => {
                 if p.y < r.center().y + 12.0 {
+                    self.direct = false;
                     self.fill(sh, true);
                     return None;
                 }
@@ -1001,9 +1205,16 @@ impl Panel {
                 })
             }
             Control::Volume if p.x < track(r).min => self.state.volume.map(|v| Cmd::Mute(!v.1)),
-            Control::Volume if p.x > track(r).max + 8.0 => return self.finish(sh, Control::Output.opens()),
+            Control::Volume if p.x > track(r).max + 8.0 => {
+                return self.finish(sh, Control::Output.opens());
+            }
             Control::Volume => return None,
-            Control::Brightness => return None,
+            Control::Brightness => {
+                if p.x > track(r).max + 8.0 {
+                    self.show_bright(sh);
+                }
+                return None;
+            }
             Control::Dim => {
                 self.state.brightness?;
                 Some(Cmd::Dim(
@@ -1037,7 +1248,7 @@ impl Panel {
     }
     /// A right click on Bluetooth lists the devices.
     pub fn right(&mut self, sh: &Shared, c: (i32, i32)) -> Option<Act> {
-        if self.player || self.list.is_some() {
+        if self.player || self.paged() || !self.open {
             return None;
         }
         let what = self.tiles.get(self.hit(self.at(c))?)?.what.clone();
@@ -1064,19 +1275,33 @@ impl Panel {
     }
 
     pub fn tick(&mut self, gpu: &Gpu, sh: &mut Shared, dt: f32, c: (i32, i32)) -> bool {
+        if let Some(t) = &mut self.fading {
+            *t += dt;
+            if *t >= out() {
+                (self.fading, self.list, self.bright) = (None, None, false);
+                win::set_visible(self.hwnd, false);
+                win::let_through(self.hwnd, false);
+                return false;
+            }
+            gpu::flow(&mut self.scene, dt);
+            self.draw(gpu, sh);
+            return true;
+        }
         if !self.open {
             return false;
         }
         let (down, p) = (win::mouse_down(), self.at(c));
         // Between the tiles still counts as inside.
-        let inside = if self.list.is_some() {
+        let inside = if self.paged() {
             self.card.union(self.back())
         } else {
             egui::Rect::from_min_max(
                 pos2(if self.player { MARGIN } else { LEFT }, MARGIN),
                 pos2(
                     MARGIN + PLAYER.x,
-                    if self.player {
+                    if self.player && self.direct {
+                        MARGIN + PLAYER.y
+                    } else if self.player {
                         MARGIN + PLAYER.y + GAP + EDIT
                     } else {
                         self.edit.bottom()
@@ -1085,7 +1310,7 @@ impl Panel {
             )
         }
         .contains(p);
-        if (down && !self.buttons && !inside) || win::escape_down() || sh.snap.fullscreen {
+        if (down && !self.buttons && !inside) || win::escape_down() || sh.full() {
             self.close(sh);
             return false;
         }
@@ -1098,14 +1323,23 @@ impl Panel {
         }
         self.slide(sh, p.x);
         let on = self.list.as_ref().and_then(|l| self.radio(l.kind));
-        let mut flowing = false;
+        let (mut flowing, still) = (false, self.scene.appearance.reduce_motion);
         if let Some(l) = &mut self.list {
             self.dirty |= l.hover(self.card, on, p);
-            let most = self.rect.3 as f32 / self.scale - 2.0 * MARGIN - GAP - EDIT;
-            let still = self.scene.appearance.reduce_motion;
             flowing = l.flow(on, dt, still);
+        }
+        let known = lamps(&sh.snap.displays);
+        if known != self.lamps {
+            // Another display counts under the pointer now.
+            (self.lamps, self.dirty) = (known, true);
+            if self.bright {
+                self.drag = None;
+                let _ = sh.system.send(Cmd::Others);
+            }
+        }
+        if let Some(high) = self.tall() {
             // Grows and shrinks with what it lists. The same glass stays: new glass would appear all over again.
-            let (high, old) = (l.high(on).clamp(150.0, most), self.card.height());
+            let old = self.card.height();
             if high != old {
                 self.card.max.y = self.card.min.y + if still { high } else { ease(old, high, dt) };
                 for (i, r) in [self.card, self.back()].into_iter().enumerate() {
@@ -1118,8 +1352,9 @@ impl Panel {
             self.dirty |= flowing;
             self.keyboard();
         }
-        let hover = if self.list.is_some() {
-            self.back().contains(p).then_some(usize::MAX)
+        let hover = if self.paged() {
+            let foot = self.bright && nearby::foot(self.card).contains(p);
+            self.back().contains(p).then_some(BACK).or(foot.then_some(FOOT))
         } else {
             self.hit(p).filter(|_| !self.player)
         };
@@ -1141,6 +1376,10 @@ impl Panel {
             if g.over(Instant::now()) {
                 self.glide = None;
             }
+        }
+        if self.player && self.open {
+            let plays = self.state.media.as_ref().is_some_and(|m| m.playing);
+            flowing |= self.beat.step(plays, sh.cfg.reduce_motion, Instant::now());
         }
         let moving = gpu::flow(&mut self.scene, dt) || flowing || self.opened.elapsed().as_secs_f32() < 0.2;
         if moving || self.dirty {
@@ -1173,7 +1412,9 @@ impl Panel {
             });
         }
         let ink = if dark { Color32::WHITE } else { Color32::from_gray(20) };
-        let fade = if self.scene.appearance.reduce_motion {
+        let fade = if let Some(t) = self.fading {
+            (1.0 - t / out()).clamp(0.0, 1.0)
+        } else if self.scene.appearance.reduce_motion {
             1.0
         } else {
             (self.opened.elapsed().as_secs_f32() / POP.duration * 2.0).clamp(0.0, 1.0)
@@ -1188,28 +1429,69 @@ impl Panel {
             .media
             .iter()
             .flat_map(|m| &m.players)
-            .map(|id| {
-                app(sh, id).map_or_else(
-                    || {
-                        let n = id.rsplit(['!', '\\']).next().unwrap_or(id);
-                        n.strip_suffix(".exe").unwrap_or(n).into()
-                    },
-                    |a| a.1,
-                )
-            })
+            .map(|id| app_name(sh, id))
             .collect();
-        let accent = self.accent;
+        let title = match &self.state.media {
+            Some(m) if m.title.trim().is_empty() => app_name(sh, &m.id),
+            Some(m) => m.title.clone(),
+            None => "Not Playing".into(),
+        };
+        let accent = crate::accent::deep();
         let (s, lit) = (&self.state, self.lit());
         let out = gpu::paint_frame(&self.ctx, self.surface.size(), self.scale, |p| {
             if let Some(l) = &self.list {
                 l.draw(p, self.card, self.radio(l.kind), (ink, accent), fade);
                 return back(p, self.back(), self.hover.is_some(), ink);
             }
+            if self.bright {
+                nearby::frame(
+                    p,
+                    self.card,
+                    "Displays",
+                    "Display Settings",
+                    self.hover == Some(FOOT),
+                    ink,
+                );
+                for (i, l) in self.lamps.iter().enumerate() {
+                    let r = lamp(self.card, i, self.lamps.len());
+                    let (up, y, v) = (r.center().y - 15.0, r.center().y + 11.0, self.bright_of(l));
+                    text(
+                        p,
+                        pos2(r.left() + 18.0, up),
+                        &l.name,
+                        gpu::bold(12.5),
+                        ink,
+                        r.width() - 84.0,
+                    );
+                    if let Some(v) = v {
+                        let much = format!("{:.0}%", v * 100.0);
+                        p.text(
+                            pos2(r.right() - 16.0, up),
+                            Align2::RIGHT_CENTER,
+                            much,
+                            gpu::font(11.0),
+                            faint,
+                        );
+                    }
+                    for (x, size) in [(r.left() + 24.0, 14.0), (r.right() - 23.0, 18.0)] {
+                        p.text(
+                            pos2(x, y),
+                            Align2::CENTER_CENTER,
+                            "\u{E706}",
+                            gpu::icons(size),
+                            if size < 15.0 { ink } else { faint },
+                        );
+                    }
+                    slider(p, track(r), y, v, ink, fade);
+                }
+                return back(p, self.back(), self.hover == Some(BACK), ink);
+            }
             if self.player {
                 return player(
                     p,
                     s,
-                    &names,
+                    (&names, &title, self.direct),
+                    &self.beat,
                     self.art.as_ref().map(|a| &a.1[1]),
                     self.over.filter(|_| self.pressed.is_none()).or(self.pressed),
                     self.pull,
@@ -1234,11 +1516,11 @@ impl Panel {
                             p.rect_filled(cover, 8.0, ink.gamma_multiply(0.14));
                             p.text(cover.center(), Align2::CENTER_CENTER, glyph, gpu::icons(17.0), faint);
                         }
-                        let (title, artist) = s.media.as_ref().map_or(("Not Playing", ""), |m| (&m.title, &m.artist));
+                        let artist = s.media.as_ref().map_or("", |m| &m.artist);
                         text(
                             p,
                             pos2(r.left() + 14.0, r.top() + 63.0),
-                            title,
+                            &title,
                             gpu::bold(12.5),
                             ink,
                             r.width() - 26.0,
@@ -1313,19 +1595,14 @@ impl Panel {
                             );
                         }
                         if let Some(v) = v {
-                            let bar = |a: f32, b: f32| egui::Rect::from_min_max(pos2(a, y - 3.0), pos2(b, y + 3.0));
-                            let at = x.min + x.span() * v;
-                            p.rect_filled(bar(x.min, x.max), 3.0, ink.gamma_multiply(0.2));
-                            p.rect_filled(bar(x.min, at), 3.0, ink);
-                            p.circle_filled(pos2(at, y + 0.8), 9.0, Color32::from_black_alpha((40.0 * fade) as u8));
-                            p.circle_filled(pos2(at, y), 8.5, Color32::WHITE.gamma_multiply(fade));
+                            slider(p, x, y, Some(v), ink, fade);
                         }
                         p.text(
                             pos2(r.right() - 23.0, y),
                             Align2::CENTER_CENTER,
                             if sound { "\u{E7F5}" } else { "\u{E706}" },
                             gpu::icons(if sound { 16.0 } else { 18.0 }),
-                            if sound && hot { ink } else { faint },
+                            if hot { ink } else { faint },
                         );
                     }
                     _ if size == (2, 1) => {
@@ -1336,7 +1613,7 @@ impl Panel {
                             if on {
                                 Color32::WHITE.gamma_multiply(fade)
                             } else {
-                                ink.gamma_multiply(if hot { 0.24 } else { 0.16 })
+                                ink.gamma_multiply(if hot { 0.16 + crate::skin::marks().pointed } else { 0.16 })
                             },
                         );
                         crate::glyph::icon(p, k, glyph, 18.0, if on { accent.gamma_multiply(fade) } else { ink });
@@ -1371,7 +1648,7 @@ impl Panel {
                         if on {
                             p.circle_filled(m, CELL / 2.0, Color32::WHITE.gamma_multiply(fade));
                         } else if hot {
-                            p.circle_filled(m, CELL / 2.0, ink.gamma_multiply(0.1));
+                            p.circle_filled(m, CELL / 2.0, ink.gamma_multiply(crate::skin::marks().pointed));
                         }
                         if let Control::App(a) = &t.what {
                             if let Some(i) = self.icons.get(&a.id) {
@@ -1389,7 +1666,7 @@ impl Panel {
                 }
             }
             if self.hover == Some(self.tiles.len()) {
-                p.rect_filled(self.edit, EDIT / 2.0, ink.gamma_multiply(0.1));
+                p.rect_filled(self.edit, EDIT / 2.0, ink.gamma_multiply(crate::skin::marks().pointed));
             }
             p.text(
                 self.edit.center(),
@@ -1439,7 +1716,7 @@ impl Panel {
 /// The button back to the tiles.
 fn back(p: &Painter, r: egui::Rect, hot: bool, ink: Color32) {
     if hot {
-        p.rect_filled(r, EDIT / 2.0, ink.gamma_multiply(0.1));
+        p.rect_filled(r, EDIT / 2.0, ink.gamma_multiply(crate::skin::marks().pointed));
     }
     p.text(
         r.center() + vec2(-37.0, 0.5),
@@ -1457,11 +1734,12 @@ fn back(p: &Painter, r: egui::Rect, hot: bool, ink: Color32) {
     );
 }
 
-/// The full player. `over` is what the pointer is on or holds.
+/// The full player. `over` is what the pointer is on or holds; `alone`, there are no tiles to go back to.
 fn player(
     p: &Painter,
     s: &State,
-    names: &[String],
+    (names, title, alone): (&[String], &str, bool),
+    beat: &crate::beat::Beat,
     art: Option<&TextureHandle>,
     over: Option<Part>,
     pull: Option<f32>,
@@ -1488,7 +1766,11 @@ fn player(
             if on {
                 p.circle_filled(c, r.width() / 2.0 - 3.0, Color32::WHITE.gamma_multiply(fade));
             } else if hot && can {
-                p.circle_filled(c, r.width() / 2.0 - 1.0, ink.gamma_multiply(0.12));
+                p.circle_filled(
+                    c,
+                    r.width() / 2.0 - 1.0,
+                    ink.gamma_multiply(crate::skin::marks().pointed),
+                );
             }
             p.text(
                 c,
@@ -1506,7 +1788,11 @@ fn player(
         };
         let filled = |g: Mark, size: f32, can: bool| {
             if hot && can {
-                p.circle_filled(c, r.width() / 2.0 - 1.0, ink.gamma_multiply(0.12));
+                p.circle_filled(
+                    c,
+                    r.width() / 2.0 - 1.0,
+                    ink.gamma_multiply(crate::skin::marks().pointed),
+                );
             }
             mark(p, c, size, g, if can { ink } else { ink.gamma_multiply(0.3) });
         };
@@ -1519,9 +1805,9 @@ fn player(
                             r,
                             10.0,
                             ink.gamma_multiply(if on {
-                                0.24
+                                0.07 + crate::skin::marks().open
                             } else if hot {
-                                0.14
+                                0.07 + crate::skin::marks().pointed
                             } else {
                                 0.07
                             }),
@@ -1613,26 +1899,25 @@ fn player(
                     matches!(r, Some(Repeat::All | Repeat::One)),
                 );
             }
+            Part::Back if alone => {}
             Part::Back => {
                 back(p, r, hot, ink);
             }
         }
     }
-    text(
-        p,
-        pos2(BESIDE.0, MARGIN + 47.0),
-        m.map_or("Not Playing", |m| &m.title),
-        gpu::bold(15.0),
-        ink,
-        BESIDE.1,
-    );
+    let room = BESIDE.1 - if m.is_some() { 36.0 } else { 0.0 };
+    if m.is_some() {
+        let at = pos2(BESIDE.0 + BESIDE.1, MARGIN + 56.0);
+        beat.draw(p, at, crate::beat::colour(accent, ink).gamma_multiply(fade));
+    }
+    text(p, pos2(BESIDE.0, MARGIN + 47.0), title, gpu::bold(15.0), ink, room);
     text(
         p,
         pos2(BESIDE.0, MARGIN + 66.0),
         m.map_or("", |m| &m.artist),
         gpu::font(12.5),
         faint,
-        BESIDE.1,
+        room,
     );
 }
 
@@ -1667,6 +1952,26 @@ impl Panel {
                 )
             })
             .collect()
+    }
+    /// The sun that opens the page of the displays, the sliders on it, and its way back; each slider in its middle.
+    pub fn suns(&self) -> (Option<(i32, i32)>, Vec<(i32, i32)>, (i32, i32)) {
+        let on = |p: egui::Pos2| {
+            (
+                self.rect.0 + (p.x * self.scale) as i32,
+                self.rect.1 + (p.y * self.scale) as i32,
+            )
+        };
+        let sun = self.tiles.iter().find(|t| t.what == Control::Brightness);
+        let n = if self.bright { self.lamps.len() } else { 0 };
+        let all = (0..n).map(|i| {
+            let r = lamp(self.card, i, n);
+            on(pos2(track(r).center(), r.center().y + 11.0))
+        });
+        (
+            sun.map(|t| on(pos2(t.rect.right() - 23.0, t.rect.bottom() - 19.0))),
+            all.collect(),
+            on(self.back().center()),
+        )
     }
     pub fn window_id(&self) -> isize {
         self.hwnd
@@ -1728,6 +2033,8 @@ mod tests {
             media: Some(Media {
                 title: "Song".into(),
                 artist: "Band".into(),
+                song: true,
+                wide: None,
                 playing,
                 art: None,
                 id: "a".into(),
@@ -1740,6 +2047,8 @@ mod tests {
                 shuffle: Some(false),
                 repeat: Some(Repeat::Off),
                 looks: 0,
+                seen: 0,
+                album: String::new(),
             }),
             ..Default::default()
         }
@@ -1798,6 +2107,33 @@ mod tests {
         assert!(!g.over(start + Duration::from_millis(400)) && g.over(start + Duration::from_millis(500)));
         // Late frames stay at the end.
         assert!((g.at(0.3, start + Duration::from_secs(9)) - 0.3).abs() < 1e-4);
+    }
+    #[test]
+    fn every_display_has_a_slider_with_a_name_of_its_own() {
+        let one = |id: &str, name: &str, main| win::Display {
+            id: id.into(),
+            name: name.into(),
+            rect: (0, 0, 1920, 1080),
+            main,
+            scale: 1.0,
+            hz: 60.0,
+        };
+        let all = [one("a", "DELL", true), one("b", "LG", false), one("c", "DELL", false)];
+        let names: Vec<_> = lamps(&all).into_iter().map(|l| l.name).collect();
+        assert_eq!(names, ["DELL (1)", "LG", "DELL (2)"]);
+        assert!(lamps(&[]).len() == 1 && lamps(&[])[0].main);
+        // They stay above the way to the settings, also where there is little room.
+        for (n, high) in [(1, page(1)), (3, page(3)), (5, 300.0)] {
+            let card = egui::Rect::from_min_size(pos2(LEFT, MARGIN), vec2(WIDE, high));
+            for i in 0..n {
+                let r = lamp(card, i, n);
+                assert!(
+                    card.contains_rect(r) && r.bottom() <= nearby::foot(card).top(),
+                    "{i} of {n}"
+                );
+                assert!(i == 0 || r.top() >= lamp(card, i - 1, n).bottom() - 0.01);
+            }
+        }
     }
     #[test]
     fn the_timeline_counts_on_and_stops_with_the_song() {

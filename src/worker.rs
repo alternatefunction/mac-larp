@@ -1,3 +1,4 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! Background threads: watching windows and status, loading icons and wallpaper, live capture.
 //! The UI thread never waits on the shell.
 use crate::config::Art;
@@ -57,6 +58,12 @@ impl Snapshot {
             .or(self.displays.first().map(|d| d.rect))
             .unwrap_or(self.screen)
     }
+    /// An app that has the whole monitor and lies behind this part of it, whatever is in front.
+    pub fn whole_behind(&self, area: Area) -> Option<Place> {
+        let (f, s) = (*self.over(area).first()?, self.screen);
+        // One that is in front itself and no full-screen app is just large.
+        (f.0 != self.foreground && f.1.0 <= s.0 && f.1.1 <= s.1 && f.1.2 >= s.2 && f.1.3 >= s.3).then_some(f)
+    }
     /// A window reaches into this part of the screen (left, top, right, bottom). A maximized
     /// one always does, unless the space was reserved.
     pub fn covers(&self, area: (i32, i32, i32, i32)) -> bool {
@@ -103,7 +110,7 @@ pub fn among(mut w: Vec<Place>, new: Place, above: &[isize], a: Area) -> Vec<Pla
 
 /// What the live backdrop copies right now. The dock itself must never be in it, and it can't be
 /// kept out of a copy of the screen without vanishing from everyone's screenshots too.
-#[derive(Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub enum Live {
     #[default]
     Off,
@@ -111,6 +118,48 @@ pub enum Live {
     Wallpaper((i32, i32, i32, i32)),
     /// The same with these windows over it, from the back to the front.
     Windows((i32, i32, i32, i32), Vec<Place>),
+    /// Part of a moving wallpaper now and then, only to know how bright it is there.
+    Glance((i32, i32, i32, i32)),
+}
+
+impl Live {
+    /// The same with one of our own windows between the wallpaper and all others.
+    pub fn above_wallpaper(self, p: Place) -> Self {
+        let apart = |r: (i32, i32, i32, i32), f: Area| f.0 >= r.0 + r.2 || f.2 <= r.0 || f.1 >= r.1 + r.3 || f.3 <= r.1;
+        match self {
+            Self::Wallpaper(r) if !apart(r, p.1) => Self::Windows(r, vec![p]),
+            Self::Windows(r, mut w) if !apart(r, p.1) => {
+                w.insert(0, p);
+                Self::Windows(r, w)
+            }
+            _ => self,
+        }
+    }
+    /// The same as if this window weren't there.
+    pub fn without(self, h: isize) -> Self {
+        match self {
+            Self::Windows(r, mut v) => {
+                v.retain(|p| p.0 != h);
+                if v.is_empty() {
+                    Self::Wallpaper(r)
+                } else {
+                    Self::Windows(r, v)
+                }
+            }
+            _ => self,
+        }
+    }
+    /// The same with one more of our own windows over everything.
+    pub fn under(self, p: Place) -> Self {
+        match self {
+            Self::Off | Self::Glance(_) => self,
+            Self::Wallpaper(r) => Self::Windows(r, vec![p]),
+            Self::Windows(r, mut w) => {
+                w.push(p);
+                Self::Windows(r, w)
+            }
+        }
+    }
 }
 
 /// Whose backdrop it is. Menus and the Control Center are never open together.
@@ -119,11 +168,17 @@ pub enum Live {
 pub enum Glass {
     Dock(u8),
     Bar(u8),
+    /// The darker wallpaper behind a bar.
+    Top(u8),
     Popup,
     /// The menu beside a menu.
     Side,
     /// New notifications.
     Notes,
+    /// The volume or the brightness.
+    Level,
+    /// Where a dragged window would go.
+    Tile,
 }
 
 /// One icon at 64, 128 and 256 px, so it stays sharp at every magnification.
@@ -179,7 +234,7 @@ pub enum Event {
     /// A picture was chosen for the menu bar.
     Logo(String),
     /// What the Control Center shows changed.
-    Controls(crate::system::State),
+    Controls(Box<crate::system::State>),
     /// Networks and Bluetooth devices around.
     Links(crate::links::Links),
     /// The menus of a window that draws its own.
@@ -188,13 +243,25 @@ pub enum Event {
     Grabbed(isize, usize, crate::uimenu::Got),
     /// The tray icons there are now.
     Tray(Vec<crate::tray::Icon>),
+    /// A program has put a badge on a window's button in the taskbar, or taken it away: the window, the program, the badge.
+    Badge(isize, String, Option<Arc<egui::ColorImage>>),
     OpenSettings,
+    /// The volume or the brightness is another one.
+    Level(crate::level::Level),
+    /// A window is being dragged to an edge, or not any more.
+    Tile(crate::tile::Hint),
+    /// This window goes to that place; the rest is free for others.
+    Beside(isize, crate::tile::Spot),
     /// The search shortcut was pressed.
     Search,
     /// The Windows key was pressed.
     Start,
     /// Windows' own Start menu has opened all the same.
     OtherStart,
+    /// Something new about a new version.
+    Update,
+    /// Win + N, Windows' shortcut for its notifications.
+    Center,
     /// Alt + Tab.
     Switch(crate::keys::Switch),
     Notes(crate::notes::Notes),
@@ -218,6 +285,8 @@ struct Slot {
     busy: Arc<AtomicBool>,
     /// The picture that is up was lost, so the same one has to come again.
     again: Arc<AtomicBool>,
+    /// Sleeps while there is nothing to show.
+    thread: Option<std::thread::Thread>,
 }
 
 impl Worker {
@@ -260,20 +329,27 @@ impl Worker {
             return;
         }
         let s = slots.entry(who).or_insert_with(|| {
-            let s = Slot::default();
+            let mut s = Slot::default();
             let (p, l, b, a) = (self.proxy.clone(), s.live.clone(), s.busy.clone(), s.again.clone());
             if !self.quiet {
-                std::thread::spawn(move || {
-                    crate::live::run(l, b, a, move |px, area| {
+                // Every picture wakes the graphics card, and the darker top doesn't need as many as glass.
+                let least = Duration::from_millis(if matches!(who, Glass::Top(_)) { 31 } else { 0 });
+                let work = std::thread::spawn(move || {
+                    crate::live::run(l, b, a, least, move |px, area| {
                         p.send_event(Event::Live(who, px, area)).is_ok()
                     })
                 });
+                s.thread = Some(work.thread().clone());
             }
             s
         });
         let mut live = s.live.lock().unwrap();
         if *live != want {
+            let slept = matches!(*live, Live::Off | Live::Glance(_));
             *live = want;
+            if let Some(t) = s.thread.as_ref().filter(|_| slept) {
+                t.unpark();
+            }
         }
     }
     pub fn pick_logo(&self, owner: isize) {
@@ -284,7 +360,9 @@ impl Worker {
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
             win::com_init();
-            let Some(path) = win::pick_picture(owner) else { return };
+            let Some(path) = win::pick_picture(owner) else {
+                return;
+            };
             if read_picture(&path).is_some() {
                 let _ = proxy.send_event(Event::Logo(path));
             } else {
@@ -327,7 +405,8 @@ fn watch(proxy: EventLoopProxy<Event>, instance: isize) {
     if proxy.send_event(Event::Apps(apps.clone())).is_err() {
         return;
     }
-    let (mut known, mut last) = (HashMap::new(), None);
+    let (mut known, mut last) = (HashMap::new(), None::<Snapshot>);
+    let mut listed = None;
     // What each monitor's picture was made from, and when each was last asked for.
     type Made = (Area, (String, Option<std::time::SystemTime>, Area));
     let (mut walls, mut displays, mut paths): (Vec<Made>, Vec<win::Display>, (String, Vec<String>, Option<Instant>)) =
@@ -417,7 +496,25 @@ fn watch(proxy: EventLoopProxy<Event>, instance: isize) {
         if let Some(h) = std::env::var("FRONT").ok().and_then(|h| h.parse().ok()) {
             foreground = h;
         }
-        let windows = win::list_windows(&apps, &mut known);
+        // While something only moves, asking where it is costs far less than asking about every window there is.
+        let all = win::CHANGED.swap(false, Ordering::AcqRel)
+            || known.is_empty()
+            || listed.is_none_or(|t: Instant| t.elapsed() > Duration::from_millis(90))
+            || last.as_ref().is_none_or(|l| l.foreground != foreground);
+        let windows = match &last {
+            Some(l) if !all => {
+                let mut v = l.windows.clone();
+                // One that was gone comes back with more news than its place.
+                v.iter_mut()
+                    .filter(|w| w.frame.is_some())
+                    .for_each(|w| w.frame = win::frame(w.hwnd));
+                v
+            }
+            _ => {
+                listed = Some(Instant::now());
+                win::list_windows(&apps, &mut known)
+            }
+        };
         // With several monitors a game may go on while something on another one is in front.
         let full = if displays.len() > 1 {
             full(&displays, &windows, win::fills)
@@ -442,7 +539,7 @@ fn watch(proxy: EventLoopProxy<Event>, instance: isize) {
         }
         // Windows says when a window comes, goes or moves; a look now and then catches the rest.
         std::thread::sleep(Duration::from_millis(4));
-        let _ = rings.recv_timeout(Duration::from_millis(40));
+        let _ = rings.recv_timeout(Duration::from_millis(100));
     }
 }
 
@@ -540,15 +637,32 @@ fn lay_out(img: &RgbaImage, out: &mut RgbaImage, style: &str, tile: bool) {
     imageops::overlay(out, &scaled, (w as i64 - nw as i64) / 2, (h as i64 - nh as i64) / 2);
 }
 
+/// How much of `readable` there is, in hundredths; the settings say.
+static DARKEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(75);
+pub fn set_darken(v: f32) {
+    DARKEN.store((v * 100.0).round() as u32, std::sync::atomic::Ordering::Relaxed);
+}
 /// The picture behind glass that carries text: the same, except that nothing in it is too bright
 /// for white text (`dark`), or too dark for black text.
 pub fn readable(px: &[u8], dark: bool) -> Vec<u8> {
-    const FROM: f32 = 80.0;
-    // Brightness beyond `FROM` is squeezed, up to 105.
-    let limit: Vec<f32> = (0..256)
+    let darken = DARKEN.load(std::sync::atomic::Ordering::Relaxed) as f32 / 100.0;
+    made_readable(px, dark, darken)
+}
+fn made_readable(px: &[u8], dark: bool, darken: f32) -> Vec<u8> {
+    // Up to `FROM` everything stays as it is. From there on it gets darker evenly, up to `most`: with the bright
+    // parts squeezed together instead, a light wallpaper loses all contrast and lies there like milk.
+    const FROM: f32 = 45.0;
+    let most = 255.0 - 147.0 * darken;
+    // Colours look paler the darker they are.
+    let color = 0.4 * darken.min(1.0);
+    let tone: Vec<(f32, f32)> = (0..256)
         .map(|l| {
             let l = l as f32;
-            if l <= FROM { 1.0 } else { (FROM + (l - FROM) / 7.0) / l }
+            if l <= FROM {
+                return (l, 1.0);
+            }
+            let to = FROM + (l - FROM) * (most - FROM) / (255.0 - FROM);
+            (to, to / l * (1.0 + color * ((l - FROM) / 60.0).min(1.0)))
         })
         .collect();
     let flip = if dark { 0 } else { 255 };
@@ -556,9 +670,10 @@ pub fn readable(px: &[u8], dark: bool) -> Vec<u8> {
     crate::gpu::in_bands(px, &mut out, 4, |px, out| {
         for (p, o) in px.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
             let c = [p[0] ^ flip, p[1] ^ flip, p[2] ^ flip];
-            let k = limit[(c[0] as usize * 54 + c[1] as usize * 183 + c[2] as usize * 19) / 256];
+            let l = (c[0] as usize * 54 + c[1] as usize * 183 + c[2] as usize * 19) / 256;
+            let (to, k) = tone[l];
             for i in 0..3 {
-                o[i] = (c[i] as f32 * k) as u8 ^ flip;
+                o[i] = (to + (c[i] as f32 - l as f32) * k + 0.5) as u8 ^ flip;
             }
         }
     });
@@ -587,50 +702,20 @@ pub fn crop(img: &RgbaImage, x: i32, y: i32, w: u32, h: u32) -> Vec<u8> {
 /// filled square keep their own background and only get the corners.
 /// `free` icons stand on the dock without a tile.
 fn build_icon(src: &ColorImage, art: Art, free: bool) -> Icon {
-    let tile = art == Art::Tile && !free;
-    let clear = matches!(art, Art::Clear | Art::Glass);
     let mut glass = None;
     const S: u32 = 256;
     let raw: Vec<u8> = src.pixels().iter().flat_map(|c| c.to_array()).collect();
     let img = RgbaImage::from_raw(src.resolution()[0] as u32, src.resolution()[1] as u32, raw)
         .unwrap_or_else(|| RgbaImage::new(1, 1));
-    let img = if tile { trim(&img) } else { img };
-    let n = (img.width() * img.height()) as f32;
-    let solid: Vec<_> = img.pixels().filter(|p| p.0[3] > 230).collect();
-    let mut out = RgbaImage::new(S, S);
-    if clear {
-        (out, glass) = crate::clear::artwork(&img, S, free, art);
-    } else if art == Art::Mac {
-        out = crate::mac::artwork(&img, S, free);
-    } else if art == Art::MacGlass {
-        (out, glass) = crate::mac::glass(&img, S, free);
-    } else if !tile {
-        imageops::overlay(&mut out, &fit(&img, S), 0, 0);
-    } else {
-        let inner = (S as f32 * 0.94) as u32;
-        let off = ((S - inner) / 2) as i64;
-        let square = img.width().min(img.height()) as f32 / img.width().max(img.height()) as f32 > 0.94;
-        if square && solid.len() as f32 / n > 0.80 {
-            imageops::overlay(&mut out, &fit(&img, inner), off, off);
-        } else {
-            // White glyphs vanish on a white tile.
-            let pale = solid.iter().filter(|p| p.0[..3].iter().all(|&c| c > 200)).count() as f32
-                / solid.len().max(1) as f32
-                > 0.6;
-            let (top, bottom) = if pale { (78.0, 34.0) } else { (255.0, 226.0) };
-            for (_, y, p) in out.enumerate_pixels_mut() {
-                let c = (top + (bottom - top) * y as f32 / S as f32) as u8;
-                *p = image::Rgba([c, c, c, 255]);
-            }
-            let g = (S as f32 * 0.68) as u32;
-            over(&mut out, &fit(&img, g), (S - g) / 2);
-        }
-        for (x, y, p) in out.enumerate_pixels_mut() {
-            let half = inner as f32 / 2.0;
-            let f = |v: u32| ((v as f32 + 0.5 - S as f32 / 2.0) / half).abs().powi(5);
-            let d = ((f(x) + f(y)).powf(0.2) - 1.0) * half;
-            let m = (0.5 - d).clamp(0.0, 1.0);
-            p.0 = p.0.map(|c| (c as f32 * m) as u8);
+    let mut out;
+    match art {
+        Art::Clear | Art::Glass => (out, glass) = crate::clear::artwork(&img, S, free, art),
+        Art::MacGlass => (out, glass) = crate::mac::glass(&img, S, free),
+        Art::Mac => out = crate::mac::artwork(&img, S, free),
+        Art::Tile => out = crate::mac::flat(&img, S, free),
+        Art::Plain => {
+            out = RgbaImage::new(S, S);
+            imageops::overlay(&mut out, &fit(&img, S), 0, 0);
         }
     }
     let glass = glass.map(|g| {
@@ -739,6 +824,7 @@ pub fn fit(img: &RgbaImage, s: u32) -> RgbaImage {
 }
 
 /// Premultiplied source-over; `imageops::overlay` expects straight alpha.
+#[cfg(test)]
 fn over(dst: &mut RgbaImage, src: &RgbaImage, off: u32) {
     for (x, y, s) in src.enumerate_pixels() {
         let d = dst.get_pixel_mut(x + off, y + off);
@@ -752,6 +838,19 @@ fn over(dst: &mut RgbaImage, src: &RgbaImage, off: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_dark_top_lies_behind_every_window() {
+        let (r, top) = ((5, 30, 950, 990), (9, (0, 0, 1920, 150)));
+        assert_eq!(Live::Wallpaper(r).above_wallpaper(top), Live::Windows(r, vec![top]));
+        let w = (7, (100, 100, 300, 300));
+        assert_eq!(
+            Live::Windows(r, vec![w]).above_wallpaper(top),
+            Live::Windows(r, vec![top, w])
+        );
+        // One that doesn't reach it, such as in a lower corner, is none of its business.
+        let low = Live::Wallpaper((5, 530, 950, 490));
+        assert_eq!(low.clone().above_wallpaper(top), low);
+    }
     #[test]
     fn windows_belong_to_the_monitor_most_of_them_is_on() {
         let d = |main, rect| win::Display {
@@ -916,13 +1015,21 @@ mod tests {
     }
     #[test]
     fn text_stays_readable_on_any_backdrop() {
-        let one = |v: u8, dark| readable(&[v, v, v, 0], dark)[0];
-        assert!(one(255, true) <= 106 && one(40, true) == 40 && one(0, false) >= 149 && one(230, false) == 230);
+        let with = |v: u8, dark, darken| made_readable(&[v, v, v, 0], dark, darken)[0];
+        let one = |v, dark| with(v, dark, 0.75);
+        assert!(one(255, true) <= 145 && one(20, true) == 20 && one(0, false) >= 110 && one(235, false) == 235);
+        // White text over pure white still has 3 : 1, and nothing happens where it is turned off.
+        let light = ((one(255, true) as f32 / 255.0 + 0.055) / 1.055).powf(2.4);
+        assert!(1.05 / (light + 0.05) >= 3.0);
+        assert!(with(255, true, 1.0) == 108 && (0..=255).all(|v| with(v, true, 0.0) == v));
+        // A light wallpaper keeps its contrast instead of turning into one gray.
+        let (white, petal, leaf) = (one(240, true), one(170, true), one(90, true));
+        assert!(white > petal + 20 && petal > leaf + 20, "{white} {petal} {leaf}");
         assert!(
             (0..255).all(|v| one(v, true) <= one(v + 1, true) && one(v, false) <= one(v + 1, false)),
             "no bands"
         );
-        let red = readable(&[255, 60, 60, 0], true);
+        let red = made_readable(&[255, 60, 60, 0], true, 0.75);
         assert!(red[0] > 3 * red[1], "colours stay: {red:?}");
     }
     #[test]
@@ -1078,13 +1185,18 @@ mod tests {
                 println!("no icon for {id}");
                 continue;
             };
-            for (r, art) in [Art::Mac, Art::MacGlass, Art::Mac, Art::MacGlass]
+            for (r, art) in [Art::Mac, Art::Tile, Art::MacGlass, Art::MacGlass]
                 .into_iter()
                 .enumerate()
             {
                 let a = build_icon(&raw, art, id.starts_with("::")).art[2].clone();
                 let a = RgbaImage::from_raw(256, 256, a.pixels().iter().flat_map(|c| c.to_array()).collect()).unwrap();
-                let a = imageops::resize(&a, 96, 96, imageops::FilterType::CatmullRom);
+                let mut a = imageops::resize(&a, 96, 96, imageops::FilterType::CatmullRom);
+                if r == 3 {
+                    a.pixels_mut().for_each(|p| {
+                        (p.0[0], p.0[1]) = ((p.0[0] as f32 * 0.35) as u8, (p.0[1] as f32 * 0.7) as u8);
+                    });
+                }
                 let mut part = imageops::crop_imm(&o, 8 + 104 * i as u32, 8 + 112 * r as u32, 96, 96).to_image();
                 over(&mut part, &a, 0);
                 imageops::replace(&mut o, &part, 8 + 104 * i as i64, 8 + 112 * r as i64);

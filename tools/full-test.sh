@@ -12,7 +12,7 @@ if [ $# -gt 0 ]; then group "$@"; set -- "$@"; else
   # Times are only right when little else is going on.
   group times_and_triggers every_control_of_the_settings
   group dock_looks glass_looks bar_looks panel_looks
-  group other_monitors
+  group other_monitors memory
   group small_displays middle_displays large_displays
 fi
 grep -hE 'BAD|panicked|checks,' "$out"/*.txt

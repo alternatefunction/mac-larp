@@ -1,8 +1,12 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! mac larp: a macOS-style menu bar, dock and search for Windows.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod accent;
 mod appmenu;
 mod banners;
 mod bar;
+mod beat;
+mod bright;
 mod clear;
 mod clock;
 mod config;
@@ -10,14 +14,19 @@ mod control;
 mod dock;
 #[cfg(all(test, feature = "offscreen"))]
 mod everything;
+mod fade;
+mod fill;
 mod float;
 mod glyph;
 mod gpu;
+mod handles;
 mod icons;
 mod index;
 mod keys;
+mod level;
 mod links;
 mod live;
+mod login;
 mod mac;
 mod menu;
 mod nearby;
@@ -29,19 +38,24 @@ mod screens;
 mod search;
 mod settings;
 mod shipped;
+mod sight;
 mod skin;
 mod stage;
 mod start;
 mod switch;
 mod system;
+mod tile;
 mod toast;
 mod tray;
 mod uimenu;
+mod update;
 mod win;
 mod worker;
+mod zoom;
 
 use bar::Press;
 use config::{Config, Pin};
+use control::Show;
 use dock::{Click, Dock, Item, Shared};
 use links::Kind;
 use menu::{Act, Anchor, Entry, Owner, Popup, item};
@@ -68,11 +82,32 @@ struct Ui {
     switch: switch::Switcher,
     notes: notes::Center,
     popups: popups::Popups,
+    level: level::Popup,
+    tile: tile::Preview,
     settings: Option<settings::Settings>,
     extras: Vec<screens::Extra>,
 }
+impl Ui {
+    /// Keeps the menu bar and the dock above a full-screen app that wants to be on top as well.
+    fn stay_above(&self) {
+        for h in [self.bar.hwnd, self.dock.hwnd]
+            .into_iter()
+            .chain(self.extras.iter().flat_map(|e| [e.bar.hwnd, e.dock.hwnd]))
+        {
+            win::stay_on_top(h);
+        }
+    }
+}
 
 struct Main {
+    /// When to ask for a new version again.
+    ask_at: Instant,
+    /// What keeps the sides free of maximized windows.
+    sides: fill::Sides,
+    /// The menu bar has asked to hear what is playing.
+    follows: bool,
+    /// The app in front, as the player was last told.
+    front: String,
     shared: Shared,
     ui: Option<Ui>,
     applied: Config,
@@ -80,10 +115,10 @@ struct Main {
     clock: clock::Clock,
     /// What auto-hide was set to before we hid the taskbar.
     taskbar: Option<bool>,
-    /// When the hidden taskbar was last checked.
     /// Explorer's taskbar, to notice a new one.
     shell: isize,
     started: Instant,
+    /// When the hidden taskbar was last checked.
     checked: Instant,
     open_settings: bool,
     /// Which of the other monitors the open menu or panel belongs to; None is the main one.
@@ -204,7 +239,8 @@ impl Main {
             let (w, h) = chrome(el, "mac larp Dock", true);
             let dock = Dock::new(&u.gpu, w, h, n);
             let (w, h) = chrome(el, "mac larp Menu Bar", false);
-            let bar = bar::Bar::new(&u.gpu, w, h, n);
+            let (fw, fh) = chrome(el, "mac larp Fade", false);
+            let bar = bar::Bar::new(&u.gpu, w, h, n, fade::Fade::new(&u.gpu, fw, fh));
             let mut e = screens::Extra::new(n, d.clone(), sh, bar, dock);
             e.with(sh, |b, k, sh| {
                 k.style(sh);
@@ -232,20 +268,37 @@ impl Main {
 
     fn act(&mut self, el: &ActiveEventLoop, act: Act) {
         use windows::Win32::UI::WindowsAndMessaging::{SW_MAXIMIZE, SW_RESTORE};
+        config::detail(|| match &act {
+            // What is copied is nobody's business.
+            Act::Copy(_) => "does: Copy".into(),
+            a => format!("does: {a:?}"),
+        });
         match act {
             Act::Open(t) => win::open(&t),
+            Act::Verb(t, v) => win::verb(&t, v),
+            Act::Copy(t) => win::copy_text(&t),
             Act::Reveal(p) => win::reveal(&p),
             Act::Launch(id) => self.launch(&id),
             Act::Activate(h) => self.raise(h),
+            Act::Beside(h, s, at) => {
+                self.leave_full(h);
+                match fill::ahead(h, s, at, stage::last_seen(h)) {
+                    Some(to) => stage::land(h, to),
+                    None => stage::raise(h),
+                }
+                fill::join(h, s, at);
+            }
             Act::Close(v) => v.into_iter().for_each(win::close),
             Act::Exit(v) => win::quit(&v),
             Act::Office(h, k, id, hint) => office::run(h, k, id, hint),
             Act::Force(v) => win::force_quit(&v),
             Act::Minimize(v) => v.into_iter().for_each(stage::lower),
+            Act::Zoom(h) if fill::toggle(h) => {}
             Act::Zoom(h) => win::show(h, if win::is_maximized(h) { SW_RESTORE } else { SW_MAXIMIZE }),
             Act::Command(h, m, w, l) => win::command(h, m, w, l),
             Act::Pick(h, name) => uimenu::choose_control(h, name),
             Act::Choose(h, path) => uimenu::choose(h, path),
+            Act::Read(h, path) => uimenu::choose_read(h, path),
             Act::Keys(k) => win::send_keys(&k),
             Act::Pin(id, name) => {
                 let p = self.shared.cfg.pins.get_or_insert_default();
@@ -335,9 +388,17 @@ impl Main {
         stage::follow(all.into_iter());
     }
     fn raise(&mut self, h: isize) {
+        self.leave_full(h);
+        stage::raise(h);
+    }
+    fn leave_full(&mut self, h: isize) {
+        // The bar and the dock were only out over that app; they aren't there any more when one comes back to it.
+        if search::leave_for(h) && std::mem::take(&mut self.shared.pinned) {
+            self.shared.leaves = Some(Instant::now());
+            self.place_all();
+        }
         // Its icon may have moved since the last look.
         self.places();
-        stage::raise(h);
     }
 
     fn open_item(&mut self, it: Item) {
@@ -441,6 +502,10 @@ impl Main {
                 .with_corner_preference(CornerPreference::Round);
             let w = Arc::new(el.create_window(a).expect("window"));
             u.settings = Some(settings::Settings::new(&u.gpu, w, zoom));
+            #[cfg(feature = "offscreen")]
+            if let Some(s) = &u.settings {
+                win::never_in_front(handle(&s.window));
+            }
         }
         if let Some(s) = &u.settings {
             s.window.set_minimized(false);
@@ -457,6 +522,10 @@ impl Main {
             return;
         }
         let Some(u) = &mut self.ui else { return };
+        accent::update(new);
+        skin::set_feel(new.feel);
+        worker::set_darken(new.glass.darken);
+        config::set_detail(new.detail);
         let art = new.dock.art() != old.dock.art();
         let key = |c: &Config| c.search.enabled.then_some((c.search.key, c.search.fullscreen));
         let key = key(new) != key(old);
@@ -478,7 +547,7 @@ impl Main {
             (
                 c.dock.clone(),
                 c.bar.clone(),
-                c.glass.backdrop,
+                (c.glass.backdrop, c.glass.darken),
                 c.hide_taskbar,
                 c.text.labels,
             )
@@ -517,21 +586,71 @@ impl Main {
         let s = &self.shared.cfg.search;
         search::shortcut(
             self.shared.worker.proxy(),
-            (s.enabled && (s.fullscreen || !self.shared.snap.fullscreen)).then_some(s.key),
+            (s.enabled && self.search_may()).then_some(s.key),
         );
     }
+    /// The Windows key is the way out of a full-screen app, so the search is there with the bar and the dock.
+    fn search_may(&self) -> bool {
+        self.shared.cfg.search.fullscreen || !self.shared.full()
+    }
 
-    /// The search, or the Start menu.
-    fn show_search(&mut self, start: bool) {
+    /// Every menu bar and dock takes its place, or leaves.
+    fn place_all(&mut self) {
+        let Some(u) = &mut self.ui else { return };
+        let sh = &mut self.shared;
+        u.bar.arrange(&u.gpu, sh);
+        u.dock.arrange(&u.gpu, sh);
+        for e in &mut u.extras {
+            e.with(sh, |b, d, sh| {
+                b.arrange(&u.gpu, sh);
+                d.arrange(&u.gpu, sh);
+            });
+        }
+    }
+    /// The Windows key: brings out the menu bar and the dock where they are hidden, over full-screen apps too, and
+    /// the next time lets them go back.
+    fn summon(&mut self) {
+        let Some(u) = &mut self.ui else { return };
+        let sh = &mut self.shared;
+        if sh.pinned {
+            (sh.pinned, sh.leaves) = (false, Some(Instant::now()));
+            search::give_back();
+            return self.place_all();
+        }
+        let away = u.bar.unseen(sh)
+            || u.dock.unseen(sh)
+            || u.extras
+                .iter_mut()
+                .any(|e| e.with(sh, |b, d, sh| b.unseen(sh) || d.unseen(sh)));
+        if !away {
+            return;
+        }
+        (sh.pinned, sh.leaves) = (true, None);
+        let ours = if sh.cfg.bar.enabled { u.bar.hwnd } else { u.dock.hwnd };
+        let full = sh.snap.fullscreen;
+        if full {
+            stage::remember(search::in_front(win::foreground()));
+        }
+        self.place_all();
+        self.search_key();
+        if let Some(u) = &self.ui {
+            u.stay_above();
+        }
+        if full {
+            search::hold(ours);
+        }
+    }
+
+    fn show_search(&mut self) {
         self.at = self.inside.map(|i| i.0);
         let Some(u) = &mut self.ui else { return };
-        if self.shared.snap.fullscreen && !start && !self.shared.cfg.search.fullscreen {
+        if self.shared.full() && !self.shared.cfg.search.fullscreen {
             return;
         }
         u.popup.close();
         u.notes.close();
         u.control.close(&self.shared);
-        u.search.toggle(&u.gpu, &self.shared, start);
+        u.search.toggle(&u.gpu, &self.shared);
     }
 
     fn quit(&mut self) {
@@ -540,8 +659,15 @@ impl Main {
         }
         stage::quit();
         win::hide_start(false);
+        win::give_search_back();
+        win::give_switcher_back();
+        win::give_snap_back();
+        win::give_shadow_back();
+        win::hide_notices(false);
+        system::end_quiet();
         system::undim();
         banners::on(Some(std::process::id()));
+        self.sides.close();
         if let Some(u) = &mut self.ui {
             u.dock.close();
             u.bar.close();
@@ -589,7 +715,8 @@ impl ApplicationHandler<Event> for Main {
         let (w, h) = chrome(el, "mac larp", true);
         let dock = Dock::new(&gpu, w, h, 0);
         let (w, h) = chrome(el, "mac larp Menu Bar", false);
-        let bar = bar::Bar::new(&gpu, w, h, 0);
+        let (fw, fh) = chrome(el, "mac larp Fade", false);
+        let bar = bar::Bar::new(&gpu, w, h, 0, fade::Fade::new(&gpu, fw, fh));
         let (w, h) = chrome(el, "mac larp Menu", false);
         let popup = Popup::new(&gpu, w, h);
         let (w, h) = chrome(el, "mac larp Submenu", false);
@@ -607,6 +734,11 @@ impl ApplicationHandler<Event> for Main {
         let notes = notes::Center::new(&gpu, w, h, self.shared.worker.proxy().clone());
         let (w, h) = chrome(el, "mac larp Notifications", false);
         let popups = popups::Popups::new(&gpu, w, h, notes.tx.clone());
+        let (w, h) = chrome(el, "mac larp Volume", false);
+        let level = level::Popup::new(&gpu, w, h);
+        let (w, h) = chrome(el, "mac larp Tile", false);
+        let tile = tile::Preview::new(&gpu, w, h);
+        tile::tell(self.shared.worker.proxy());
         stage::start();
         uimenu::start(self.shared.worker.proxy().clone());
         self.ui = Some(Ui {
@@ -621,6 +753,8 @@ impl ApplicationHandler<Event> for Main {
             switch,
             notes,
             popups,
+            level,
+            tile,
             settings: None,
             extras: vec![],
         });
@@ -652,15 +786,32 @@ impl ApplicationHandler<Event> for Main {
         match e {
             Event::Snapshot(s) => {
                 let place = (s.fullscreen, s.screen) != (sh.snap.fullscreen, sh.snap.screen);
+                // One has gone from the full-screen app to another: they were only out over that one.
+                let front = win::foreground();
+                if sh.pinned && sh.snap.fullscreen && !s.fullscreen && front != 0 && !win::is_ours(front) {
+                    search::leave_for(front);
+                    (sh.pinned, sh.leaves) = (false, Some(Instant::now()));
+                }
                 let dark = s.dark != sh.snap.dark;
                 if u.search.open && s.windows != sh.snap.windows {
                     u.search.again();
                 }
                 sh.snap = s;
+                let (b, m) = (&sh.cfg.bar, &sh.cfg.monitors);
+                let follows = b.enabled && b.playing || m.enabled && m.bar && m.playing.unwrap_or(b.playing);
+                if follows != std::mem::replace(&mut self.follows, follows) {
+                    let _ = sh.system.send(system::Cmd::Follow(follows));
+                }
+                let front = sh.snap.windows.iter().find(|w| w.hwnd == sh.snap.foreground);
+                if let Some(w) = front.filter(|w| w.app != self.front) {
+                    self.front = w.app.clone();
+                    let _ = sh.system.send(system::Cmd::Front(w.app.clone()));
+                }
                 if !sh.snap.displays.is_empty() {
                     self.walls.retain(|w| sh.snap.displays.iter().any(|d| d.rect == w.0));
                 }
                 self.homes.retain(|h, _| sh.snap.windows.iter().any(|w| w.hwnd == *h));
+                sh.badges.retain(|b| win::exists(b.window));
                 for w in &sh.snap.windows {
                     if let Some(f) = w.frame {
                         self.homes.insert(w.hwnd, sh.snap.home(f));
@@ -741,6 +892,7 @@ impl ApplicationHandler<Event> for Main {
                 let s = win::screen();
                 if at == (s.left, s.top, s.right, s.bottom) {
                     sh.wallpaper = Some(w.clone());
+                    accent::wallpaper(&w);
                     u.dock.wallpaper(&u.gpu, sh);
                     u.bar.wallpaper(&u.gpu, sh);
                 }
@@ -755,6 +907,7 @@ impl ApplicationHandler<Event> for Main {
                 match who {
                     worker::Glass::Dock(0) => u.dock.live(&u.gpu, sh, px.as_deref(), r),
                     worker::Glass::Bar(0) => u.bar.live(&u.gpu, sh, px.as_deref(), r),
+                    worker::Glass::Top(0) => u.bar.top(px, r),
                     worker::Glass::Dock(n) => {
                         if let Some(e) = u.extras.iter_mut().find(|e| e.n == n) {
                             e.with(sh, |_, d, sh| d.live(&u.gpu, sh, px.as_deref(), r))
@@ -765,6 +918,11 @@ impl ApplicationHandler<Event> for Main {
                             e.with(sh, |b, _, sh| b.live(&u.gpu, sh, px.as_deref(), r))
                         }
                     }
+                    worker::Glass::Top(n) => {
+                        if let Some(e) = u.extras.iter_mut().find(|e| e.n == n) {
+                            e.bar.top(px, r)
+                        }
+                    }
                     worker::Glass::Popup => {
                         u.popup.live(&u.gpu, px.as_deref(), r);
                         u.control.live(&u.gpu, px.as_deref(), r);
@@ -773,12 +931,30 @@ impl ApplicationHandler<Event> for Main {
                         u.switch.float.live(&u.gpu, px.as_deref(), r);
                         u.notes.float.live(&u.gpu, px.as_deref(), r);
                     }
-                    worker::Glass::Side => u.side.live(&u.gpu, px.as_deref(), r),
+                    worker::Glass::Side => {
+                        u.side.live(&u.gpu, px.as_deref(), r);
+                        u.popup.live(&u.gpu, px.as_deref(), r);
+                    }
                     worker::Glass::Notes => u.popups.float.live(&u.gpu, px.as_deref(), r),
+                    worker::Glass::Tile => u.tile.float.live(&u.gpu, px.as_deref(), r),
+                    worker::Glass::Level => u.level.float.live(&u.gpu, px.as_deref(), r),
                 }
             }
             Event::Logo(p) => sh.cfg.bar.logo = Some(p),
-            Event::Controls(s) => u.control.update(s),
+            Event::Controls(s) => {
+                let song = s.media.as_ref().map(|m| dock::Song {
+                    text: m.line(&control::app_name(sh, &m.id)),
+                    playing: m.playing,
+                });
+                if song != sh.song {
+                    sh.song = song;
+                    u.bar.mark();
+                    for e in &mut u.extras {
+                        e.bar.mark();
+                    }
+                }
+                u.control.update(*s)
+            }
             Event::Menus(h, v) => {
                 for e in &mut u.extras {
                     e.bar.menus(h, v.clone());
@@ -805,11 +981,44 @@ impl ApplicationHandler<Event> for Main {
             Event::Tray(v) => {
                 sh.tray = v;
                 u.bar.mark();
+                for e in &mut u.extras {
+                    e.bar.mark();
+                }
+            }
+            Event::Badge(window, exe, art) => {
+                sh.badges.retain(|b| b.window != window && win::exists(b.window));
+                if let Some(art) = art {
+                    // A window in the tray isn't in the list.
+                    let app = sh.snap.windows.iter().find(|w| w.hwnd == window).map(|w| w.app.clone());
+                    let app = app.unwrap_or_else(|| win::resolve(None, &exe, &sh.apps).id);
+                    sh.badges.push(dock::Badge { window, app, art });
+                }
+                u.dock.mark();
+                for e in &mut u.extras {
+                    e.dock.mark();
+                }
+            }
+            Event::Beside(h, s) => {
+                let free = fill::free_beside(h, s);
+                if free.is_some() {
+                    u.popup.close();
+                    u.search.close();
+                }
+                u.switch.beside(sh, h, s, free)
+            }
+            Event::Tile(t) => u.tile.show(&u.gpu, sh, t.filter(|_| sh.cfg.tiling.preview)),
+            Event::Level(l) => {
+                // Beside what is open in that corner, and not at all while the Control Center shows the same.
+                if !u.control.open {
+                    let left = [&u.popups.float, &u.notes.float].map(|f| f.open.then(|| f.place().0));
+                    let under = u.bar.hour_left();
+                    u.level.tell(&u.gpu, sh, l, left.into_iter().flatten().min(), under);
+                }
             }
             Event::OpenSettings => self.show_settings(el),
             Event::Search => {
                 u.search.elsewhere();
-                self.show_search(false)
+                self.show_search()
             }
             Event::Start | Event::OtherStart => {
                 let key = matches!(e, Event::Start);
@@ -825,7 +1034,27 @@ impl ApplicationHandler<Event> for Main {
                         })
                     });
                     self.close_all();
-                    self.show_search(true)
+                    if let Some(u) = &mut self.ui {
+                        u.search.close();
+                    }
+                    self.summon()
+                }
+            }
+            Event::Update => {
+                if let Some(s) = &mut u.settings {
+                    s.next = Instant::now();
+                }
+            }
+            Event::Center => {
+                let open = u.notes.float.open;
+                self.close_all();
+                if let Some(u) = &mut self.ui
+                    && !open
+                {
+                    u.search.close();
+                    u.popups.close();
+                    u.notes.elsewhere();
+                    u.notes.toggle(&u.gpu, &self.shared);
                 }
             }
             Event::Switch(s) => {
@@ -899,6 +1128,10 @@ impl Main {
         }
         if id == u.search.window.id() {
             u.search.event(&e);
+            // Whatever is typed goes to the search, not to the menu of what it found.
+            if matches!(e, WindowEvent::KeyboardInput { .. }) && u.popup.owner == Some(Owner::Search) {
+                u.popup.close();
+            }
             if e == WindowEvent::CloseRequested {
                 u.search.close();
             }
@@ -1017,7 +1250,11 @@ impl Main {
                     };
                     match to {
                         Some((order, hide)) => {
-                            let b = &mut self.shared.cfg.bar;
+                            // They have one order on all monitors.
+                            let b = match self.inside {
+                                Some((n, _)) => u.extras[n].main_bar(),
+                                None => &mut self.shared.cfg.bar,
+                            };
                             b.tray_order = bar::reorder(&b.tray_order, &order);
                             let v = &mut b.tray_hidden;
                             v.retain(|n| *n != i.name);
@@ -1058,19 +1295,25 @@ impl Main {
                             u.bar.click(i, true, c);
                         }
                     }
+                } else if id == u.bar.window.id() && button == MouseButton::Right && !down && u.bar.on_song(c) {
+                    // The one that is shown, whichever the keyboard's key would reach.
+                    if let Some(s) = &self.shared.song {
+                        let _ = self.shared.system.send(system::Cmd::Play(!s.playing));
+                    }
                 } else if id == u.bar.window.id()
-                    && button == MouseButton::Right
-                    && !down
-                    && let Some(k) = u.bar.right(c)
+                    && matches!((button, down), (MouseButton::Left, true) | (MouseButton::Right, false))
                 {
-                    u.popup.close();
-                    u.control.close(&self.shared);
-                    win::send_keys(k);
-                } else if id == u.bar.window.id() && button == MouseButton::Left && down {
-                    let press = u.bar.press(c);
+                    let press = if down { u.bar.press(c) } else { u.bar.right(c) };
                     if matches!(
                         press,
-                        Some(Press::Menu(..) | Press::Notes | Press::Control(..) | Press::Networks(..))
+                        Some(
+                            Press::Menu(..)
+                                | Press::Notes
+                                | Press::Calendar
+                                | Press::Control(..)
+                                | Press::Networks(..)
+                                | Press::Player(..)
+                        )
                     ) {
                         win::close_shell();
                     }
@@ -1101,12 +1344,16 @@ impl Main {
                                 let _ = self.shared.system.send(crate::system::Cmd::Mic(on));
                             }
                         }
-                        Some(Press::Search) => self.show_search(false),
-                        Some(Press::Notes) => {
+                        Some(Press::Search) => self.show_search(),
+                        Some(p @ (Press::Notes | Press::Calendar)) => {
                             u.popup.close();
                             u.control.close(&self.shared);
                             u.popups.close();
-                            u.notes.toggle(&u.gpu, &self.shared);
+                            if matches!(p, Press::Calendar) {
+                                u.notes.toggle_calendar(&u.gpu, &self.shared);
+                            } else {
+                                u.notes.toggle(&u.gpu, &self.shared);
+                            }
                         }
                         Some(Press::Keys(k)) => {
                             u.popup.close();
@@ -1115,11 +1362,15 @@ impl Main {
                         }
                         Some(Press::Control(x, y)) => {
                             u.popup.close();
-                            u.control.toggle(&u.gpu, &mut self.shared, x, y, None);
+                            u.control.toggle(&u.gpu, &mut self.shared, x, y, Show::Tiles);
                         }
                         Some(Press::Networks(x, y)) => {
                             u.popup.close();
-                            u.control.toggle(&u.gpu, &mut self.shared, x, y, Some(Kind::Wifi));
+                            u.control.toggle(&u.gpu, &mut self.shared, x, y, Show::List(Kind::Wifi));
+                        }
+                        Some(Press::Player(x, y)) => {
+                            u.popup.close();
+                            u.control.toggle(&u.gpu, &mut self.shared, x, y, Show::Player);
                         }
                         None => {}
                     }
@@ -1139,6 +1390,10 @@ impl Main {
                     && let Some(a) = u.popup.click(c)
                 {
                     u.side.close();
+                    // These change something without going anywhere.
+                    if !matches!(a, Act::Pin(..) | Act::Unpin(_) | Act::Copy(_)) {
+                        u.search.close();
+                    }
                     self.chosen(el, a);
                 } else if id == u.side.window.id()
                     && button == MouseButton::Left
@@ -1172,6 +1427,22 @@ impl Main {
         {
             u.gpu.device.destroy();
         }
+        if self
+            .shared
+            .leaves
+            .is_some_and(|t| t.elapsed() > Duration::from_millis(350))
+        {
+            self.shared.leaves = None;
+            self.place_all();
+            self.search_key();
+        }
+        let giving = search::giving_back();
+        // A click on the full-screen app sends them back as well.
+        let choosing = self.ui.as_ref().is_some_and(|u| u.switch.on);
+        if self.shared.pinned && !choosing && search::went_back() {
+            self.summon();
+        }
+        let Some(u) = &mut self.ui else { return };
         let now = Instant::now();
         // Once for every picture the display shows; whatever else woke us can wait that long.
         let Some(dt) = self.clock.step() else {
@@ -1198,6 +1469,13 @@ impl Main {
             let m = u.bar.menu(i, &self.shared);
             u.popup
                 .open(&u.gpu, &self.shared, Owner::Bar(i), Anchor::Below(x, y), m);
+        }
+        if u.popup.owner == Some(Owner::Search) {
+            if u.search.open {
+                u.search.has_menu();
+            } else {
+                u.popup.close();
+            }
         }
         let beside = u.side.owner.is_some() && u.side.inside(c);
         let mut busy = {
@@ -1239,11 +1517,24 @@ impl Main {
             u.search.tick(&u.gpu, &self.shared, dt)
         };
         busy |= moves;
+        if let Some(((x, y), m)) = u.search.menu(&self.shared) {
+            u.popup
+                .open(&u.gpu, &self.shared, Owner::Search, Anchor::Below(x, y), m);
+            win::stay_on_top(u.popup.hwnd);
+            u.search.has_menu();
+        }
         busy |= {
             let _t = clock::timed("notes step");
             u.notes.tick(&u.gpu, &self.shared, dt, c)
         };
-        u.notes.popups(self.shared.cfg.notes.popups);
+        let n = &self.shared.cfg.notes;
+        u.notes.popups(n.popups, n.hide);
+        let quiet = n.quiet && (self.shared.snap.fullscreen || !self.shared.snap.full.is_empty());
+        if quiet != self.shared.quiet {
+            self.shared.quiet = quiet;
+            let _ = self.shared.system.send(system::Cmd::Quiet(quiet));
+        }
+        busy |= self.shared.leaves.is_some() || giving;
         let owner = u
             .popup
             .owner
@@ -1287,26 +1578,36 @@ impl Main {
                 u.notes.float.open || u.notes.float.fading(),
             )
         };
+        busy |= {
+            let _t = clock::timed("volume step");
+            u.level.tick(&u.gpu, &self.shared, dt) | u.tile.tick(&u.gpu, dt)
+        };
         // What is open belongs to one of the bars or docks.
         let of = |i: Option<usize>| owner.clone().filter(|_| self.at == i);
         u.dock.peeking = u.peek.float.open && self.at.is_none();
-        u.bar.center = self.shared.cfg.notes.center;
+        let n = &self.shared.cfg.notes;
+        (u.bar.center, u.bar.clicks) = (n.center, (n.clock_left, n.clock_right));
         index::set(
             self.shared.worker.proxy(),
             self.shared.cfg.search.enabled && self.shared.cfg.search.files,
         );
         let d = &self.shared.cfg.dock;
         stage::set_style(d.shrink, d.shrink_speed);
-        let docks = d.enabled && !self.shared.snap.fullscreen
+        fill::set_glide(!self.shared.cfg.reduce_motion);
+        let docks = d.enabled && !self.shared.full()
             || self.shared.cfg.monitors.dock
                 && u.extras
                     .iter()
                     .any(|e| !self.shared.snap.full.contains(&e.display.rect));
+        keys::choosing(u.switch.choosing() && u.switch.float.open);
+        win::replace_search(self.shared.cfg.search.enabled);
         keys::set(
             self.shared.worker.proxy(),
             self.shared.cfg.start.enabled,
             // Over full-screen games and videos too.
             self.shared.cfg.switch.enabled,
+            self.shared.cfg.notes.center,
+            self.shared.cfg.level.enabled,
         );
         stage::set_on(d.minimize && docks && !self.shared.cfg.reduce_motion);
         busy |= {
@@ -1323,7 +1624,8 @@ impl Main {
             let (own, peek) = (of(Some(i)), u.peek.float.open && self.at == Some(i));
             busy |= e.tick(&mut self.shared, dt, |b, d, sh, dt| {
                 d.peeking = peek;
-                b.center = sh.cfg.notes.center;
+                let n = &sh.cfg.notes;
+                (b.center, b.clicks) = (n.center, (n.clock_left, n.clock_right));
                 let moves = d.tick(&u.gpu, sh, dt, c, own == Some(Owner::Dock));
                 b.tick(&u.gpu, sh, dt, c, own.clone()) | moves
             });
@@ -1334,9 +1636,9 @@ impl Main {
         self.shared.settings = u.settings.as_ref().map_or(0, |s| handle(&s.window));
         let open = if u.control.open {
             Some(u.control.place())
-        } else if u.search.open || u.search.fading() {
+        } else if u.search.open {
             Some(u.search.place())
-        } else if u.notes.float.open || u.notes.float.fading() {
+        } else if u.notes.float.open {
             Some(u.notes.float.place())
         } else if u.switch.float.open {
             Some(u.switch.float.place())
@@ -1345,24 +1647,103 @@ impl Main {
         } else {
             owner.as_ref().map(|_| u.popup.place())
         };
-        let side = u.side.owner.is_some().then(|| u.side.place());
+        // What still fades out only matters while nothing else is open.
+        let open = open.or_else(|| {
+            [
+                (u.control.fading(), u.control.place()),
+                (u.search.fading(), u.search.place()),
+                (u.notes.float.fading(), u.notes.float.place()),
+                (u.peek.float.fading(), u.peek.float.place()),
+                (u.popup.fading(), u.popup.place()),
+            ]
+            .into_iter()
+            .find(|p| p.0)
+            .map(|p| p.1)
+        });
+        // Over the search the menu is the second one, too.
+        let over = u.popup.owner == Some(Owner::Search);
+        let side = if over {
+            Some(u.popup.place())
+        } else {
+            u.side.owner.is_some().then(|| u.side.place())
+        };
         let notes = u.popups.float.open.then(|| u.popups.float.place());
+        let level = (u.level.float.open || u.level.float.fading()).then(|| u.level.float.place());
+        let tile = u.tile.float.open.then(|| u.tile.float.place());
+        let (x, y, w, h) = u.search.place();
+        let searching = (u.search.hwnd, (x, y, x + w, y + h));
         for (glass, r) in [
             (worker::Glass::Popup, open),
             (worker::Glass::Side, side),
             (worker::Glass::Notes, notes),
+            (worker::Glass::Level, level),
+            (worker::Glass::Tile, tile),
         ] {
             self.shared.worker.watch(
                 glass,
                 r.map_or(worker::Live::Off, |r| {
-                    self.shared
-                        .behind(&skin::Skin::menus(&self.shared.cfg, self.shared.dark()), r)
+                    if glass == worker::Glass::Tile {
+                        let live = self.shared.seen(r).without(u.tile.dragged());
+                        // Without the dark top behind the bars it would look cut off where that ends.
+                        return std::iter::once(&u.bar)
+                            .chain(u.extras.iter().map(|e| &e.bar))
+                            .filter_map(|b| b.dark_top())
+                            .fold(live, |l, p| l.above_wallpaper(p));
+                    }
+                    let live = self
+                        .shared
+                        .behind(&skin::Skin::menus(&self.shared.cfg, self.shared.dark()), r);
+                    if over && glass == worker::Glass::Side {
+                        live.under(searching)
+                    } else {
+                        live
+                    }
                 }),
             );
         }
         if self.checked.elapsed() > Duration::from_millis(200) {
             let _t = clock::timed("taskbar");
             self.checked = now;
+            worker::set_darken(self.shared.cfg.glass.darken);
+            config::set_detail(self.shared.cfg.detail);
+            if accent::update(&self.shared.cfg) | skin::set_feel(self.shared.cfg.feel) {
+                u.control.mark();
+                u.notes.mark();
+                u.dock.mark();
+                for e in &mut u.extras {
+                    e.dock.mark();
+                }
+                if let Some(s) = &mut u.settings {
+                    s.next = now;
+                }
+            }
+            {
+                let (c, all) = (&self.shared.cfg, &self.shared.snap.displays);
+                let ours: Vec<&win::Display> = all
+                    .iter()
+                    .filter(|d| d.main || u.extras.iter().any(|e| e.display.id == d.id))
+                    .collect();
+                win::keep_shadow_off(!c.shadow);
+                if !ours.is_empty() {
+                    self.sides.keep(
+                        c.round,
+                        c.tiles.then_some(c.tiling),
+                        c.sides.unwrap_or(c.dock.gap),
+                        &ours,
+                    );
+                }
+                // Our own window isn't heard of like those of others.
+                if self.shared.settings != 0 {
+                    fill::heard(self.shared.settings);
+                }
+            }
+            if self.shared.cfg.updates && now >= self.ask_at {
+                self.ask_at = now + Duration::from_secs(24 * 3600);
+                update::check(self.shared.worker.proxy(), false);
+            }
+            if self.shared.pinned {
+                u.stay_above();
+            }
             let shell = win::taskbar().map_or(0, |h| h.0 as isize);
             // A new taskbar means Explorer was restarted: the space we had reserved is gone.
             if shell != 0
@@ -1373,6 +1754,7 @@ impl Main {
                 config::log("Explorer was restarted");
                 u.bar.forgotten();
                 u.dock.forgotten();
+                self.sides.close();
                 u.bar.arrange(&u.gpu, &self.shared);
                 u.dock.arrange(&u.gpu, &self.shared);
                 for e in &mut u.extras {
@@ -1391,6 +1773,7 @@ impl Main {
             if self.shared.cfg.start.enabled {
                 win::hide_start(true);
             }
+            win::hide_search();
         }
         self.clock.done(busy);
         let mut wake = if busy || owner.as_ref().is_some_and(|o| *o != Owner::Search) {
@@ -1427,6 +1810,10 @@ fn helper_run(pid: u32, what: Option<&str>) {
     let from = Instant::now();
     let code = win::wait_for(pid);
     win::hide_start(false);
+    win::give_search_back();
+    win::give_switcher_back();
+    win::give_snap_back();
+    win::give_shadow_back();
     if what != Some("-") {
         return win::restore_taskbar(what == Some("1"));
     }
@@ -1434,6 +1821,8 @@ fn helper_run(pid: u32, what: Option<&str>) {
     let again =
         code.is_some_and(win::crashed) && from.elapsed() > Duration::from_secs(if win::AWAY == 0 { 60 } else { 5 });
     banners::on(Some(pid));
+    win::hide_notices(false);
+    system::end_quiet();
     // A dimmed display stays dimmed: the new one knows what it was before.
     if !again {
         return system::undim();
@@ -1454,7 +1843,9 @@ fn main() {
         }
         return;
     }
-    let Some(instance) = win::single_instance() else { return };
+    let Some(instance) = win::single_instance() else {
+        return;
+    };
     std::panic::set_hook(Box::new(|e| {
         config::log(&format!(
             "crashed in {}: {e}",
@@ -1463,7 +1854,15 @@ fn main() {
     }));
     let el = EventLoop::<Event>::with_user_event().build().expect("event loop");
     if win::AWAY == 0 {
+        if args.get(1).map(String::as_str) == Some(login::ARG) {
+            login::wait_for_the_desktop();
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_secs(30));
+                win::usual_priority();
+            });
+        }
         win::rename_login_item();
+        login::from_the_list();
     }
     let cfg = Config::load();
     let worker = Worker::start(el.create_proxy(), instance);
@@ -1481,6 +1880,11 @@ fn main() {
             links,
             wallpaper: None,
             tray: vec![],
+            badges: vec![],
+            song: None,
+            pinned: false,
+            leaves: None,
+            quiet: false,
             bars: vec![],
         },
         ui: None,
@@ -1498,6 +1902,10 @@ fn main() {
         walls: vec![],
         homes: Default::default(),
         taps: Default::default(),
+        follows: false,
+        front: String::new(),
+        ask_at: Instant::now() + Duration::from_secs(20),
+        sides: Default::default(),
     };
     if let Err(e) = el.run_app(&mut app) {
         config::log(&format!("stopped: {e}"));

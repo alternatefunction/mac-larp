@@ -1,3 +1,4 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 // Gives a program its icon, version and manifest, without any tool besides the linker.
 // Included by the build scripts of the app and of the installer.
 use std::path::Path;
@@ -73,7 +74,7 @@ fn version(file: &str, about: &str) -> Vec<u8> {
         ("FileDescription", about),
         ("FileVersion", &text),
         ("InternalName", file),
-        ("LegalCopyright", "MIT License"),
+        ("LegalCopyright", "© 2026 alternatefunction. All rights reserved."),
         ("OriginalFilename", file),
         ("ProductName", "mac larp"),
         ("ProductVersion", &text),

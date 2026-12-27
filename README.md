@@ -4,32 +4,35 @@ this is entirely vibecoded, since this is something im doing for my own use and 
 
 ![A desktop with the menu bar and the dock of mac larp](assets/screenshot.webp)
 
-A macOS-style menu bar, dock, Start menu, window switcher and search for Windows 11.
+A macOS-style menu bar, dock, search, Control Center and window tiling for Windows 11.
 
 mac larp replaces the Windows taskbar while it runs. Everything is drawn as live glass over whatever is on your screen, at the refresh rate of your display. Quit it, and Windows looks the way it did before.
 
 ## Install
 
-1. Download `mac-larp-setup-0.7.0.exe` from the latest release.
+1. Download `mac-larp-setup-0.8.0.exe` from the [latest release](https://github.com/alternatefunction/mac-larp/releases/latest).
 2. Run it and press **Install**.
 
-It installs for your user only and needs no administrator rights. The installer isn't signed, so Windows may warn about an unknown publisher: choose **More info**, then **Run anyway**.
+It installs for your user only and needs no administrator rights. The installer isn't signed, so Windows may warn about an unknown publisher: choose **More info**, then **Run anyway**. The release also has a `.sha256` file to check the download with.
 
 You need Windows 11 on a 64-bit PC with a DirectX 12 graphics card.
 
-To **update**, run the newer installer; your settings stay. To **remove** it, use Windows Settings > Apps > Installed apps. The uninstaller asks whether your settings should go too.
+From 0.8 on, mac larp **updates** itself: a dot on the settings means there is a new version, and one click installs it. From 0.7, run the new installer once. Your settings stay. To **remove** it, use Windows Settings > Apps > Installed apps.
 
 ## What it does
 
 | | |
 |---|---|
-| **Dock** | Click to open, switch or minimize. Drag to reorder, drag off to remove, drop a program on it to add it. Point at an open app to see its windows. Minimized windows bend into their icon like a genie. |
-| **Menu bar** | Shows the menus of the app in front, the tray icons, Wi-Fi, microphone, Control Center and the clock. |
-| **Start menu** | The Windows key opens the search with a list of all your apps below it. Press it again to hide it. |
+| **Menu bar** | The menus of the app in front, the song or video that plays, tray icons, battery, Wi-Fi, microphone, Control Center and the clock. |
+| **Dock** | Click to open, switch or minimize. Drag to reorder, drag off to remove, drop a program on it to add it. Point at an open app to see its windows. |
+| **Search** | Alt + Space. Finds apps, open windows, files, folders and Windows settings, and does sums. Right-click a result to run it as administrator, show it in File Explorer and more. |
+| **Tiling** | Drag a window to an edge, a corner or the top, or use Win + an arrow key. Windows keep their round corners and leave room around them. Then choose what goes beside it. |
+| **Player** | Click the song in the menu bar for its cover, the controls and a visualizer. |
+| **Control Center** | Wi-Fi, Bluetooth, Focus, brightness of every monitor, volume, media and more. Choose and arrange the controls yourself. |
+| **Notifications** | New ones pop up as glass, and Windows' own never show. Do Not Disturb goes on by itself in full-screen apps. |
+| **Volume and brightness** | The keys bring up a small glass popup instead of Windows' own. |
 | **Alt + Tab** | Live previews of your windows, or large app icons. |
-| **Search** | Win + Space finds apps, open windows, files, folders and Windows settings, and does sums. |
-| **Control Center** | Wi-Fi, Bluetooth, Focus, brightness, volume, media and more. Choose and arrange the controls yourself. |
-| **Notifications** | New ones pop up as glass. The clock opens the Notification Center with a calendar. |
+| **Full-screen apps and games** | The Windows key brings out the menu bar and the dock over them, and puts them away again. |
 | **Other monitors** | Each can have its own dock and menu bar. |
 
 Open the settings with **mac larp settings** in the first menu of the menu bar, by right-clicking the dock, or by starting mac larp again.
@@ -38,55 +41,39 @@ Open the settings with **mac larp settings** in the first menu of the menu bar, 
 
 | Keys | What happens |
 |---|---|
-| Windows key | Shows or hides Start. Over an open search, only the list of apps comes. |
-| Win + Space | Shows or hides the search. Settings > Search has other shortcuts. |
+| Windows key | Brings out the menu bar and the dock where they are hidden. Again, and they go back. |
+| Alt + Space | Shows or hides the search. Settings > Search has other shortcuts. |
 | Alt + Tab | Switches windows. Hold Alt and use Tab, the arrow keys or the mouse; Delete closes a window, Esc cancels. |
-| Win + Left or Right | Snaps a window to that half of the screen, as always in Windows. |
-| Win + Up | Maximizes a window, as always in Windows. |
-| Win + Down | Minimizes a window into the dock; Win + Up right after it brings it back. A maximized or snapped window first changes its size or place, as always in Windows. |
+| Win + an arrow key | Puts the window in a half or a corner. Win + Up maximizes it, Win + Down minimizes it into the dock. |
+| Win + N | Opens the Notification Center. |
 | Shift in an app's menu | Turns Quit into Force Quit. |
 
 ### Looks
 
 - **Materials**: liquid glass, opaque, tinted or acrylic, for the dock and the menu bar separately.
 - **App icons**: original, white on glass, or on macOS-style tiles in color, in clear glass or in one tint.
-- **Tray icons**: in the color of the menu bar's text, in a color of yours, or as they are.
+- **Accent color**: from your wallpaper, one you pick, or Windows' own.
+- **Shadow behind windows**: Windows' own is off while mac larp runs. Settings > Tiling turns it on again.
 - **Hiding**: the dock and the menu bar can each hide always, or only when a window needs the room.
 
 ## Good to know
 
-- **Programs running as administrator**: Windows doesn't let other programs see the keys pressed there. With one in front, Windows' own Alt + Tab opens, and Start may come a moment later.
-- **Full-screen games and videos** hide the dock and the menu bar. Alt + Tab works over them, unless the game runs as administrator.
-- **Win + Space** no longer switches the keyboard language. Use Alt + Shift, or pick another shortcut for the search.
-- **Brightness** needs a monitor that can be dimmed over its cable (DDC/CI).
+- **Programs running as administrator**: Windows doesn't let other programs see the keys pressed there, so with one in front Windows' own Alt + Tab opens.
+- **Brightness** of monitors is set over their cable (DDC/CI). Where a display can't be set, its picture is darkened instead.
 - **Do Not Disturb** uses an undocumented part of Windows, so a Windows update could break that switch.
 - **Notifications with buttons** or a reply box show only their text.
 - **Tray icons, notification popups and search** are on the main monitor.
 - **Font**: the menu bar uses SF Pro if it is installed in Windows, and Inter or Segoe UI if not.
 - **Search** keeps the names of your files in memory, about 55 MB per million files. They never leave your PC. Choosing the web result opens a Google search in your browser; Settings > Search turns it off.
 
-Settings are stored in `%USERPROFILE%\.maclarp`. If something goes wrong, `log.txt` in there is the first place to look.
+Settings are stored in `%USERPROFILE%\.maclarp`. If something goes wrong, the settings can copy the log for you to send.
 
-## Build it yourself
+## Copyright
 
-You need [Rust](https://rustup.rs) (1.100 or newer) and the C++ build tools of Visual Studio.
+Copyright © 2026 alternatefunction. All rights reserved.
 
-```powershell
-cargo build --release
-```
+You can use the releases for free and read the code. Copying it, changing it, or publishing it or anything based on it needs my written permission: see [LICENSE](LICENSE).
 
-This makes `target\release\maclarp.exe`, which runs from anywhere. The installer also needs Python 3:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File tools\build-installer.ps1
-```
-
-If linking fails with `LNK1104`, the folder's path is too long for the linker: set `CARGO_TARGET_DIR` to something short, such as `C:\t`.
-
-[CONTRIBUTING.md](CONTRIBUTING.md) explains how the code is laid out and tested.
-
-## License
-
-[MIT](LICENSE). The glass is drawn by [liquid-rust](https://github.com/al1h3n/liquid-rust). The installer brings the licenses of all packages along as `LICENSES.txt`.
+The glass is drawn by [liquid-rust](https://github.com/al1h3n/liquid-rust). The installer brings the licenses of all packages along as `LICENSES.txt`.
 
 mac larp is not made by, connected to or endorsed by Apple. macOS is a trademark of Apple Inc.

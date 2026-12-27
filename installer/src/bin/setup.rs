@@ -1,3 +1,4 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! Installs mac larp for the current user: `maclarp-setup.exe [--quiet] [--no-start] [--no-login] [--dir FOLDER]`.
 #![windows_subsystem = "windows"]
 use maclarp_setup::*;
@@ -32,7 +33,7 @@ fn install(args: Args) -> Result<()> {
         None => default_folder()?,
     };
     // An update keeps what was chosen.
-    let mut login = !args.no_login && (before.is_none() || read(RUN, w!("mac larp")).is_some());
+    let mut login = !args.no_login && (before.is_none() || read(RUN, w!("mac larp")).is_some() || has_task());
     if !args.quiet {
         let (title, button) = match &before {
             None => (format!("Install {NAME} {VERSION}?"), "Install"),
@@ -55,6 +56,8 @@ fn install(args: Args) -> Result<()> {
     let app = dir.join(APP);
     link(&app)?;
     list(&dir)?;
+    // The app makes a new one, for where it is now.
+    forget_task();
     if login {
         write(RUN, w!("mac larp"), &format!("\"{}\"", app.display()))?;
     } else {

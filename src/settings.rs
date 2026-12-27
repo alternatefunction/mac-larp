@@ -1,3 +1,4 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! The settings window. Every change applies to the real dock at once.
 use crate::config::*;
 use crate::control;
@@ -25,9 +26,10 @@ enum Page {
     Notes,
     Search,
     Start,
+    Tiling,
     Monitors,
 }
-const PAGES: [(Page, &str, &str); 11] = [
+const PAGES: [(Page, &str, &str); 12] = [
     (Page::General, "General", "\u{E713}"),
     (Page::Looks, "Appearance", "\u{E771}"),
     (Page::Material, "Materials", "\u{E790}"),
@@ -37,21 +39,23 @@ const PAGES: [(Page, &str, &str); 11] = [
     (Page::Control, "Control Center", "\u{E9E9}"),
     (Page::Notes, "Notifications", "\u{EA8F}"),
     (Page::Search, "Search", "\u{E721}"),
-    (Page::Start, "Start and Alt + Tab", "\u{ECA5}"),
-    (Page::Monitors, "Multi-monitor", "\u{E7F4}"),
+    (Page::Start, "Windows", "\u{ECA5}"),
+    (Page::Tiling, "Tiling", "\u{E89F}"),
+    (Page::Monitors, "Other monitors", "\u{E7F4}"),
 ];
 /// Headings of the list of pages, and the page each one is above.
 const GROUPS: [(Page, &str); 4] = [
     (Page::General, "mac larp"),
     (Page::Dock, "Dock"),
     (Page::Bar, "Menu bar and panels"),
-    (Page::Monitors, "Other monitors"),
+    (Page::Start, "Windows and monitors"),
 ];
 /// Every setting, its symbol and where it is: for the symbols on the cards and for the search.
 const ALL: &[(&str, &str, Page)] = &[
     ("Show the dock", "\u{E75B}", Page::Dock),
     ("Icon style", "\u{E771}", Page::Dock),
     ("Icon color", "\u{E790}", Page::Dock),
+    ("Icons in the accent color", "\u{E790}", Page::Dock),
     ("Icon size", "\u{E740}", Page::Dock),
     ("Magnification", "\u{E71E}", Page::Dock),
     ("Magnified size", "\u{E8A3}", Page::Dock),
@@ -75,13 +79,19 @@ const ALL: &[(&str, &str, Page)] = &[
     ("Show the menu bar", "\u{E90E}", Page::Bar),
     ("Height", "\u{E74A}", Page::Bar),
     ("App menus", "\u{E700}", Page::Bar),
+    ("Text color", "\u{E8D3}", Page::Bar),
     ("Logo", "\u{E91B}", Page::Bar),
+    ("Logo size", "\u{E91B}", Page::Bar),
     ("Make it white", "\u{E793}", Page::Bar),
     ("Hide the menu bar", "\u{ED1A}", Page::Bar),
     ("Hide speed", "\u{EC4A}", Page::Bar),
     ("Show the date", "\u{E787}", Page::Bar),
     ("24-hour time", "\u{E823}", Page::Bar),
     ("Show seconds", "\u{E916}", Page::Bar),
+    ("What's playing", "\u{E8D6}", Page::Bar),
+    ("Also while paused", "\u{E769}", Page::Bar),
+    ("Song name length", "\u{E8D2}", Page::Bar),
+    ("Darker top", "\u{E793}", Page::Bar),
     ("Search icon", "\u{E721}", Page::Bar),
     ("Tray icons", "\u{E71D}", Page::Bar),
     ("Tray icon style", "\u{E771}", Page::Bar),
@@ -90,6 +100,7 @@ const ALL: &[(&str, &str, Page)] = &[
     ("Microphone", "\u{E720}", Page::Bar),
     ("Volume", "\u{E767}", Page::Bar),
     ("Battery", "\u{E83F}", Page::Bar),
+    ("Battery percentage", "\u{E83F}", Page::Bar),
     ("Dock material", "\u{E75B}", Page::Material),
     ("Menu bar material", "\u{E90E}", Page::Material),
     ("Opacity", "\u{E793}", Page::Material),
@@ -98,6 +109,7 @@ const ALL: &[(&str, &str, Page)] = &[
     ("Color", "\u{E790}", Page::Material),
     ("Preset", "\u{E771}", Page::Material),
     ("Clear to tinted", "\u{E793}", Page::Material),
+    ("Darken bright wallpapers", "\u{E793}", Page::Material),
     ("Glass tint", "\u{E790}", Page::Material),
     ("Tint color", "\u{E790}", Page::Material),
     ("Tint strength", "\u{E793}", Page::Material),
@@ -116,22 +128,30 @@ const ALL: &[(&str, &str, Page)] = &[
     ("Dim Display brightness", "\u{EC8A}", Page::Control),
     ("Dim in", "\u{E708}", Page::Control),
     ("Dim out", "\u{E706}", Page::Control),
-    ("Replace Windows' popups", "\u{EA8F}", Page::Notes),
+    ("Hide Windows' notifications", "\u{ED1A}", Page::Notes),
+    ("Do Not Disturb in full screen", "\u{E708}", Page::Notes),
+    ("Show our own popups", "\u{EA8F}", Page::Notes),
     ("Time on screen", "\u{E823}", Page::Notes),
     ("Popups at once", "\u{E8A9}", Page::Notes),
     ("Popup size", "\u{E740}", Page::Notes),
     ("Show what they say", "\u{E8BD}", Page::Notes),
     ("Show over full-screen apps", "\u{E7FC}", Page::Notes),
     ("Try it", "\u{E768}", Page::Notes),
-    ("Open from the clock", "\u{E823}", Page::Notes),
+    ("Replace Windows' Notification Center", "\u{E823}", Page::Notes),
+    ("Left click on the clock", "\u{E823}", Page::Notes),
+    ("Right click on the clock", "\u{E787}", Page::Notes),
     ("Calendar", "\u{E787}", Page::Notes),
     ("Notifications of each app", "\u{E713}", Page::Notes),
     ("Search with a shortcut", "\u{E721}", Page::Search),
     ("Shortcut", "\u{E765}", Page::Search),
     ("Open over full-screen apps", "\u{E7FC}", Page::Search),
+    ("All Apps button", "\u{E71D}", Page::Search),
     ("Files and folders", "\u{E8B7}", Page::Search),
     ("Search the web", "\u{E774}", Page::Search),
-    ("Open with the Windows key", "\u{E782}", Page::Start),
+    ("Windows key shows the bar and dock", crate::glyph::WINDOWS, Page::Start),
+    ("Our own volume and brightness popup", "\u{E995}", Page::Start),
+    ("Stays for", "\u{E916}", Page::Start),
+    ("Size of the popup", "\u{E740}", Page::Start),
     ("Replace Alt + Tab", "\u{E7C4}", Page::Start),
     ("Show", "\u{E8A9}", Page::Start),
     ("Switcher size", "\u{E740}", Page::Start),
@@ -140,17 +160,45 @@ const ALL: &[(&str, &str, Page)] = &[
     ("Hide the menu bar", "\u{ED1A}", Page::Monitors),
     ("App name and menus on each monitor", "\u{E700}", Page::Monitors),
     ("Control Center on other monitors", "\u{E9E9}", Page::Monitors),
+    ("What's playing", "\u{E8D6}", Page::Monitors),
+    ("Search icon", "\u{E721}", Page::Monitors),
+    ("Tray icons", "\u{E71D}", Page::Monitors),
+    ("Network", "\u{E701}", Page::Monitors),
+    ("Microphone", "\u{E720}", Page::Monitors),
+    ("Volume", "\u{E767}", Page::Monitors),
+    ("Battery", "\u{E83F}", Page::Monitors),
     ("Dock on other monitors", "\u{E75B}", Page::Monitors),
     ("Hide the dock", "\u{ED1A}", Page::Monitors),
     ("Hide speed", "\u{EC4A}", Page::Monitors),
     ("Theme", "\u{E793}", Page::Looks),
+    ("Accent color", "\u{E790}", Page::Looks),
+    ("Your color", "\u{E790}", Page::Looks),
     ("Reduce motion", "\u{E7AD}", Page::Looks),
     ("Menu bar text", "\u{E8D2}", Page::Looks),
     ("Menu text", "\u{E8D2}", Page::Looks),
     ("App name text", "\u{E8D2}", Page::Looks),
-    ("Size of this window", "\u{E740}", Page::Looks),
-    ("Hide the Windows taskbar", "\u{E75B}", Page::General),
+    ("Size of this window", "\u{E740}", Page::General),
+    ("Fade speed", "\u{EC4A}", Page::Looks),
+    ("Accent in menus", "\u{E793}", Page::Looks),
+    ("Hide the Windows taskbar", "\u{E75B}", Page::Start),
     ("Open at login", "\u{E7E8}", Page::General),
+    ("Version", "\u{E777}", Page::General),
+    ("Round corners and room at the sides", "\u{E922}", Page::Tiling),
+    ("Shadow behind windows", "\u{E7C4}", Page::Tiling),
+    ("Windows side by side", "\u{E89F}", Page::Tiling),
+    ("Room between windows", "\u{E89F}", Page::Tiling),
+    ("Windows key and arrows", "\u{E765}", Page::Tiling),
+    ("Drag to an edge", "\u{E7C2}", Page::Tiling),
+    ("Drag to the top to maximize", "\u{E922}", Page::Tiling),
+    ("Drag to a corner", "\u{E7C2}", Page::Tiling),
+    ("Show where it goes", "\u{E890}", Page::Tiling),
+    ("Transparency of the preview", "\u{E890}", Page::Tiling),
+    ("Brightness of the preview", "\u{E706}", Page::Tiling),
+    ("Choose what goes beside it", "\u{E8A9}", Page::Tiling),
+    ("Room at the sides", "\u{E922}", Page::Tiling),
+    ("Look for updates by itself", "\u{E774}", Page::General),
+    ("Detailed log", "\u{E9D9}", Page::General),
+    ("Log", "\u{E8A5}", Page::General),
     ("Restore default settings", "\u{E777}", Page::General),
 ];
 const SIZE: (f64, f64) = (1000.0, 700.0);
@@ -158,6 +206,16 @@ const SIZE: (f64, f64) = (1000.0, 700.0);
 const NAV: f32 = 264.0;
 const SIDE: f32 = 36.0;
 const TITLE: f32 = 44.0;
+const BADGE: f32 = 20.0;
+
+/// The app's own icon, `px` pixels large.
+fn badge(px: u32) -> Option<egui::ColorImage> {
+    let i = image::load_from_memory(include_bytes!("../assets/maclarp.png")).ok()?;
+    let i = i
+        .resize_exact(px, px, image::imageops::FilterType::Lanczos3)
+        .into_rgba8();
+    Some(egui::ColorImage::from_rgba_unmultiplied([px as usize; 2], i.as_raw()))
+}
 
 /// Scale of the window, never too large for a screen of `w` x `h` px.
 pub fn zoom(cfg: &Config, dpi: f64, w: f64, h: f64) -> f32 {
@@ -181,6 +239,8 @@ pub struct Settings {
     wanted: String,
     /// The softened wallpaper behind the window (Windows' Mica), and what it was made from.
     mica: Option<(usize, bool, TextureHandle, Vec<Color32>)>,
+    /// Our own icon beside the title, and how many pixels large it is.
+    badge: Option<(u32, TextureHandle)>,
     /// Puts the cursor in the search box of a page that was just opened.
     focus: bool,
     login: bool,
@@ -188,6 +248,7 @@ pub struct Settings {
     pub next: std::time::Instant,
     pub closed: bool,
     zoom: f32,
+    opened: std::time::Instant,
 }
 
 /// Windows 11's colours.
@@ -200,7 +261,7 @@ struct Theming {
 }
 impl Theming {
     fn new(dark: bool) -> Self {
-        let accent = win::accent_on(dark);
+        let accent = crate::accent::on(dark);
         Self {
             dark,
             accent,
@@ -278,13 +339,15 @@ impl Settings {
             search: String::new(),
             wanted: String::new(),
             mica: None,
+            badge: None,
             held: None,
             focus: false,
-            login: win::starts_at_login(),
+            login: crate::login::on(),
             textures: HashMap::new(),
             next: std::time::Instant::now(),
             closed: false,
             zoom,
+            opened: std::time::Instant::now(),
         }
     }
     pub fn forget_icons(&mut self) {
@@ -313,7 +376,9 @@ impl Settings {
     /// Follows the text size setting: the window grows from its middle and stays on its screen.
     fn rescale(&mut self, cfg: &Config) {
         let dpi = self.window.scale_factor();
-        let Some(m) = self.window.current_monitor() else { return };
+        let Some(m) = self.window.current_monitor() else {
+            return;
+        };
         let (at, room) = (m.position(), m.size());
         let z = zoom(cfg, dpi, room.width as f64, room.height as f64);
         if z == self.zoom {
@@ -416,6 +481,14 @@ impl Settings {
         ));
     }
 
+    /// Shows a page, by its place in the list; returns its name.
+    #[cfg(feature = "offscreen")]
+    pub fn turn_to(&mut self, n: usize) -> Option<&'static str> {
+        let (page, name, _) = PAGES.get(n)?;
+        self.go(*page);
+        self.next = std::time::Instant::now();
+        Some(name)
+    }
     fn go(&mut self, page: Page) {
         if self.page != page {
             self.held = None;
@@ -447,11 +520,16 @@ impl Settings {
             let _ = self.window.drag_window();
         }
         let logo = pos2(full.left() + 26.0, top.center().y);
-        for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-            ui.painter().rect_filled(
-                egui::Rect::from_center_size(logo + vec2(x, y) * 3.9, vec2(6.8, 6.8)),
-                1.0,
-                look.accent,
+        let px = (BADGE * ui.ctx().pixels_per_point()).round() as u32;
+        if self.badge.as_ref().is_none_or(|b| b.0 != px) {
+            self.badge = badge(px).map(|i| (px, ui.ctx().load_texture("badge", i, egui::TextureOptions::LINEAR)));
+        }
+        if let Some((_, t)) = &self.badge {
+            ui.painter().image(
+                t.id(),
+                egui::Rect::from_center_size(logo, vec2(BADGE, BADGE)),
+                egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
             );
         }
         ui.painter().text(
@@ -475,7 +553,7 @@ impl Settings {
                     if i == 0 {
                         Color32::from_rgb(196, 43, 28)
                     } else {
-                        look.over(15, 10)
+                        look.over(6, 6)
                     },
                 );
             }
@@ -513,14 +591,16 @@ impl Settings {
             nav.width(),
             look,
         );
-        let mut y = nav.top() + 52.0;
         let entry = |ui: &mut Ui, y: f32, tall: f32, name: &str, id: usize, on: bool| {
             let r = egui::Rect::from_min_size(pos2(nav.left(), y), vec2(nav.width(), tall));
             let resp = ui.interact(r, ui.scope_id().with(("nav", id)), Sense::click());
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, on, name));
             if on || resp.hovered() {
                 ui.painter()
-                    .rect_filled(r, 4.0, look.over(if on { 18 } else { 12 }, if on { 11 } else { 7 }));
+                    .rect_filled(r, 4.0, look.over(if on { 11 } else { 6 }, if on { 11 } else { 6 }));
+            }
+            if resp.gained_focus() {
+                resp.scroll_to_me(None);
             }
             if resp.has_focus() {
                 ui.painter()
@@ -530,94 +610,113 @@ impl Settings {
         };
         let q = self.wanted.trim().to_lowercase();
         let mut go = None;
-        if q.is_empty() {
-            for (i, (page, name, glyph)) in PAGES.into_iter().enumerate() {
-                let on = self.page == page;
-                if let Some((_, group)) = GROUPS.iter().find(|g| g.0 == page) {
-                    if i > 0 {
-                        y += 10.0;
+        let pages = egui::Rect::from_min_max(pos2(nav.left(), nav.top() + 48.0), nav.max);
+        let mut pages = ui.new_child(egui::UiBuilder::new().max_rect(pages).id_salt("pages"));
+        // In a small window there isn't room for all of them.
+        let list = egui::ScrollArea::vertical()
+            .id_salt(q.is_empty())
+            .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+        list.show(&mut pages, |ui| {
+            let top = ui.max_rect().top();
+            let mut y = top + 4.0;
+            if q.is_empty() {
+                for (i, (page, name, glyph)) in PAGES.into_iter().enumerate() {
+                    let on = self.page == page;
+                    if let Some((_, group)) = GROUPS.iter().find(|g| g.0 == page) {
+                        if i > 0 {
+                            y += 10.0;
+                        }
+                        ui.painter().text(
+                            pos2(nav.left() + 12.0, y + 12.0),
+                            Align2::LEFT_CENTER,
+                            *group,
+                            gpu::bold(12.0),
+                            look.faint(),
+                        );
+                        y += 28.0;
                     }
+                    let (r, clicked) = entry(ui, y, 36.0, name, i, on);
+                    let grow = ui
+                        .ctx()
+                        .animate_bool_with_time(ui.scope_id().with(("bar", i)), on, 0.15);
+                    if grow > 0.0 {
+                        ui.painter().rect_filled(
+                            egui::Rect::from_center_size(pos2(r.left() + 1.5, r.center().y), vec2(3.0, 16.0 * grow)),
+                            1.5,
+                            look.accent,
+                        );
+                    }
+                    ui.painter().text(
+                        pos2(r.left() + 24.0, r.center().y),
+                        Align2::CENTER_CENTER,
+                        glyph,
+                        gpu::icons(16.0),
+                        look.ink(),
+                    );
+                    ui.painter().text(
+                        pos2(r.left() + 46.0, r.center().y),
+                        Align2::LEFT_CENTER,
+                        name,
+                        gpu::font(14.0),
+                        look.ink(),
+                    );
+                    if page == Page::General && crate::update::found() {
+                        let t = (!sh.cfg.reduce_motion).then(|| {
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+                            self.opened.elapsed().as_secs_f32()
+                        });
+                        crate::update::dot(ui.painter(), pos2(r.right() - 16.0, r.center().y), 1.0, look.accent, t);
+                    }
+                    if clicked {
+                        go = Some(page);
+                    }
+                    y += 40.0;
+                }
+            } else {
+                let found = matching(&q);
+                if found.is_empty() {
                     ui.painter().text(
                         pos2(nav.left() + 12.0, y + 12.0),
                         Align2::LEFT_CENTER,
-                        *group,
-                        gpu::bold(12.0),
+                        "Nothing found",
+                        gpu::font(13.0),
                         look.faint(),
                     );
-                    y += 28.0;
                 }
-                let (r, clicked) = entry(ui, y, 36.0, name, i, on);
-                let grow = ui
-                    .ctx()
-                    .animate_bool_with_time(ui.scope_id().with(("bar", i)), on, 0.15);
-                if grow > 0.0 {
-                    ui.painter().rect_filled(
-                        egui::Rect::from_center_size(pos2(r.left() + 1.5, r.center().y), vec2(3.0, 16.0 * grow)),
-                        1.5,
-                        look.accent,
+                for (i, (name, glyph, page)) in found.into_iter().take(11).enumerate() {
+                    let (r, clicked) = entry(ui, y, 48.0, name, 100 + i, false);
+                    let under = PAGES.iter().find(|p| p.0 == *page).map_or("", |p| p.1);
+                    symbol(
+                        ui.painter(),
+                        pos2(r.left() + 24.0, r.center().y),
+                        glyph,
+                        16.0,
+                        look.ink(),
                     );
+                    ui.painter().with_clip_rect(r).text(
+                        pos2(r.left() + 46.0, r.center().y - 8.5),
+                        Align2::LEFT_CENTER,
+                        *name,
+                        gpu::font(13.5),
+                        look.ink(),
+                    );
+                    ui.painter().text(
+                        pos2(r.left() + 46.0, r.center().y + 9.0),
+                        Align2::LEFT_CENTER,
+                        under,
+                        gpu::font(12.0),
+                        look.faint(),
+                    );
+                    if clicked {
+                        go = Some(*page);
+                        aim(ui.ctx(), name);
+                    }
+                    y += 50.0;
                 }
-                ui.painter().text(
-                    pos2(r.left() + 24.0, r.center().y),
-                    Align2::CENTER_CENTER,
-                    glyph,
-                    gpu::icons(16.0),
-                    look.ink(),
-                );
-                ui.painter().text(
-                    pos2(r.left() + 46.0, r.center().y),
-                    Align2::LEFT_CENTER,
-                    name,
-                    gpu::font(14.0),
-                    look.ink(),
-                );
-                if clicked {
-                    go = Some(page);
-                }
-                y += 40.0;
             }
-        } else {
-            let found = matching(&q);
-            if found.is_empty() {
-                ui.painter().text(
-                    pos2(nav.left() + 12.0, y + 12.0),
-                    Align2::LEFT_CENTER,
-                    "Nothing found",
-                    gpu::font(13.0),
-                    look.faint(),
-                );
-            }
-            for (i, (name, glyph, page)) in found.into_iter().take(11).enumerate() {
-                let (r, clicked) = entry(ui, y, 48.0, name, 100 + i, false);
-                let under = PAGES.iter().find(|p| p.0 == *page).map_or("", |p| p.1);
-                ui.painter().text(
-                    pos2(r.left() + 24.0, r.center().y),
-                    Align2::CENTER_CENTER,
-                    *glyph,
-                    gpu::icons(16.0),
-                    look.ink(),
-                );
-                ui.painter().with_clip_rect(r).text(
-                    pos2(r.left() + 46.0, r.center().y - 8.5),
-                    Align2::LEFT_CENTER,
-                    *name,
-                    gpu::font(13.5),
-                    look.ink(),
-                );
-                ui.painter().text(
-                    pos2(r.left() + 46.0, r.center().y + 9.0),
-                    Align2::LEFT_CENTER,
-                    under,
-                    gpu::font(12.0),
-                    look.faint(),
-                );
-                if clicked {
-                    go = Some(*page);
-                    aim(ui.ctx(), name);
-                }
-                y += 50.0;
-            }
-        }
+            ui.allocate_space(vec2(nav.width(), y - top + 8.0));
+        });
         if let Some(p) = go {
             self.go(p);
             self.wanted.clear();
@@ -645,6 +744,7 @@ impl Settings {
         egui::ScrollArea::vertical()
             .id_salt(self.search.is_empty())
             .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .show(&mut body, |ui| {
                 ui.set_width(wide);
                 match self.page {
@@ -655,6 +755,7 @@ impl Settings {
                     Page::Notes => notes(ui, sh, look),
                     Page::Search => search(ui, sh, look),
                     Page::Start => start(ui, sh, look),
+                    Page::Tiling => tiling(ui, sh, look),
                     Page::Apps => self.apps(ui, sh, look),
                     Page::General => self.general(ui, sh, look),
                     Page::Looks => looks(ui, sh, look),
@@ -1006,6 +1107,7 @@ impl Settings {
             egui::ScrollArea::vertical()
                 .id_salt("found")
                 .auto_shrink([false, false])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                 .show(&mut area, |ui| {
                     const EACH: egui::Vec2 = vec2(100.0, 90.0);
                     let across = ((ui.available_width() / EACH.x) as usize).max(1);
@@ -1035,7 +1137,7 @@ impl Settings {
                             continue;
                         }
                         if resp.hovered() || resp.has_focus() {
-                            p.rect_filled(r.shrink(2.0), 6.0, look.over(14, 9));
+                            p.rect_filled(r.shrink(2.0), 6.0, look.over(6, 6));
                         }
                         let k = egui::Rect::from_center_size(pos2(r.center().x, r.top() + 32.0), vec2(44.0, 44.0));
                         p.circle_filled(k.center(), 22.0, look.over(28, 16));
@@ -1244,19 +1346,13 @@ impl Settings {
                 &mut self.login,
             );
             if was != self.login {
-                win::set_start_at_login(self.login);
-                self.login = win::starts_at_login();
+                crate::login::set(self.login);
+                self.login = crate::login::on();
             }
         });
-        card(ui, look, "Windows taskbar", |ui| {
-            toggle(
-                ui,
-                look,
-                "Hide the Windows taskbar",
-                "It comes back when mac larp quits",
-                &mut sh.cfg.hide_taskbar,
-            )
-        });
+        updates(ui, sh, look);
+        window(ui, sh, look);
+        logging(ui, sh, look);
         card(ui, look, "Reset", |ui| {
             row(
                 ui,
@@ -1276,32 +1372,7 @@ impl Settings {
     }
 }
 
-fn looks(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
-    card(ui, look, "Theme and motion", |ui| {
-        row(ui, look, "Theme", "Auto follows Windows", |ui| {
-            combo(
-                ui,
-                look,
-                &mut sh.cfg.theme,
-                &[(Theme::Auto, "Auto"), (Theme::Light, "Light"), (Theme::Dark, "Dark")],
-            )
-        });
-        toggle(
-            ui,
-            look,
-            "Reduce motion",
-            "No bouncing or sliding",
-            &mut sh.cfg.reduce_motion,
-        );
-    });
-    card(ui, look, "Text size", |ui| {
-        let t = &mut sh.cfg.text;
-        percent(ui, look, "Menu bar text", &mut t.bar, 0.7..=1.6);
-        percent(ui, look, "Menu text", &mut t.menus, 0.7..=2.0);
-        if sh.cfg.dock.labels {
-            percent(ui, look, "App name text", &mut t.labels, 0.7..=2.0);
-        }
-    });
+fn window(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
     card(ui, look, "Settings window", |ui| {
         let t = &mut sh.cfg.text;
         row(ui, look, "Size of this window", "", |ui| {
@@ -1312,6 +1383,120 @@ fn looks(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
                 &[(0.85, "85%"), (1.0, "100%"), (1.25, "125%"), (1.5, "150%")],
             )
         });
+    });
+}
+
+fn logging(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
+    card(ui, look, "Log", |ui| {
+        toggle(
+            ui,
+            look,
+            "Detailed log",
+            "Also notes what you click in mac larp, the apps in front, menus that are read, and what was slow. Never what you type.",
+            &mut sh.cfg.detail,
+        );
+        row(ui, look, "Log", "Copy it to send it when something goes wrong", |ui| {
+            if button(ui, "Copy") {
+                win::copy_text(&crate::config::report());
+            }
+            if button(ui, "Show file") {
+                win::reveal(&crate::config::log_file().to_string_lossy());
+            }
+        });
+    });
+}
+
+/// The version, and the way to the next one.
+fn updates(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
+    use crate::update::{self, State};
+    card(ui, look, "Updates", |ui| {
+        let state = update::state();
+        let note = match &state {
+            State::Idle => format!("mac larp {}", update::VERSION),
+            State::Checking => "Asking GitHub…".into(),
+            State::Latest => format!("mac larp {} is the latest", update::VERSION),
+            State::New(r) => format!("{} is out, you have {}", r.version, update::VERSION),
+            State::Loading(part) => format!("Downloading, {:.0}%", part * 100.0),
+            State::Starting => "Installing; mac larp comes back by itself".into(),
+            State::Failed(why) => why.clone(),
+        };
+        row(ui, look, "Version", &note, |ui| match state {
+            State::New(r) => {
+                let text = RichText::new("Update").color(look.on_accent);
+                let to = egui::Button::new(text).fill(look.accent).min_size(vec2(90.0, 32.0));
+                if ui.add(to).clicked() {
+                    update::install(sh.worker.proxy(), r.clone());
+                }
+                if button(ui, "What's new") {
+                    win::open(&r.page);
+                }
+            }
+            State::Checking | State::Loading(_) | State::Starting => {
+                ui.add(egui::Spinner::new().size(20.0).color(look.accent));
+            }
+            _ => {
+                if button(ui, "Check for updates") {
+                    update::check(sh.worker.proxy(), true);
+                }
+            }
+        });
+        toggle(
+            ui,
+            look,
+            "Look for updates by itself",
+            "Once a day. A dot on the settings tells of a new version.",
+            &mut sh.cfg.updates,
+        );
+    });
+}
+
+fn looks(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
+    card(ui, look, "Theme", |ui| {
+        row(ui, look, "Theme", "Auto follows Windows", |ui| {
+            combo(
+                ui,
+                look,
+                &mut sh.cfg.theme,
+                &[(Theme::Auto, "Auto"), (Theme::Light, "Light"), (Theme::Dark, "Dark")],
+            )
+        });
+    });
+    card(ui, look, "Accent color", |ui| {
+        row(
+            ui,
+            look,
+            "Accent color",
+            "Auto takes it from your wallpaper. It is in menus, Control Center, the calendar and here.",
+            |ui| {
+                combo(ui, look, &mut sh.cfg.accent, &crate::config::Accent::ALL);
+                let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), egui::Sense::hover());
+                ui.painter().circle_filled(r.center(), 8.0, look.accent);
+            },
+        );
+        if sh.cfg.accent == crate::config::Accent::Manual {
+            row(ui, look, "Your color", "", |ui| {
+                ui.color_edit_button_srgb(&mut sh.cfg.accent_rgb);
+            });
+        }
+        percent(ui, look, "Accent in menus", &mut sh.cfg.feel.menu, 0.2..=1.0);
+    });
+    card(ui, look, "Motion", |ui| {
+        toggle(
+            ui,
+            look,
+            "Reduce motion",
+            "No bouncing or sliding",
+            &mut sh.cfg.reduce_motion,
+        );
+        slide(ui, look, "Fade speed", &mut sh.cfg.feel.leave, 0.25..=3.0, 2, "x");
+    });
+    card(ui, look, "Text size", |ui| {
+        let t = &mut sh.cfg.text;
+        percent(ui, look, "Menu bar text", &mut t.bar, 0.7..=1.6);
+        percent(ui, look, "Menu text", &mut t.menus, 0.7..=2.0);
+        if sh.cfg.dock.labels {
+            percent(ui, look, "App name text", &mut t.labels, 0.7..=2.0);
+        }
     });
 }
 
@@ -1366,7 +1551,7 @@ fn monitors(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
             ui,
             look,
             "Menu bar on other monitors",
-            "With the logo and the time",
+            "With the logo, the time and the icons below",
             &mut m.bar,
         );
         if !m.bar {
@@ -1391,6 +1576,38 @@ fn monitors(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
         );
         toggle(ui, look, "Control Center on other monitors", "", &mut m.control);
     });
+    if m.bar {
+        let b = &sh.cfg.bar;
+        card(ui, look, "Icons on the right", |ui| {
+            for (label, note, main, own) in [
+                ("What's playing", "", b.playing, &mut m.playing),
+                ("Search icon", "", b.search, &mut m.search),
+                (
+                    "Tray icons",
+                    "In the style and order of the main monitor",
+                    b.tray,
+                    &mut m.tray,
+                ),
+                ("Network", "", b.network, &mut m.network),
+                (
+                    "Microphone",
+                    "Shows if it is muted. A click mutes or unmutes it.",
+                    b.mic,
+                    &mut m.mic,
+                ),
+                ("Volume", "", b.volume, &mut m.volume),
+                ("Battery", "Only on devices that have one", b.battery, &mut m.battery),
+            ] {
+                let was = own.unwrap_or(main);
+                let mut on = was;
+                toggle(ui, look, label, note, &mut on);
+                // The same as on the main monitor follows that one again.
+                if on != was {
+                    *own = (on != main).then_some(on);
+                }
+            }
+        });
+    }
     card(ui, look, "Dock", |ui| {
         toggle(ui, look, "Dock on other monitors", "With the same apps", &mut m.dock);
         if m.dock {
@@ -1415,7 +1632,10 @@ fn dock(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
         row(ui, look, "Icon style", "", |ui| {
             combo(ui, look, &mut d.look, &Look::ALL)
         });
-        if d.look == Look::MacTinted {
+        if d.look == Look::MonoTinted {
+            toggle(ui, look, "Icons in the accent color", "", &mut d.icon_accent);
+        }
+        if d.look.tinted() && !(d.look == Look::MonoTinted && d.icon_accent) {
             row(ui, look, "Icon color", "", |ui| {
                 ui.color_edit_button_srgb(&mut d.icon_tint);
             });
@@ -1579,6 +1799,7 @@ fn material(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
             g.apply_preset(p);
         }
         percent(ui, look, "Clear to tinted", &mut g.transparency, 0.0..=1.0);
+        percent(ui, look, "Darken bright wallpapers", &mut g.darken, 0.0..=1.0);
         toggle(ui, look, "Glass tint", "", &mut g.tint);
         if g.tint {
             row(ui, look, "Tint color", "", |ui| {
@@ -1603,12 +1824,28 @@ fn material(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
 
 fn notes(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
     let c = &mut sh.cfg.notes;
+    card(ui, look, "Windows", |ui| {
+        toggle(
+            ui,
+            look,
+            "Hide Windows' notifications",
+            "None of them show while mac larp runs. They are in our Notification Center, and come back when it quits.",
+            &mut c.hide,
+        );
+        toggle(
+            ui,
+            look,
+            "Do Not Disturb in full screen",
+            "On by itself in games and videos, and off again afterwards",
+            &mut c.quiet,
+        );
+    });
     card(ui, look, "Popups", |ui| {
         toggle(
             ui,
             look,
-            "Replace Windows' popups",
-            "Windows' own come back when this is off or mac larp quits",
+            "Show our own popups",
+            "New notifications slide in as glass at the top right",
             &mut c.popups,
         );
         if !c.popups {
@@ -1654,13 +1891,19 @@ fn notes(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
         toggle(
             ui,
             look,
-            "Open from the clock",
-            "Off opens Windows' own, as a right click always does",
+            "Replace Windows' Notification Center",
+            "Win + N opens it too. Off opens Windows' own.",
             &mut c.center,
         );
         if c.center {
-            toggle(ui, look, "Calendar", "", &mut c.calendar);
+            toggle(ui, look, "Calendar", "Below the notifications", &mut c.calendar);
         }
+        row(ui, look, "Left click on the clock", "", |ui| {
+            combo(ui, look, &mut c.clock_left, &crate::config::ClockClick::ALL)
+        });
+        row(ui, look, "Right click on the clock", "", |ui| {
+            combo(ui, look, &mut c.clock_right, &crate::config::ClockClick::ALL)
+        });
         row(
             ui,
             look,
@@ -1675,16 +1918,150 @@ fn notes(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
     });
 }
 
-fn start(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
-    let c = &mut sh.cfg.start;
-    card(ui, look, "Start menu", |ui| {
+/// Maximized windows and those side by side.
+fn tiling(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
+    let c = &mut sh.cfg;
+    card(ui, look, "Maximized windows", |ui| {
         toggle(
             ui,
             look,
-            "Open with the Windows key",
-            "Windows' own Start menu stays closed",
+            "Round corners and room at the sides",
+            "Maximize a window again to get its old size back",
+            &mut c.round,
+        );
+        if c.round {
+            let mut room = c.sides.unwrap_or(c.dock.gap);
+            let before = room;
+            slider(ui, look, "Room at the sides", &mut room, 0.0..=40.0, 0);
+            if room != before {
+                c.sides = Some(room);
+            }
+        }
+    });
+    card(ui, look, "All windows", |ui| {
+        toggle(
+            ui,
+            look,
+            "Shadow behind windows",
+            "The one Windows draws. It is back when mac larp quits.",
+            &mut c.shadow,
+        );
+    });
+    if !c.round {
+        return;
+    }
+    let room = c.sides.unwrap_or(c.dock.gap);
+    card(ui, look, "Tiling", |ui| {
+        toggle(
+            ui,
+            look,
+            "Windows side by side",
+            "In halves and quarters of the screen. Windows' own Snap is off meanwhile.",
+            &mut c.tiles,
+        );
+        if c.tiles {
+            let mut gap = c.tiling.gap.unwrap_or(room);
+            let before = gap;
+            slider(ui, look, "Room between windows", &mut gap, 0.0..=40.0, 0);
+            if gap != before {
+                c.tiling.gap = Some(gap);
+            }
+            toggle(
+                ui,
+                look,
+                "Choose what goes beside it",
+                "Shows your other windows in the free part. Click one, or use the arrow keys and Enter.",
+                &mut c.beside,
+            );
+            toggle(
+                ui,
+                look,
+                "Windows key and arrows",
+                "Left and right for halves, then up and down for quarters. Up alone maximizes.",
+                &mut c.tiling.keys,
+            );
+        }
+    });
+    if !c.tiles {
+        return;
+    }
+    let c = &mut c.tiling;
+    card(ui, look, "Dragging windows", |ui| {
+        toggle(
+            ui,
+            look,
+            "Drag to an edge",
+            "To the left or the right for half of the screen",
+            &mut c.drag,
+        );
+        if c.drag {
+            toggle(
+                ui,
+                look,
+                "Drag to the top to maximize",
+                "Push it against the menu bar",
+                &mut c.top,
+            );
+            toggle(
+                ui,
+                look,
+                "Drag to a corner",
+                "For a quarter of the screen",
+                &mut c.corners,
+            );
+            toggle(
+                ui,
+                look,
+                "Show where it goes",
+                "A light pane, before you let go of the window",
+                &mut c.preview,
+            );
+            if c.preview {
+                let mut clear = ((1.0 - c.opacity) * 100.0).round() / 100.0;
+                let was = clear;
+                percent(ui, look, "Transparency of the preview", &mut clear, 0.0..=0.95);
+                if clear != was {
+                    c.opacity = 1.0 - clear;
+                }
+                percent(ui, look, "Brightness of the preview", &mut c.brightness, 0.0..=1.0);
+            }
+        }
+    });
+}
+
+fn start(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
+    card(ui, look, "Windows taskbar", |ui| {
+        toggle(
+            ui,
+            look,
+            "Hide the Windows taskbar",
+            "It comes back when mac larp quits",
+            &mut sh.cfg.hide_taskbar,
+        )
+    });
+    let c = &mut sh.cfg.start;
+    card(ui, look, "Windows key", |ui| {
+        toggle(
+            ui,
+            look,
+            "Windows key shows the bar and dock",
+            "Wherever they are hidden, in full-screen games too. Press it again to hide them. Windows' own Start menu stays closed.",
             &mut c.enabled,
         );
+    });
+    let c = &mut sh.cfg.level;
+    card(ui, look, "Volume and brightness", |ui| {
+        toggle(
+            ui,
+            look,
+            "Our own volume and brightness popup",
+            "At the top right when you press the keys. Windows' own stays away.",
+            &mut c.enabled,
+        );
+        if c.enabled {
+            slide(ui, look, "Stays for", &mut c.seconds, 0.5..=5.0, 1, " s");
+            percent(ui, look, "Size of the popup", &mut c.size, 0.7..=1.6);
+        }
     });
     let c = &mut sh.cfg.switch;
     card(ui, look, "Window switcher", |ui| {
@@ -1739,6 +2116,15 @@ fn search(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
     if !c.enabled {
         return;
     }
+    card(ui, look, "Apps", |ui| {
+        toggle(
+            ui,
+            look,
+            "All Apps button",
+            "A small button below the empty search that lists every app",
+            &mut c.apps,
+        );
+    });
     card(ui, look, "Results", |ui| {
         toggle(
             ui,
@@ -1767,7 +2153,7 @@ fn bar(ui: &mut Ui, sh: &mut Shared, look: &Theming, window: isize) {
     card(ui, look, "", |ui| {
         toggle(ui, look, "Show the menu bar", "", &mut b.enabled)
     });
-    card(ui, look, "Layout", |ui| {
+    card(ui, look, "Look", |ui| {
         slider(ui, look, "Height", &mut b.height, 22.0..=48.0, 0);
         toggle(
             ui,
@@ -1776,40 +2162,34 @@ fn bar(ui: &mut Ui, sh: &mut Shared, look: &Theming, window: isize) {
             "The menus of the app in front, such as File and Edit",
             &mut b.menus,
         );
-    });
-    card(ui, look, "Logo", |ui| {
-        let name = b.logo.as_ref().map_or("Windows 11".into(), |p| {
-            std::path::Path::new(p)
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned()
-        });
-        row(ui, look, "Logo", &name, |ui| {
-            if button(ui, "Choose") {
-                worker.pick_logo(window);
-            }
-            if b.logo.is_some() && button(ui, "Windows 11") {
-                b.logo = None;
-            }
-        });
-        if b.logo.is_some() {
-            toggle(
-                ui,
-                look,
-                "Make it white",
-                "Also takes off a plain background",
-                &mut b.logo_white,
-            );
+        row(
+            ui,
+            look,
+            "Text color",
+            "Of the icons too. For Light, the top of a bright wallpaper gets darker.",
+            |ui| combo(ui, look, &mut b.text, &crate::config::TextColor::ALL),
+        );
+        if b.text == crate::config::TextColor::Light {
+            percent(ui, look, "Darker top", &mut b.shade, 0.0..=0.8);
         }
-    });
-    card(ui, look, "Hiding", |ui| {
-        hide(ui, look, "Hide the menu bar", "top", &mut b.hide, &mut b.hide_speed)
     });
     card(ui, look, "Date and time", |ui| {
         toggle(ui, look, "Show the date", "", &mut b.date);
         toggle(ui, look, "24-hour time", "", &mut b.clock_24h);
         toggle(ui, look, "Show seconds", "", &mut b.seconds);
+    });
+    card(ui, look, "Music and videos", |ui| {
+        toggle(
+            ui,
+            look,
+            "What's playing",
+            "Artist and song, or the title. Of several, the one of the app in front. A click opens the player, a right click pauses.",
+            &mut b.playing,
+        );
+        if b.playing {
+            toggle(ui, look, "Also while paused", "", &mut b.paused);
+            percent(ui, look, "Song name length", &mut b.song, 0.4..=2.5);
+        }
     });
     card(ui, look, "Icons on the right", |ui| {
         toggle(ui, look, "Search icon", "", &mut b.search);
@@ -1844,6 +2224,41 @@ fn bar(ui: &mut Ui, sh: &mut Shared, look: &Theming, window: isize) {
         );
         toggle(ui, look, "Volume", "", &mut b.volume);
         toggle(ui, look, "Battery", "Only on devices that have one", &mut b.battery);
+        if b.battery {
+            row(ui, look, "Battery percentage", "", |ui| {
+                combo(ui, look, &mut b.battery_look, &crate::config::BatteryLook::ALL)
+            });
+        }
+    });
+    card(ui, look, "Logo", |ui| {
+        let name = b.logo.as_ref().map_or("Windows 11".into(), |p| {
+            std::path::Path::new(p)
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        });
+        row(ui, look, "Logo", &name, |ui| {
+            if button(ui, "Choose") {
+                worker.pick_logo(window);
+            }
+            if b.logo.is_some() && button(ui, "Windows 11") {
+                b.logo = None;
+            }
+        });
+        if b.logo.is_some() {
+            toggle(
+                ui,
+                look,
+                "Make it white",
+                "Also takes off a plain background",
+                &mut b.logo_white,
+            );
+        }
+        percent(ui, look, "Logo size", &mut b.logo_size, 0.7..=1.6);
+    });
+    card(ui, look, "Hiding", |ui| {
+        hide(ui, look, "Hide the menu bar", "top", &mut b.hide, &mut b.hide_speed)
     });
 }
 
@@ -1885,7 +2300,7 @@ fn style(st: &mut egui::Style, look: &Theming) {
     v.text_edit_bg_color = Some(look.card());
     for (w, fill) in [
         (&mut v.widgets.inactive, look.over(16, 0)),
-        (&mut v.widgets.hovered, look.over(22, 8)),
+        (&mut v.widgets.hovered, look.over(22, 6)),
         (&mut v.widgets.active, look.over(10, 14)),
         (&mut v.widgets.open, look.over(16, 0)),
     ] {
@@ -1996,21 +2411,42 @@ fn list(ui: &mut Ui, look: &Theming, add: impl FnOnce(&mut Ui)) {
     plate(ui, look, "line", 48.0, add);
 }
 
+/// The symbol of a setting: from the icon font, but for the logo of Windows.
+fn symbol(p: &egui::Painter, at: egui::Pos2, glyph: &str, size: f32, ink: Color32) {
+    if glyph == crate::glyph::WINDOWS {
+        crate::glyph::icon(p, at, glyph, size, ink);
+    } else {
+        p.text(at, Align2::CENTER_CENTER, glyph, gpu::icons(size), ink);
+    }
+}
+/// The most room the words of a row take from the left.
+const WORDS: f32 = 370.0;
+/// The height of a row with this note, which may need more than one line.
+fn tall(ui: &Ui, note: &str) -> f32 {
+    if note.is_empty() {
+        return 52.0;
+    }
+    let of = |text: &str| {
+        let font = egui::FontId::proportional(12.0);
+        ui.painter().layout(text.into(), font, Color32::WHITE, WORDS).size().y
+    };
+    66.0 + of(note) - of("x")
+}
 fn row(ui: &mut Ui, look: &Theming, label: &str, note: &str, add: impl FnOnce(&mut Ui)) {
     if label.is_empty() {
         return caption(ui, look, note);
     }
-    let tall: f32 = if note.is_empty() { 52.0 } else { 66.0 };
+    let tall = tall(ui, note);
     plate(ui, look, label, tall, |ui| {
         if let Some(a) = ALL.iter().find(|a| a.0 == label) {
             let (r, _) = ui.allocate_exact_size(vec2(20.0, tall), Sense::hover());
-            ui.painter()
-                .text(r.center(), Align2::CENTER_CENTER, a.1, gpu::icons(18.0), look.ink());
+            symbol(ui.painter(), r.center(), a.1, 18.0, look.ink());
             ui.add_space(8.0);
         }
         ui.vertical(|ui| {
-            ui.set_max_width(370.0);
-            ui.add_space((tall - if note.is_empty() { 19.0 } else { 36.0 }) / 2.0);
+            ui.set_max_width(WORDS);
+            // Above them as much as below.
+            ui.add_space(if note.is_empty() { 16.5 } else { 15.0 });
             ui.label(RichText::new(label).color(look.ink()));
             if !note.is_empty() {
                 ui.label(RichText::new(note).size(12.0).color(look.faint()));
@@ -2144,16 +2580,13 @@ fn slide(
     });
 }
 fn percent(ui: &mut Ui, look: &Theming, label: &str, v: &mut f32, range: RangeInclusive<f32>) {
+    share(ui, look, label, v, range, 0);
+}
+/// A part of one, shown in percent.
+fn share(ui: &mut Ui, look: &Theming, label: &str, v: &mut f32, range: RangeInclusive<f32>, decimals: usize) {
     let mut p = *v * 100.0;
-    slide(
-        ui,
-        look,
-        label,
-        &mut p,
-        range.start() * 100.0..=range.end() * 100.0,
-        0,
-        "%",
-    );
+    let range = range.start() * 100.0..=range.end() * 100.0;
+    slide(ui, look, label, &mut p, range, decimals, "%");
     if (p - *v * 100.0).abs() > 0.01 {
         *v = p / 100.0;
     }
@@ -2162,7 +2595,9 @@ fn percent(ui: &mut Ui, look: &Theming, label: &str, v: &mut f32, range: RangeIn
 fn hide(ui: &mut Ui, look: &Theming, label: &str, edge: &str, v: &mut Hide, speed: &mut f32) {
     let note = match v {
         Hide::Never => String::new(),
-        Hide::Covered => format!("While a window is maximized or overlaps it. The {edge} edge brings it back."),
+        Hide::Covered => {
+            format!("While a window is maximized or overlaps it. The {edge} edge brings it back.")
+        }
         Hide::Always => format!("Move the pointer to the {edge} edge to bring it back."),
     };
     row(ui, look, label, &note, |ui| {
@@ -2208,10 +2643,7 @@ fn combo<T: PartialEq + Copy>(ui: &mut Ui, look: &Theming, v: &mut T, options: &
                     ui.painter().rect_filled(
                         r.shrink2(vec2(0.0, 1.0)),
                         4.0,
-                        look.over(
-                            if resp.hovered() { 21 } else { 15 },
-                            if resp.hovered() { 15 } else { 9 },
-                        ),
+                        look.over(if on { 11 } else { 6 }, if on { 11 } else { 6 }),
                     );
                 }
                 if on {
@@ -2472,7 +2904,7 @@ mod tests {
         {
             let (before, label) = (here.split(part).next().unwrap(), part.split('"').next().unwrap());
             if label.is_empty()
-                || !["row", "toggle", "slider", "percent"]
+                || !["row", "toggle", "slider", "percent", "slide", "share"]
                     .iter()
                     .any(|f| before.trim_end_matches("(ui, look, \"").ends_with(f))
             {
@@ -2486,9 +2918,36 @@ mod tests {
         }
     }
     #[test]
+    fn every_symbol_has_a_picture() {
+        let ctx = gpu::context();
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        let all = ALL.iter().map(|a| (a.0, a.1)).chain(PAGES.iter().map(|p| (p.1, p.2)));
+        for (name, glyph) in all.filter(|a| a.1 != crate::glyph::WINDOWS) {
+            assert!(
+                ctx.fonts_mut(|f| f.has_glyphs(&gpu::icons(18.0), glyph)),
+                "{name} shows an empty box"
+            );
+        }
+        assert!(!ctx.fonts_mut(|f| f.has_glyphs(&gpu::icons(18.0), "\u{E782}")));
+    }
+    #[test]
     fn sliders_follow_the_pointer() {
         let (low, high) = (drag(400.0, 330.0), drag(400.0, 470.0));
         assert!(low < 45.0 && high > 70.0, "{low} {high}");
+    }
+    #[test]
+    fn long_notes_get_a_taller_row() {
+        let mut out = egui::Context::default().run_ui(Default::default(), |ui| {
+            let (none, one, two) = (tall(ui, ""), tall(ui, "Short"), tall(ui, &"word ".repeat(20)));
+            assert!(none < one && one == 66.0 && two > one + 10.0, "{none} {one} {two}");
+        });
+        out.textures_delta.clear();
+    }
+    #[test]
+    fn the_title_has_our_icon() {
+        let i = badge(25).expect("it can be read");
+        assert_eq!(i.resolution(), [25, 25]);
+        assert!(i.pixels()[12 * 25 + 12].a() == 255 && i.pixels()[0].a() < 40);
     }
     #[test]
     fn every_page_has_its_place() {

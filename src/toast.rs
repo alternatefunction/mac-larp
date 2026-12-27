@@ -1,3 +1,4 @@
+// Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! What a notification does when it is clicked. Windows doesn't tell other programs, but keeps
 //! it in its own list of notifications, which is only ever read here, one entry at a time.
 use std::ffi::{CString, c_char, c_int, c_void};
