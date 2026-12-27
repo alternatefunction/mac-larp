@@ -6,7 +6,7 @@ use crate::win;
 use crate::worker::{Live, Place};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Foundation::TypedEventHandler;
@@ -155,6 +155,9 @@ pub struct Follow {
     read: Option<Area>,
     since: Instant,
     frames: u32,
+    /// When Windows made the newest picture, in 100 ns; and when it was here.
+    #[cfg(test)]
+    made: (i64, i64),
 }
 impl Follow {
     /// Without anybody to tell about new pictures; for whoever looks by themselves.
@@ -202,6 +205,8 @@ impl Follow {
             read: None,
             since: Instant::now(),
             frames: 0,
+            #[cfg(test)]
+            made: (0, 0),
         })
     }
     /// There is at least this between two pictures.
@@ -236,6 +241,10 @@ impl Follow {
             tex.GetDesc(&mut d);
         }
         self.read = None;
+        #[cfg(test)]
+        {
+            self.made = (f.SystemRelativeTime()?.Duration, ticks());
+        }
         let size = f.ContentSize()?;
         if size != self.size && size.Width > 0 && size.Height > 0 {
             // All of Windows' pictures go when they change their size, so this one has to be copied.
@@ -417,6 +426,16 @@ impl Drop for Fine {
     }
 }
 
+/// Wakes everybody who follows windows.
+static BELLS: Mutex<Vec<SyncSender<()>>> = Mutex::new(vec![]);
+/// A window was moved, which sends no new picture of it.
+pub fn moved() {
+    BELLS
+        .lock()
+        .unwrap()
+        .retain(|b| !matches!(b.try_send(()), Err(TrySendError::Disconnected(_))));
+}
+
 /// Runs until `send` says there is nobody left. `busy` is set for every picture that is sent and
 /// cleared by whoever has used it, so pictures never pile up. There is at least `least` between two.
 pub fn run(
@@ -430,6 +449,7 @@ pub fn run(
         let _ = RoInitialize(RO_INIT_MULTITHREADED);
     }
     let (bell, rings) = sync_channel(1);
+    BELLS.lock().unwrap().push(bell.clone());
     let (mut dev, mut broken) = (None::<Device>, None::<Instant>);
     // None: this window can't be followed and is copied now and then instead.
     let mut follow: HashMap<isize, Option<Follow>> = HashMap::new();
@@ -711,6 +731,11 @@ pub fn run(
         }
         last = Some(px.clone());
         sent = Instant::now();
+        #[cfg(test)]
+        if let Some(Some(f)) = desk.and_then(|d| follow.get(&d.0)) {
+            let start = ticks() - began.elapsed().as_micros() as i64 * 10;
+            LAGS.lock().unwrap().push([f.made.0, f.made.1, start, ticks()]);
+        }
         cost += ((sent - began).as_secs_f32() * 1000.0 - cost) * 0.1;
         active = sent;
         busy.store(true, Ordering::Release);
@@ -795,6 +820,18 @@ pub fn film() -> Film {
     Film { on, work }
 }
 
+#[cfg(test)]
+static LAGS: Mutex<Vec<[i64; 4]>> = Mutex::new(vec![]);
+/// Windows' clock, in 100 ns.
+#[cfg(test)]
+fn ticks() -> i64 {
+    use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+    let (mut n, mut f) = (0, 0);
+    unsafe {
+        let _ = (QueryPerformanceCounter(&mut n), QueryPerformanceFrequency(&mut f));
+    }
+    (n as i128 * 10_000_000 / f as i128) as i64
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -903,6 +940,39 @@ mod tests {
                 "MEMORY {} s: {kb} KB, {k} pictures, {:.0} bytes each",
                 i * 5 + 5,
                 (kb as f64 - from as f64) * 1024.0 / k.max(1) as f64
+            );
+        }
+    }
+    /// How old a picture of the moving wallpaper is when the glass gets it; shows nothing.
+    #[test]
+    #[ignore]
+    fn how_late_pictures_are() {
+        let live = Arc::new(Mutex::new(Live::Wallpaper((0, 958, 1920, 122))));
+        let busy = Arc::new(AtomicBool::new(false));
+        let b = busy.clone();
+        std::thread::spawn(move || {
+            run(live, busy, Default::default(), Duration::ZERO, move |_, _| {
+                b.store(false, Ordering::Release);
+                true
+            })
+        });
+        std::thread::sleep(Duration::from_secs(3));
+        LAGS.lock().unwrap().clear();
+        std::thread::sleep(Duration::from_secs(12));
+        let all = std::mem::take(&mut *LAGS.lock().unwrap());
+        println!("LAG {} pictures in 12 s", all.len());
+        for (name, i, j) in [("arrives", 0, 1), ("waits", 1, 2), ("copied", 2, 3), ("in all", 0, 3)] {
+            let mut v: Vec<f64> = all.iter().map(|l| (l[j] - l[i]) as f64 / 10_000.0).collect();
+            v.sort_by(f64::total_cmp);
+            if v.is_empty() {
+                return;
+            }
+            let q = |k: f64| v[((v.len() - 1) as f64 * k) as usize];
+            println!(
+                "LAG {name}: usual {:.2} ms, 9 of 10 {:.2} ms, 99 of 100 {:.2} ms",
+                q(0.5),
+                q(0.9),
+                q(0.99)
             );
         }
     }

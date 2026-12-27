@@ -10,7 +10,7 @@ mac larp replaces the Windows taskbar while it runs. Everything is drawn as live
 
 ## Install
 
-1. Download `mac-larp-setup-0.8.1.exe` from the [latest release](https://github.com/alternatefunction/mac-larp/releases/latest).
+1. Download `mac-larp-setup-0.8.2.exe` from the [latest release](https://github.com/alternatefunction/mac-larp/releases/latest).
 2. Run it and press **Install**.
 
 It installs for your user only and needs no administrator rights. To start right when you sign in, turn on **Open at login** in the settings; Windows asks for permission once. The installer isn't signed, so Windows may warn about an unknown publisher: choose **More info**, then **Run anyway**. The release also has a `.sha256` file to check the download with.
@@ -28,7 +28,7 @@ From 0.8 on, mac larp **updates** itself: a dot on the settings means there is a
 | **Search** | Alt + Space. Finds apps, open windows, files, folders and Windows settings, and does sums. Right-click a result to run it as administrator, show it in File Explorer and more. |
 | **Tiling** | Drag a window to an edge, a corner or the top, or use Win + an arrow key. Windows keep their round corners and leave room around them. Then choose what goes beside it. |
 | **Player** | Click the song in the menu bar for its cover, the controls and a visualizer. |
-| **Control Center** | Wi-Fi, Bluetooth, Focus, brightness of every monitor, volume, media and more. Choose and arrange the controls yourself. |
+| **Control Center** | Wi-Fi, Bluetooth, Focus, brightness of every monitor, volume, sound output, media and more. Choose and arrange the controls yourself. |
 | **Notifications** | New ones pop up as glass, and Windows' own never show. Do Not Disturb goes on by itself in full-screen apps. |
 | **Volume and brightness** | The keys bring up a small glass popup instead of Windows' own. |
 | **Alt + Tab** | Live previews of your windows, or large app icons. |
@@ -46,6 +46,8 @@ Open the settings with **mac larp settings** in the first menu of the menu bar, 
 | Alt + Tab | Switches windows. Hold Alt and use Tab, the arrow keys or the mouse; Delete closes a window, Esc cancels. |
 | Win + an arrow key | Puts the window in a half or a corner. Win + Up maximizes it, Win + Down minimizes it into the dock. |
 | Win + N | Opens the Notification Center. |
+| Win + A | Opens the Control Center. |
+| Ctrl + Win + V | Opens the sound in it, to choose what it comes out of. |
 | Shift in an app's menu | Turns Quit into Force Quit. |
 
 ### Looks

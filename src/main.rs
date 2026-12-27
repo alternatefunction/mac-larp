@@ -547,7 +547,7 @@ impl Main {
             (
                 c.dock.clone(),
                 c.bar.clone(),
-                (c.glass.backdrop, c.glass.darken),
+                c.glass.darken,
                 c.hide_taskbar,
                 c.text.labels,
             )
@@ -661,6 +661,8 @@ impl Main {
         win::hide_start(false);
         win::give_search_back();
         win::give_switcher_back();
+        win::give_quick_back();
+        win::hide_center(false);
         win::give_snap_back();
         win::give_shadow_back();
         win::hide_notices(false);
@@ -1050,6 +1052,7 @@ impl ApplicationHandler<Event> for Main {
                 }
             }
             Event::Center => {
+                win::close_shell();
                 let open = u.notes.float.open;
                 self.close_all();
                 if let Some(u) = &mut self.ui
@@ -1059,6 +1062,20 @@ impl ApplicationHandler<Event> for Main {
                     u.popups.close();
                     u.notes.elsewhere();
                     u.notes.toggle(&u.gpu, &self.shared);
+                }
+            }
+            Event::Control(sound) => {
+                let open = u.control.open && (!sound || u.control.sound);
+                self.close_all();
+                if let Some(u) = &mut self.ui
+                    && !open
+                {
+                    u.search.close();
+                    let (x, y) = u.bar.control_place();
+                    u.control.toggle(&u.gpu, &mut self.shared, x, y, Show::Tiles);
+                    if sound {
+                        u.control.show_sound(&self.shared);
+                    }
                 }
             }
             Event::Switch(s) => {
@@ -1450,6 +1467,12 @@ impl Main {
         let now = Instant::now();
         // Once for every picture the display shows; whatever else woke us can wait that long.
         let Some(dt) = self.clock.step() else {
+            // Except for what is behind the glass, where every bit of delay shows.
+            if self.clock.time() {
+                let c = win::cursor();
+                u.dock.late(&u.gpu, &mut self.shared, c);
+                u.bar.late(&u.gpu, &self.shared, c);
+            }
             return el.set_control_flow(ControlFlow::WaitUntil(self.clock.wake()));
         };
         let c = win::cursor();
@@ -1611,6 +1634,7 @@ impl Main {
             // Over full-screen games and videos too.
             self.shared.cfg.switch.enabled,
             self.shared.cfg.notes.center,
+            self.shared.cfg.bar.enabled && self.shared.cfg.control.enabled,
             self.shared.cfg.level.enabled,
         );
         stage::set_on(d.minimize && docks && !self.shared.cfg.reduce_motion);
@@ -1778,6 +1802,12 @@ impl Main {
                 win::hide_start(true);
             }
             win::hide_search();
+            if self.shared.cfg.bar.enabled && self.shared.cfg.control.enabled {
+                win::hide_quick();
+            }
+            if self.shared.cfg.notes.center {
+                win::hide_center(true);
+            }
         }
         self.clock.done(busy);
         let mut wake = if busy || owner.as_ref().is_some_and(|o| *o != Owner::Search) {
@@ -1816,6 +1846,8 @@ fn helper_run(pid: u32, what: Option<&str>) {
     win::hide_start(false);
     win::give_search_back();
     win::give_switcher_back();
+    win::give_quick_back();
+    win::hide_center(false);
     win::give_snap_back();
     win::give_shadow_back();
     if what != Some("-") {

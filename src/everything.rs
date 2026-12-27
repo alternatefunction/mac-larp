@@ -2125,6 +2125,72 @@ fn every_display(r: &mut Rig) {
         let gone = r.look().control.suns().1.is_empty() && r.look().control.open;
         r.check(gone, "back from the displays to the controls");
     }
+    // The same for the sound, with a few devices and with more than there is room for.
+    for n in [1, 4, 14] {
+        r.reset();
+        r.show(On::Control);
+        let outputs = (0..n)
+            .map(|i| crate::system::Output {
+                id: i.to_string(),
+                name: format!("Speakers {i} (Some Streaming Speakers with a long name)"),
+                glyph: "\u{E7F5}",
+                on: i == 0,
+            })
+            .collect();
+        let state = crate::system::State {
+            volume: Some((0.8, false)),
+            outputs,
+            ..Default::default()
+        };
+        let tap = |r: &mut Rig, at| {
+            let (u, sh) = r.ui();
+            u.control.press(sh, at);
+            let _ = u.control.release(sh, at);
+        };
+        // Again and again, because the thread that only pretends here has no devices.
+        let feed = |r: &mut Rig, times| {
+            for _ in 0..times {
+                r.send(Event::Controls(Box::new(state.clone())));
+                r.run(20);
+            }
+        };
+        feed(r, 3);
+        let open = r.look().control.sounds().0.expect("a speaker");
+        tap(r, open);
+        feed(r, 30);
+        let _ = r.shot(r.window(On::Control)).save(r.out.join(format!("Sound {n}.png")));
+        let (_, all, back) = r.look().control.sounds();
+        r.check(all.len() == n + 1, format!("{} places for {n} devices", all.len()));
+        feed(r, 1);
+        tap(r, all[n.min(all.len() - 1)]);
+        let on: Vec<bool> = r.look().control.known().outputs.iter().map(|o| o.on).collect();
+        let good = on.iter().enumerate().all(|(i, o)| *o == (i == n - 1));
+        r.check(good, format!("the last of {n} devices was chosen: {on:?}"));
+        tap(r, all[0]);
+        let v = r.look().control.known().volume.map_or(9.0, |v| v.0);
+        r.check((v - 0.5).abs() < 0.02, format!("the volume on its page leads to {v}"));
+        tap(r, back);
+        r.run(100);
+        let gone = r.look().control.sounds().1.is_empty() && r.look().control.open;
+        r.check(gone, "back from the sound to the controls");
+    }
+    // The keys for them open, change and close them.
+    r.reset();
+    for (sound, want) in [
+        (true, (true, true)),
+        (true, (false, false)),
+        (false, (true, false)),
+        (true, (true, true)),
+        (false, (false, false)),
+    ] {
+        r.send(Event::Control(sound));
+        r.run(500);
+        let now = (r.look().control.open, r.look().control.sound);
+        r.check(
+            now == want,
+            format!("the key (sound: {sound}) leads to {now:?}, not {want:?}"),
+        );
+    }
     r.reset();
     r.send(Event::Snapshot(r.snap.clone()));
     r.run(100);
@@ -2275,7 +2341,7 @@ fn looks_panels(r: &mut Rig) {
     r.vary(
         Control,
         "darken bright wallpapers",
-        |c| c.glass.backdrop = Backdrop::Wallpaper,
+        none,
         set!(glass.darken = [0.0, 0.5, 0.75, 1.0]),
     );
     r.wallpaper();
@@ -3009,12 +3075,7 @@ fn behaviour(r: &mut Rig) {
         live(r) == [true, false],
         format!("live glass in the dock only, got {:?}", live(r)),
     );
-    let cases: [(&str, fn(&mut Config), [bool; 2]); 6] = [
-        (
-            "wallpaper backdrop",
-            |c| c.glass.backdrop = Backdrop::Wallpaper,
-            [false, false],
-        ),
+    let cases: [(&str, fn(&mut Config), [bool; 2]); 5] = [
         ("opaque dock", |c| c.dock.surface = Surface::Opaque, [false, false]),
         ("dock off", |c| c.dock.enabled = false, [false, false]),
         ("glass bar", |c| c.bar.surface = Surface::Liquid, [true, true]),

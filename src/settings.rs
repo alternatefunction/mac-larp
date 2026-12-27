@@ -121,7 +121,6 @@ const ALL: &[(&str, &str, Page)] = &[
     ("Highlight spread", "\u{E740}", Page::Material),
     ("Light angle", "\u{E7AD}", Page::Material),
     ("Border", "\u{E71A}", Page::Material),
-    ("Behind the glass", "\u{E8B9}", Page::Material),
     ("Show in the menu bar", "\u{E90E}", Page::Control),
     ("Control Center size", "\u{E740}", Page::Control),
     ("Edge lighting", "\u{E706}", Page::Control),
@@ -1783,24 +1782,6 @@ fn material(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
         )
     });
     let on = [dock.surface, bar.surface];
-    if on.contains(&Surface::Liquid) || on.contains(&Surface::Acrylic) {
-        card(ui, look, "Backdrop", |ui| {
-            row(
-                ui,
-                look,
-                "Behind the glass",
-                "Live screen follows windows, for a little more power",
-                |ui| {
-                    combo(
-                        ui,
-                        look,
-                        &mut g.backdrop,
-                        &[(Backdrop::Wallpaper, "Wallpaper"), (Backdrop::Live, "Live screen")],
-                    )
-                },
-            );
-        });
-    }
     if !on.contains(&Surface::Liquid) {
         return;
     }

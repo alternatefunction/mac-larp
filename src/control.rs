@@ -103,7 +103,7 @@ impl Control {
             Self::TaskView => keys(&[WIN, 0x09]),
             Self::Cast => keys(&[WIN, 0x4B]),
             Self::Project => keys(&[WIN, 0x50]),
-            Self::Output => keys(&[0x11, WIN, 0x56]),
+            Self::Output => open("ms-settings:sound"),
             Self::Desktop => keys(&[WIN, 0x44]),
             Self::Clipboard => keys(&[WIN, 0x56]),
             Self::Calculator => open("calc.exe"),
@@ -429,6 +429,9 @@ pub struct Panel {
     /// The brightness of every display shows instead of the tiles.
     bright: bool,
     lamps: Vec<Lamp>,
+    /// The volume and what the sound can come out of show instead, and when that was last asked for.
+    pub sound: bool,
+    asked: Instant,
     /// Glass of the page, and whether the panel has the keyboard for a password.
     card: egui::Rect,
     typing: bool,
@@ -526,6 +529,23 @@ fn lamp(card: egui::Rect, i: usize, n: usize) -> egui::Rect {
         vec2(card.width(), high),
     )
 }
+/// How high the page of the sound is with `n` devices: the volume, and a row for each.
+fn sounds(n: usize) -> f32 {
+    page(1) + n.max(1) as f32 * ROW + 4.0
+}
+const ROW: f32 = 42.0;
+/// Where the volume and the device `i` of `n` are on it.
+fn loud(card: egui::Rect) -> egui::Rect {
+    egui::Rect::from_min_size(pos2(card.left(), card.top() + nearby::HEAD), vec2(card.width(), LAMP))
+}
+fn device(card: egui::Rect, i: usize, n: usize) -> egui::Rect {
+    let top = loud(card).bottom() + 2.0;
+    let high = ((nearby::foot(card).top() - 6.0 - top) / n.max(1) as f32).min(ROW);
+    egui::Rect::from_min_size(
+        pos2(card.left() + 8.0, top + i as f32 * high),
+        vec2(card.width() - 16.0, high),
+    )
+}
 /// What the pointer is over on a page.
 const BACK: usize = usize::MAX;
 const FOOT: usize = usize::MAX - 1;
@@ -570,6 +590,8 @@ impl Panel {
             player: false,
             list: None,
             bright: false,
+            sound: false,
+            asked: Instant::now(),
             lamps: lamps(&[]),
             card: egui::Rect::NOTHING,
             typing: false,
@@ -656,6 +678,11 @@ impl Panel {
         } else {
             high
         };
+        let high = if !alone && (has(&Control::Volume) || has(&Control::Output)) {
+            high.max(sounds(self.state.outputs.len().max(6)) + GAP + EDIT)
+        } else {
+            high
+        };
         let s = dpi * sh.cfg.control.size.min(room / high);
         self.scale = s;
         let at = |p: &(usize, usize), (w, h): (usize, usize)| {
@@ -696,7 +723,7 @@ impl Panel {
         self.scene.appearance.transparency = self.skin.transparency(&sh.cfg.glass);
         self.scene.appearance.reduce_motion = sh.cfg.reduce_motion;
         self.scene.set_light_angle(sh.cfg.glass.light_angle);
-        (self.list, self.bright, self.opened) = (None, false, Instant::now());
+        (self.list, self.bright, self.sound, self.opened) = (None, false, false, Instant::now());
         self.direct = alone;
         if let Show::List(k) = show {
             self.show_list(sh, k);
@@ -706,6 +733,7 @@ impl Panel {
         }
         (self.open, self.hover, self.drag, self.buttons) = (true, None, None, win::mouse_down());
         let _ = sh.system.send(Cmd::Watch(true));
+        let _ = sh.system.send(Cmd::Outputs);
         self.draw(gpu, sh);
         win::place(self.hwnd, x, self.rect.1, w, h);
         win::set_visible(self.hwnd, true);
@@ -771,7 +799,7 @@ impl Panel {
 
     /// A list or the displays show, with a way back to the tiles.
     fn paged(&self) -> bool {
-        self.list.is_some() || self.bright
+        self.list.is_some() || self.bright || self.sound
     }
     /// How high the glass of that page is meant to be.
     fn tall(&self) -> Option<f32> {
@@ -779,6 +807,7 @@ impl Panel {
         let high = match &self.list {
             Some(l) => l.high(self.radio(l.kind)),
             None if self.bright => page(self.lamps.len()),
+            None if self.sound => sounds(self.state.outputs.len()),
             None => return None,
         };
         Some(high.clamp(150.0, most))
@@ -795,6 +824,17 @@ impl Panel {
         (self.bright, self.direct) = (true, false);
         let _ = sh.system.send(Cmd::Others);
         self.fill(sh, false);
+    }
+
+    pub fn show_sound(&mut self, sh: &Shared) {
+        (self.sound, self.direct, self.asked) = (true, false, Instant::now());
+        let _ = sh.system.send(Cmd::Outputs);
+        self.fill(sh, false);
+    }
+    /// The device on the page of the sound that is there.
+    fn output(&self, p: egui::Pos2) -> Option<usize> {
+        let n = self.state.outputs.len();
+        (0..n).find(|&i| self.sound && device(self.card, i, n).contains(p))
     }
 
     /// Which symbol in the menu bar it belongs to while it is open.
@@ -818,7 +858,7 @@ impl Panel {
         let _ = sh.system.send(Cmd::Watch(false));
         (self.hover, self.over, self.pressed, self.pull) = (None, None, None, None);
         if self.scene.appearance.reduce_motion {
-            (self.list, self.bright) = (None, false);
+            (self.list, self.bright, self.sound) = (None, false, false);
             return win::set_visible(self.hwnd, false);
         }
         self.fading = Some(0.0);
@@ -992,13 +1032,16 @@ impl Panel {
         if self.bright {
             return self.slide_lamp(sh, i, x);
         }
-        let t = &self.tiles[i];
-        let r = track(t.rect);
+        let (volume, r) = if self.sound {
+            (true, track(loud(self.card)))
+        } else {
+            (self.tiles[i].what == Control::Volume, track(self.tiles[i].rect))
+        };
         let v = ((x - r.min) / r.span()).clamp(0.0, 1.0);
-        if t.what == Control::Brightness {
+        if !volume {
             self.glide = None;
         }
-        let now = if t.what == Control::Volume {
+        let now = if volume {
             self.state.volume.map(|v| v.0)
         } else {
             self.state.brightness
@@ -1006,7 +1049,7 @@ impl Panel {
         if now.is_none_or(|n| (n - v).abs() < 0.004) {
             return;
         }
-        let c = if t.what == Control::Volume {
+        let c = if volume {
             self.state.volume = Some((v, false));
             Cmd::Volume(v)
         } else {
@@ -1131,6 +1174,12 @@ impl Panel {
             });
             return self.slide(sh, p.x);
         }
+        if self.sound {
+            let r = loud(self.card);
+            let on = r.contains(p) && track(r).expand(8.0).contains(p.x) && self.state.volume.is_some();
+            self.drag = on.then_some(0);
+            return self.slide(sh, p.x);
+        }
         if self.player {
             self.pressed = self.part(p);
             return self.drag_part(p.x);
@@ -1161,6 +1210,25 @@ impl Panel {
                 self.fill(sh, false);
             } else if nearby::foot(self.card).contains(p) {
                 return self.finish(sh, Some(Act::Open("ms-settings:display".into())));
+            }
+            return None;
+        }
+        if self.sound {
+            if self.back().contains(p) {
+                self.sound = false;
+                self.fill(sh, false);
+            } else if nearby::foot(self.card).contains(p) {
+                return self.finish(sh, Control::Output.opens());
+            } else if let Some(o) = self.output(p).map(|i| &self.state.outputs[i]) {
+                if !o.on {
+                    let c = Cmd::Output(o.id.clone());
+                    pretend(&mut self.state, &c);
+                    let _ = sh.system.send(c);
+                    self.dirty = true;
+                }
+            } else if loud(self.card).contains(p) && p.x < track(loud(self.card)).min {
+                let c = Cmd::Mute(!self.state.volume?.1);
+                self.ask(sh, c);
             }
             return None;
         }
@@ -1206,9 +1274,14 @@ impl Panel {
             }
             Control::Volume if p.x < track(r).min => self.state.volume.map(|v| Cmd::Mute(!v.1)),
             Control::Volume if p.x > track(r).max + 8.0 => {
-                return self.finish(sh, Control::Output.opens());
+                self.show_sound(sh);
+                return None;
             }
             Control::Volume => return None,
+            Control::Output => {
+                self.show_sound(sh);
+                return None;
+            }
             Control::Brightness => {
                 if p.x > track(r).max + 8.0 {
                     self.show_bright(sh);
@@ -1278,7 +1351,7 @@ impl Panel {
         if let Some(t) = &mut self.fading {
             *t += dt;
             if *t >= out() {
-                (self.fading, self.list, self.bright) = (None, None, false);
+                (self.fading, self.list, self.bright, self.sound) = (None, None, false, false);
                 win::set_visible(self.hwnd, false);
                 win::let_through(self.hwnd, false);
                 return false;
@@ -1337,6 +1410,11 @@ impl Panel {
                 let _ = sh.system.send(Cmd::Others);
             }
         }
+        // Something may be plugged in meanwhile.
+        if self.sound && self.asked.elapsed() > Duration::from_secs(1) {
+            self.asked = Instant::now();
+            let _ = sh.system.send(Cmd::Outputs);
+        }
         if let Some(high) = self.tall() {
             // Grows and shrinks with what it lists. The same glass stays: new glass would appear all over again.
             let old = self.card.height();
@@ -1353,8 +1431,9 @@ impl Panel {
             self.keyboard();
         }
         let hover = if self.paged() {
-            let foot = self.bright && nearby::foot(self.card).contains(p);
-            self.back().contains(p).then_some(BACK).or(foot.then_some(FOOT))
+            let foot = (self.bright || self.sound) && nearby::foot(self.card).contains(p);
+            let back = self.back().contains(p).then_some(BACK);
+            back.or(foot.then_some(FOOT)).or(self.output(p))
         } else {
             self.hit(p).filter(|_| !self.player)
         };
@@ -1483,6 +1562,59 @@ impl Panel {
                         );
                     }
                     slider(p, track(r), y, v, ink, fade);
+                }
+                return back(p, self.back(), self.hover == Some(BACK), ink);
+            }
+            if self.sound {
+                nearby::frame(p, self.card, "Sound", "Sound Settings", self.hover == Some(FOOT), ink);
+                let r = loud(self.card);
+                let (up, y) = (r.center().y - 15.0, r.center().y + 11.0);
+                p.text(
+                    pos2(r.left() + 18.0, up),
+                    Align2::LEFT_CENTER,
+                    "Volume",
+                    gpu::bold(12.5),
+                    ink,
+                );
+                let (v, muted) = s.volume.unwrap_or_default();
+                if s.volume.is_some() {
+                    let much = if muted {
+                        "Muted".into()
+                    } else {
+                        format!("{:.0}%", v * 100.0)
+                    };
+                    p.text(
+                        pos2(r.right() - 16.0, up),
+                        Align2::RIGHT_CENTER,
+                        much,
+                        gpu::font(11.0),
+                        faint,
+                    );
+                }
+                for (x, size, g, c) in [
+                    (r.left() + 24.0, 14.0, crate::bar::speaker(v, muted), ink),
+                    (r.right() - 23.0, 16.0, "\u{E995}", faint),
+                ] {
+                    p.text(pos2(x, y), Align2::CENTER_CENTER, g, gpu::icons(size), c);
+                }
+                slider(p, track(r), y, s.volume.map(|_| if muted { 0.0 } else { v }), ink, fade);
+                let n = s.outputs.len();
+                for (i, o) in s.outputs.iter().enumerate() {
+                    let r = device(self.card, i, n);
+                    if self.hover == Some(i) {
+                        p.rect_filled(r, 9.0, ink.gamma_multiply(0.1));
+                    }
+                    let (at, size) = (pos2(r.left() + 24.0, r.center().y), (r.height() / 2.0 - 5.0).min(14.0));
+                    let (under, over) = if o.on {
+                        (accent.gamma_multiply(fade), Color32::WHITE.gamma_multiply(fade))
+                    } else {
+                        (ink.gamma_multiply(0.14), ink)
+                    };
+                    p.circle_filled(at, size, under);
+                    p.text(at, Align2::CENTER_CENTER, o.glyph, gpu::icons(size), over);
+                    let font = if o.on { gpu::bold(12.5) } else { gpu::font(12.5) };
+                    let x = r.left() + 46.0;
+                    text(p, pos2(x, r.center().y), &o.name, font, ink, r.right() - x - 10.0);
                 }
                 return back(p, self.back(), self.hover == Some(BACK), ink);
             }
@@ -1970,6 +2102,27 @@ impl Panel {
         (
             sun.map(|t| on(pos2(t.rect.right() - 23.0, t.rect.bottom() - 19.0))),
             all.collect(),
+            on(self.back().center()),
+        )
+    }
+    /// The symbol that opens the page of the sound, the middle of its volume and of each device on it, and its way back.
+    pub fn sounds(&self) -> (Option<(i32, i32)>, Vec<(i32, i32)>, (i32, i32)) {
+        let on = |p: egui::Pos2| {
+            (
+                self.rect.0 + (p.x * self.scale) as i32,
+                self.rect.1 + (p.y * self.scale) as i32,
+            )
+        };
+        let tile = self.tiles.iter().find(|t| t.what == Control::Volume);
+        let (n, r) = (self.state.outputs.len(), loud(self.card));
+        let mut all = vec![];
+        if self.sound {
+            all.push(on(pos2(track(r).center(), r.center().y + 11.0)));
+            all.extend((0..n).map(|i| on(device(self.card, i, n).center())));
+        }
+        (
+            tile.map(|t| on(pos2(t.rect.right() - 23.0, t.rect.bottom() - 19.0))),
+            all,
             on(self.back().center()),
         )
     }

@@ -1,7 +1,7 @@
 // Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! The dock: layout, magnification, input and drawing.
 use crate::clear::BLEED;
-use crate::config::{Backdrop, Config, DockCfg, Hide, Pin, Surface};
+use crate::config::{Config, DockCfg, Hide, Pin, Surface};
 use crate::gpu::{self, GlassSurface, Gpu, Pane, Plate};
 use crate::skin::Skin;
 use crate::win::{self, App};
@@ -58,7 +58,7 @@ impl Shared {
     }
     /// What the live picture behind glass at this place (left, top, width, height) has to show.
     pub fn behind(&self, skin: &Skin, r: (i32, i32, i32, i32)) -> Live {
-        if !skin.sees() || self.cfg.glass.backdrop != Backdrop::Live {
+        if !skin.sees() {
             return Live::Off;
         }
         self.seen(r)
@@ -219,6 +219,10 @@ pub struct Dock {
     bounces: HashMap<String, Hop>,
     drag: Option<Drag>,
     dirty: bool,
+    /// Drawn for the coming refresh already.
+    painted: bool,
+    /// Whether its menu was open then.
+    menu: bool,
     /// Previews of an app's windows are open over it: it stays, without its name labels.
     pub peeking: bool,
 }
@@ -329,6 +333,8 @@ impl Dock {
             bounces: HashMap::new(),
             drag: None,
             dirty: true,
+            painted: false,
+            menu: false,
             peeking: false,
         }
     }
@@ -376,14 +382,8 @@ impl Dock {
         self.rect = (s.left, bottom - h, s.right - s.left, h);
         win::place(self.hwnd, self.rect.0, self.rect.1, self.rect.2, self.rect.3);
         // A picture of the right size stays until the next one, or the glass would blink.
-        if self.surface.resize(gpu, self.rect.2 as u32, self.rect.3 as u32)
-            || self.rect != old
-            || sh.cfg.glass.backdrop != Backdrop::Live
-        {
+        if self.surface.resize(gpu, self.rect.2 as u32, self.rect.3 as u32) || self.rect != old {
             self.lively = false;
-        }
-        if sh.cfg.glass.backdrop != Backdrop::Live {
-            sh.worker.watch(self.place, Live::Off);
         }
         self.wallpaper(gpu, sh);
         self.style(sh);
@@ -416,7 +416,7 @@ impl Dock {
 
     /// The wallpaper is another one.
     pub fn wallpaper(&mut self, gpu: &Gpu, sh: &Shared) {
-        if !self.lively || sh.cfg.glass.backdrop != Backdrop::Live {
+        if !self.lively {
             self.backdrop(gpu, sh);
         }
         sh.worker.again(self.place);
@@ -435,7 +435,7 @@ impl Dock {
     pub fn live(&mut self, gpu: &Gpu, sh: &Shared, px: Option<&[u8]>, rect: (i32, i32, i32, i32)) {
         let (r, x) = (self.rect, rect.0 - self.rect.0);
         let mine = (rect.1, rect.3) == (r.1, r.3) && x >= 0 && x + rect.2 <= r.2;
-        if !mine || sh.cfg.glass.backdrop != Backdrop::Live {
+        if !mine {
             return;
         }
         if !self.windowed {
@@ -682,7 +682,14 @@ impl Dock {
     }
 
     /// Advances and draws. Returns true while something is moving.
+    /// Shows what has come since the last step, unless that would be a second picture for one refresh.
+    pub fn late(&mut self, gpu: &Gpu, sh: &mut Shared, cursor: (i32, i32)) {
+        if self.dirty && !self.painted {
+            self.tick(gpu, sh, 0.0, cursor, self.menu);
+        }
+    }
     pub fn tick(&mut self, gpu: &Gpu, sh: &mut Shared, dt: f32, cursor: (i32, i32), menu_open: bool) -> bool {
+        (self.painted, self.menu) = (false, menu_open);
         // Nothing has to be copied for a dock nobody sees, a game's frames least of all.
         if !self.visible {
             sh.worker.watch(self.place, Live::Off);
@@ -770,10 +777,10 @@ impl Dock {
             && !self.peeking;
         let hide = !sh.pinned && (hide || sh.snap.fullscreen);
         let (skin, tip_skin) = (Skin::dock(&sh.cfg, sh.dark()), Skin::menus(&sh.cfg, sh.dark()));
-        let needs = sh.cfg.glass.backdrop == Backdrop::Live && skin.sees();
+        let needs = skin.sees();
         let waits = self.waits.hold(gone && !hide && sh.snap.fullscreen && needs);
         busy |= waits || ease(&mut self.hidden, hide as u8 as f32, SLIDE * d.hide_speed);
-        if sh.cfg.glass.backdrop == Backdrop::Live && skin.sees() {
+        if needs {
             // The glass bends a little of what is beside it too.
             let (a, m) = (self.area(&d), (12.0 * self.scale) as i32);
             let now = sh.through((a.0 - m, a.1 - m, a.2 + m, a.3));
@@ -1215,6 +1222,7 @@ impl Dock {
             .surface
             .paint(gpu, &self.ctx, out, &self.scene, scale, &plates, &panes);
         self.dirty = !drawn;
+        self.painted = true;
         busy || moved || bouncing || self.drag.is_some() || self.tip.is_some() || !drawn
     }
 

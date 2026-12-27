@@ -29,6 +29,15 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface, PCWSTR, PWSTR, Result, w};
 use winit::event_loop::EventLoopProxy;
 
+/// Something that plays sound.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Output {
+    pub id: String,
+    pub name: String,
+    pub glyph: &'static str,
+    /// The one in use.
+    pub on: bool,
+}
 #[derive(Clone, Default, PartialEq)]
 pub struct State {
     /// None where the PC has no such radio.
@@ -40,6 +49,8 @@ pub struct State {
     pub brightness: Option<f32>,
     /// That of the other displays, by what Windows knows them by.
     pub others: HashMap<String, f32>,
+    /// What the sound can come out of.
+    pub outputs: Vec<Output>,
     /// The brightness from before the display was dimmed.
     pub dim: Option<f32>,
     pub volume: Option<(f32, bool)>,
@@ -143,6 +154,10 @@ pub enum Cmd {
     Dim(Option<f32>, f32),
     Volume(f32),
     Mute(bool),
+    /// What can the sound come out of?
+    Outputs,
+    /// It is to come out of this one.
+    Output(String),
     Mic(bool),
     Awake(bool),
     Dark(bool),
@@ -455,6 +470,7 @@ pub fn pretend(s: &mut State, c: &Cmd) {
             }
         }
         Cmd::Volume(v) => s.volume = Some((v, false)),
+        Cmd::Output(ref id) => s.outputs.iter_mut().for_each(|o| o.on = o.id == *id),
         Cmd::Mute(on) => s.volume = s.volume.map(|v| (v.0, on)),
         Cmd::Mic(on) => s.mic = Some(on),
         Cmd::Awake(on) => s.awake = on,
@@ -572,6 +588,13 @@ fn apply(c: &Cmd, s: &mut State, fade: &mut Option<Fade>) -> Result<()> {
             }
         },
         Cmd::Mute(on) => unsafe { endpoint(eRender)?.SetMute(on, std::ptr::null())? },
+        Cmd::Outputs => s.outputs = outputs()?,
+        Cmd::Output(ref id) => {
+            if win::AWAY == 0 {
+                hear(id)?;
+            }
+            s.outputs = outputs()?;
+        }
         Cmd::Mic(on) => unsafe { endpoint(eCapture)?.SetMute(on, std::ptr::null())? },
         // Lasts as long as this thread, which is as long as mac larp.
         Cmd::Awake(on) => {
@@ -654,6 +677,65 @@ pub fn mic() -> Option<bool> {
     endpoint(eCapture)
         .and_then(|v| unsafe { Ok(v.GetMute()?.as_bool()) })
         .ok()
+}
+/// Everything that is plugged in and plays sound, by name.
+fn outputs() -> Result<Vec<Output>> {
+    use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+    let id = |d: &IMMDevice| unsafe {
+        let p = d.GetId()?;
+        let s = p.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(p.0 as _));
+        Result::Ok(s)
+    };
+    unsafe {
+        let all: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let now = all
+            .GetDefaultAudioEndpoint(eRender, eMultimedia)
+            .and_then(|d| id(&d))
+            .unwrap_or_default();
+        let found = all.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+        let mut v = vec![];
+        for i in 0..found.GetCount()? {
+            let d = found.Item(i)?;
+            let (id, p) = (id(&d)?, d.OpenPropertyStore(STGM_READ)?);
+            v.push(Output {
+                on: id == now,
+                name: p.GetValue(&PKEY_Device_FriendlyName)?.to_string(),
+                glyph: match p
+                    .GetValue(&PKEY_AudioEndpoint_FormFactor)
+                    .and_then(|v| u32::try_from(&v))
+                {
+                    Ok(3) => "\u{E7F6}",
+                    Ok(5) => "\u{E95B}",
+                    Ok(8 | 9) => "\u{E7F4}",
+                    _ => "\u{E7F5}",
+                },
+                id,
+            });
+        }
+        v.sort_by_cached_key(|o| (o.name.to_lowercase(), o.id.clone()));
+        Ok(v)
+    }
+}
+/// Has the sound come out of that device. Windows has no official way; this is what its own settings use.
+fn hear(id: &str) -> Result<()> {
+    const CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+    const POLICY: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
+    // It comes after the three that every interface has and ten others.
+    const SET_DEFAULT: usize = 13;
+    let id: Vec<u16> = id.encode_utf16().chain([0]).collect();
+    unsafe {
+        let made: IUnknown = CoCreateInstance(&CLIENT, None, CLSCTX_ALL)?;
+        let mut p = std::ptr::null_mut();
+        made.query(&POLICY, &mut p).ok()?;
+        let policy = IUnknown::from_raw(p);
+        type Set = unsafe extern "system" fn(*mut c_void, PCWSTR, ERole) -> HRESULT;
+        let set: Set = std::mem::transmute(*(*(p as *const *const *const c_void)).add(SET_DEFAULT));
+        for role in [eConsole, eMultimedia, eCommunications] {
+            set(policy.as_raw(), PCWSTR(id.as_ptr()), role).ok()?;
+        }
+    }
+    Ok(())
 }
 fn endpoint(flow: EDataFlow) -> Result<IAudioEndpointVolume> {
     unsafe {
@@ -1039,6 +1121,26 @@ fn cover(file: &[u8]) -> Option<Cover> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Chooses the device that is in use already, so nothing changes.
+    #[test]
+    #[ignore]
+    fn windows_lets_us_choose_the_output() {
+        win::com_init();
+        let all = outputs().unwrap();
+        println!("OUTPUTS {all:?}");
+        let role = |r| unsafe {
+            let e: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
+            let d = e.GetDefaultAudioEndpoint(eRender, r).unwrap();
+            d.GetId().unwrap().to_string().unwrap()
+        };
+        let now = role(eMultimedia);
+        if role(eConsole) != now || role(eCommunications) != now {
+            return println!("OUTPUTS calls go to another device: left alone");
+        }
+        hear(&now).unwrap();
+        assert!(outputs().unwrap() == all);
+        println!("OUTPUTS chosen");
+    }
     #[test]
     fn nothing_flickers_between_two_songs() {
         let (long, just) = (Duration::from_secs(9), Duration::from_millis(100));

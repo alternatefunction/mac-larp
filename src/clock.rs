@@ -174,6 +174,14 @@ impl Clock {
             ));
         }
     }
+    /// Whether something drawn now would still be done for the coming refresh.
+    pub fn time(&self) -> bool {
+        let mut now = 0;
+        unsafe {
+            let _ = QueryPerformanceCounter(&mut now);
+        }
+        (self.aim - now) as f32 > self.freq as f32 * 0.0015
+    }
     /// When to draw the next picture.
     pub fn wake(&self) -> Instant {
         let mut now = 0;

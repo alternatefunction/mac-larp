@@ -11,12 +11,6 @@ pub enum Preset {
     Regular,
 }
 
-#[derive(Clone, Copy, PartialEq, Serialize, Deserialize, Debug)]
-pub enum Backdrop {
-    Wallpaper,
-    Live,
-}
-
 #[derive(Clone, Copy, PartialEq, Default, Serialize, Deserialize, Debug)]
 pub enum Theme {
     #[default]
@@ -293,7 +287,6 @@ impl DockCfg {
 #[serde(default)]
 pub struct GlassCfg {
     pub preset: Preset,
-    pub backdrop: Backdrop,
     pub transparency: f32,
     pub refraction: f32,
     pub depth: f32,
@@ -313,7 +306,6 @@ pub struct GlassCfg {
 impl Default for GlassCfg {
     fn default() -> Self {
         Self {
-            backdrop: Backdrop::Live,
             transparency: 0.0,
             refraction: 0.7,
             depth: 30.0,
@@ -341,7 +333,6 @@ impl GlassCfg {
         let m = Self::base(p);
         Self {
             preset: p,
-            backdrop: Backdrop::Wallpaper,
             transparency: 0.5,
             refraction: m.refraction,
             depth: m.depth,
@@ -360,7 +351,6 @@ impl GlassCfg {
     /// Loads a preset's optics but keeps the choices a preset says nothing about.
     pub fn apply_preset(&mut self, p: Preset) {
         *self = Self {
-            backdrop: self.backdrop,
             transparency: self.transparency,
             light_angle: self.light_angle,
             border: self.border,
@@ -1267,10 +1257,9 @@ mod tests {
     fn preset_keeps_unrelated_choices() {
         let mut g = GlassCfg {
             tint: true,
-            backdrop: Backdrop::Live,
             ..Default::default()
         };
         g.apply_preset(Preset::Regular);
-        assert!(g.tint && g.backdrop == Backdrop::Live && g.frost == Material::regular().frost);
+        assert!(g.tint && g.frost == Material::regular().frost);
     }
 }

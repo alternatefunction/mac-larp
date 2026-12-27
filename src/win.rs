@@ -710,6 +710,9 @@ pub fn window_changes(ring: std::sync::mpsc::SyncSender<()>) {
         if places && !unsafe { IsWindowVisible(h) }.as_bool() {
             return;
         }
+        if places {
+            crate::live::moved();
+        }
         if !places {
             CHANGED.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -2581,8 +2584,8 @@ pub fn is_shell(h: HWND) -> bool {
 }
 /// The class of the window that Windows' own Alt + Tab is in, and its Win + Tab.
 pub const SWITCHER: &str = "XamlExplorerHostIslandWindow";
-/// Makes such a window invisible, or gives it back. It keeps the keyboard, so that we see the keys while it is up.
-pub fn hide_switcher(h: isize, hide: bool) {
+/// Makes a window of Windows' own invisible, or gives it back. It keeps the keyboard, so that we see the keys while it is up.
+pub fn unsee(h: isize, hide: bool) {
     if AWAY != 0 {
         return;
     }
@@ -2590,7 +2593,9 @@ pub fn hide_switcher(h: isize, hide: bool) {
     unsafe {
         let old = GetWindowLongPtrW(w, GWL_EXSTYLE);
         if hide {
-            SetWindowLongPtrW(w, GWL_EXSTYLE, old | bit);
+            if old & bit == 0 {
+                SetWindowLongPtrW(w, GWL_EXSTYLE, old | bit);
+            }
             let _ = SetLayeredWindowAttributes(w, COLORREF(0), 0, LWA_ALPHA);
         } else if old & bit != 0 {
             let _ = SetLayeredWindowAttributes(w, COLORREF(0), 255, LWA_ALPHA);
@@ -2603,7 +2608,7 @@ pub fn give_switcher_back() {
     let mut prev = None;
     while let Ok(h) = unsafe { FindWindowExW(None, prev, w!("XamlExplorerHostIslandWindow"), None) } {
         prev = Some(h);
-        hide_switcher(h.0 as isize, false);
+        unsee(h.0 as isize, false);
     }
 }
 /// Windows' own search stays hidden like its Start menu, because ours takes its place.
@@ -2641,6 +2646,68 @@ pub fn hide_search() {
         each_core(|h| {
             if is_search(h) && unsafe { IsWindowVisible(h) }.as_bool() {
                 let _ = unsafe { ShowWindowAsync(h, SW_HIDE) };
+            }
+        });
+    }
+}
+/// Windows' quick settings, in every language.
+pub const QUICK: &str = "ControlCenterWindow";
+/// Since when they may show all the same, because something was asked for that only they have.
+static QUICK_OK: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+fn quick() -> Option<HWND> {
+    unsafe { FindWindowW(w!("ControlCenterWindow"), None) }
+        .ok()
+        .filter(|_| AWAY == 0)
+}
+/// Hides them if they are there, because our Control Center takes their place, and says whether they were. They are
+/// made invisible in advance, so that nothing can be seen of them before that.
+pub fn hide_quick() -> bool {
+    let Some(h) = quick() else { return false };
+    let there = unsafe { IsWindowVisible(h) }.as_bool();
+    let mut ok = QUICK_OK.lock().unwrap();
+    if let Some(t) = *ok {
+        if there || t.elapsed().as_secs() < 3 {
+            return false;
+        }
+        *ok = None;
+    }
+    unsee(h.0 as isize, true);
+    if there {
+        let _ = unsafe { ShowWindowAsync(h, SW_HIDE) };
+    }
+    there
+}
+/// Casting and choosing the screens are in there, too.
+pub fn let_quick() {
+    if quick().is_some() {
+        *QUICK_OK.lock().unwrap() = Some(std::time::Instant::now());
+        give_quick_back();
+    }
+}
+pub fn give_quick_back() {
+    if let Some(h) = quick() {
+        unsee(h.0 as isize, false);
+    }
+}
+/// Whether this is Windows' own notification center, with its calendar.
+pub fn is_center(h: HWND) -> bool {
+    let mut r = RECT::default();
+    let _ = unsafe { GetWindowRect(h, &mut r) };
+    let popup = h.0 as isize == NOTICES.load(std::sync::atomic::Ordering::Relaxed)
+        || text(h) == "New notification"
+        || r.right - r.left > 100 && r.bottom == r.top;
+    !popup
+        && class(h) == "Windows.UI.Core.CoreWindow"
+        && program_of(h.0 as isize)
+            .to_lowercase()
+            .ends_with("\\shellexperiencehost.exe")
+}
+/// Makes it invisible in advance, because ours takes its place, or gives it back.
+pub fn hide_center(hide: bool) {
+    if AWAY == 0 {
+        each_core(|h| {
+            if is_center(h) {
+                unsee(h.0 as isize, hide);
             }
         });
     }
@@ -2993,6 +3060,31 @@ pub fn no_icons() -> bool {
         )
     };
     done.is_ok() && v != 0
+}
+/// Whether window `a` lies in front of window `b`.
+pub fn in_front(a: isize, b: isize) -> bool {
+    above(b).contains(&a)
+}
+/// The desktop's window while Win + D has it in front of other programs' windows.
+pub fn raised_desktop() -> Option<isize> {
+    if AWAY != 0 {
+        return None;
+    }
+    let is = |h: isize| {
+        unsafe { IsWindowVisible(hwnd(h)) }.as_bool() && matches!(class(hwnd(h)).as_str(), "Progman" | "WorkerW")
+    };
+    let (d, _) = desktop()?;
+    // Older versions of Windows raise another of its windows than the one with the wallpaper.
+    let top = above(d).into_iter().rfind(|h| is(*h)).unwrap_or(d);
+    // Normally nothing but the desktop's own windows and the dark tops lies below it.
+    let mut at = hwnd(top);
+    for _ in 0..2000 {
+        at = unsafe { GetWindow(at, GW_HWNDNEXT) }.ok().filter(|n| !n.is_invalid())?;
+        if unsafe { IsWindowVisible(at) }.as_bool() && !is(at.0 as isize) {
+            return Some(top);
+        }
+    }
+    None
 }
 /// The desktop itself, with the wallpaper and its icons, and where it is.
 pub fn desktop() -> Option<(isize, (i32, i32, i32, i32))> {

@@ -7,6 +7,7 @@ use crate::gpu::{self, Gpu, UiSurface};
 use crate::win;
 use egui::{Color32, ColorImage, TextureHandle, TextureOptions, pos2, vec2};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use winit::window::Window;
 
 /// How black it is at the very top.
@@ -78,6 +79,8 @@ pub struct Fade {
     /// Where the bar is, its height, how strong this is, and how far the bar has slid up.
     now: Option<((i32, i32, i32, i32), f32, f32, f32)>,
     over: Option<Over>,
+    /// Whether Win + D has brought the desktop to the front, and when that was looked up.
+    raised: (bool, Instant),
 }
 impl Fade {
     pub fn new(gpu: &Gpu, window: Arc<Window>, hwnd: isize) -> Self {
@@ -89,7 +92,25 @@ impl Fade {
             picture: None,
             now: None,
             over: None,
+            raised: (false, Instant::now()),
         }
+    }
+    /// Win + D brings the desktop in front of everything that lies behind the windows, this too.
+    fn stay(&mut self) {
+        let Some((bar, ..)) = self.now.filter(|_| self.over.is_none()) else {
+            self.raised.0 = false;
+            return;
+        };
+        if self.raised.1.elapsed() < Duration::from_millis(50) {
+            return;
+        }
+        let front = win::raised_desktop();
+        if let Some(d) = front.filter(|d| win::in_front(*d, self.hwnd)) {
+            win::place_over(d, self.hwnd, bar);
+        } else if front.is_none() && self.raised.0 {
+            win::place_beneath(self.hwnd, bar.0, bar.1, bar.2, bar.3);
+        }
+        self.raised = (front.is_some(), Instant::now());
     }
     #[cfg(all(test, feature = "offscreen"))]
     pub fn window(&self) -> isize {
@@ -120,6 +141,7 @@ impl Fade {
         new: bool,
         over: Option<Over>,
     ) -> bool {
+        self.stay();
         let size = (bar.2 as usize, bar.3 as usize);
         let px = px.filter(|p| p.len() >= size.0 * size.1 * 4 && size.0 * size.1 > 0);
         let (Some(px), true) = (px, strength > 0.0) else {

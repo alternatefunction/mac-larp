@@ -262,6 +262,8 @@ pub enum Event {
     Update,
     /// Win + N, Windows' shortcut for its notifications.
     Center,
+    /// Win + A, Windows' shortcut for its quick settings, or Ctrl + Win + V for the sound in them (true).
+    Control(bool),
     /// Alt + Tab.
     Switch(crate::keys::Switch),
     Notes(crate::notes::Notes),

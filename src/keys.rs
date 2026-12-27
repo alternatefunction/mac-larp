@@ -2,7 +2,7 @@
 //! The Windows key and Alt + Tab, caught before Windows sees them, for our own Start menu and window switcher.
 use crate::win;
 use crate::worker::Event;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -37,7 +37,11 @@ enum Out {
     CtrlEsc,
     /// Win + N, Windows' notifications.
     Notes,
-    /// Win + S or Win + Q, Windows' search.
+    /// Win + A, Windows' quick settings.
+    Control,
+    /// Ctrl + Win + V, the sound in them.
+    Sound,
+    /// Win + S or Win + Q, Windows' search: nothing happens.
     Search,
     Switch(Switch),
     Volume(crate::level::Key),
@@ -55,6 +59,7 @@ struct With {
     start: bool,
     switch: bool,
     notes: bool,
+    control: bool,
     volume: bool,
     search: bool,
     /// Windows are offered for a free place.
@@ -147,19 +152,20 @@ impl Keys {
             self.eaten.push(k);
             return Out::CtrlEsc;
         }
-        if k == VK_N.0 && w.notes && w.win && !(w.alt || w.ctrl || w.shift) {
+        let instead = match VIRTUAL_KEY(k) {
+            VK_V if w.control && w.ctrl => Some(Out::Sound),
+            _ if w.ctrl => None,
+            VK_N if w.notes => Some(Out::Notes),
+            VK_A if w.control => Some(Out::Control),
+            VK_S | VK_Q if w.search => Some(Out::Search),
+            _ => None,
+        };
+        if let Some(out) = instead.filter(|_| w.win && !(w.alt || w.shift)) {
             if self.eaten.contains(&k) {
                 return Out::Swallow;
             }
             self.eaten.push(k);
-            return Out::Notes;
-        }
-        if [VK_S.0, VK_Q.0].contains(&k) && w.search && w.win && !(w.alt || w.ctrl || w.shift) {
-            if self.eaten.contains(&k) {
-                return Out::Swallow;
-            }
-            self.eaten.push(k);
-            return Out::Search;
+            return out;
         }
         if w.choose && !(self.switching || w.alt || w.ctrl || w.shift || w.win) {
             let what = match VIRTUAL_KEY(k) {
@@ -236,6 +242,9 @@ impl Taps {
 static START: AtomicBool = AtomicBool::new(false);
 static SWITCH: AtomicBool = AtomicBool::new(false);
 static NOTES: AtomicBool = AtomicBool::new(false);
+static CONTROL: AtomicBool = AtomicBool::new(false);
+// When Windows' quick settings were hidden last: one opening is heard of more than once.
+thread_local! { static QUICK_AT: Cell<Option<Instant>> = const { Cell::new(None) }; }
 static VOLUME: AtomicBool = AtomicBool::new(false);
 static CHOOSE: AtomicBool = AtomicBool::new(false);
 /// The arrows, Enter and Esc go to the windows that are offered for a free place.
@@ -252,7 +261,7 @@ const NOTHING: u16 = 0xFF;
 const BETWEEN: u16 = 0xE8;
 thread_local! {
     /// Runs while a tap waits for the shortcut that goes with it.
-    static LATE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LATE: Cell<usize> = const { Cell::new(0) };
 }
 /// The shortcut could be had.
 static OURS: AtomicBool = AtomicBool::new(false);
@@ -279,11 +288,15 @@ unsafe extern "system" fn on_key(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 start: START.load(Relaxed),
                 switch: SWITCH.load(Relaxed),
                 notes: NOTES.load(Relaxed),
+                control: CONTROL.load(Relaxed),
                 volume: VOLUME.load(Relaxed),
                 search: win::replaces_search(),
                 choose: CHOOSE.load(Relaxed),
             };
             let down = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+            if down && with.win && [VK_K.0, VK_P.0].contains(&k) {
+                win::let_quick();
+            }
             // Never borrowed while keys are sent: those come through here as well.
             let (out, first) = KEYS.with_borrow_mut(|s| {
                 let before = s.switching;
@@ -318,15 +331,14 @@ unsafe extern "system" fn on_key(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     tell(Event::Start);
                     return LRESULT(1);
                 }
-                Out::Notes => {
-                    // Windows never sees the N, so it must not take the Windows key for a tap.
+                Out::Notes | Out::Control | Out::Sound | Out::Search => {
+                    // Windows never sees the letter, so it must not take the Windows key for a tap.
                     win::press(&[(BETWEEN, true), (BETWEEN, false)]);
-                    tell(Event::Center);
-                    return LRESULT(1);
-                }
-                Out::Search => {
-                    win::press(&[(BETWEEN, true), (BETWEEN, false)]);
-                    tell(Event::Search);
+                    match out {
+                        Out::Notes => tell(Event::Center),
+                        Out::Control | Out::Sound => tell(Event::Control(out == Out::Sound)),
+                        _ => {}
+                    }
                     return LRESULT(1);
                 }
                 Out::Volume(v) => {
@@ -374,14 +386,24 @@ unsafe extern "system" fn on_front(_: HWINEVENTHOOK, event: u32, h: HWND, object
     if class == win::SWITCHER && SWITCH.load(Relaxed) {
         let on = |k: VIRTUAL_KEY| unsafe { GetAsyncKeyState(k.0 as i32) } < 0;
         if on(VK_MENU) && !on(VK_CONTROL) {
-            win::hide_switcher(h.0 as isize, true);
+            win::unsee(h.0 as isize, true);
             if KEYS.with_borrow_mut(Keys::theirs_came) {
                 crate::config::detail(|| "Windows' own Alt + Tab came up and was hidden".into());
                 tell(Event::Switch(Switch::Step(if on(VK_SHIFT) { -1 } else { 1 })));
             }
         } else if win::is_shown(h.0 as isize) {
             // Win + Tab stays what it is.
-            win::hide_switcher(h.0 as isize, false);
+            win::unsee(h.0 as isize, false);
+        }
+        return;
+    }
+    // Opened by something else than the keys, or by keys that a program run as administrator kept from us.
+    if class == win::QUICK && CONTROL.load(Relaxed) {
+        if win::hide_quick() && QUICK_AT.get().is_none_or(|t| t.elapsed().as_millis() > 600) {
+            QUICK_AT.set(Some(Instant::now()));
+            crate::config::detail(|| "Windows' quick settings came up and were hidden".into());
+            let on = |k: VIRTUAL_KEY| unsafe { GetAsyncKeyState(k.0 as i32) } < 0;
+            tell(Event::Control(on(VK_CONTROL) && on(VK_V)));
         }
         return;
     }
@@ -392,6 +414,12 @@ unsafe extern "system" fn on_front(_: HWINEVENTHOOK, event: u32, h: HWND, object
         win::hide_notices(true);
     }
     win::hide_search();
+    if event == EVENT_SYSTEM_FOREGROUND && NOTES.load(Relaxed) && win::is_center(h) {
+        crate::config::detail(|| "Windows' notification center came up and was hidden".into());
+        win::unsee(h.0 as isize, true);
+        tell(Event::Center);
+        return;
+    }
     if START.load(Relaxed) && win::is_start(h) {
         // Hidden, it can't be seen even while Windows takes it for open.
         win::hide_start(true);
@@ -402,18 +430,23 @@ unsafe extern "system" fn on_front(_: HWINEVENTHOOK, event: u32, h: HWND, object
 }
 
 /// Which of them are ours from now on. The first call that wants any starts listening.
-pub fn set(proxy: &EventLoopProxy<Event>, start: bool, switch: bool, notes: bool, volume: bool) {
+pub fn set(proxy: &EventLoopProxy<Event>, start: bool, switch: bool, notes: bool, control: bool, volume: bool) {
     if START.swap(start, Relaxed) != start && win::AWAY == 0 {
         win::hide_start(start);
     }
     if SWITCH.swap(switch, Relaxed) && !switch {
         win::give_switcher_back();
     }
-    NOTES.store(notes, Relaxed);
+    if NOTES.swap(notes, Relaxed) && !notes {
+        win::hide_center(false);
+    }
+    if CONTROL.swap(control, Relaxed) && !control {
+        win::give_quick_back();
+    }
     VOLUME.store(volume, Relaxed);
     crate::level::set(proxy, volume);
     // Test builds must not take the user's keys.
-    if win::AWAY != 0 || !(start || switch || notes || volume) || PROXY.get().is_some() {
+    if win::AWAY != 0 || !(start || switch || notes || control || volume) || PROXY.get().is_some() {
         return;
     }
     let _ = PROXY.set(proxy.clone());
@@ -468,6 +501,7 @@ mod tests {
         start: true,
         switch: true,
         notes: true,
+        control: true,
         volume: true,
         search: true,
         choose: false,
@@ -569,6 +603,52 @@ mod tests {
     }
 
     #[test]
+    fn windows_and_a_opens_the_control_center() {
+        let (win, a, mut k) = (VK_LWIN.0, VK_A.0, Keys::default());
+        let held = With { win: true, ..ON };
+        k.look(win, true, ON);
+        assert_eq!(
+            (k.look(a, true, held), k.look(a, true, held)),
+            (Out::Control, Out::Swallow)
+        );
+        assert_eq!(
+            (k.look(a, false, held), k.look(win, false, ON)),
+            (Out::Swallow, Out::Pass)
+        );
+        for w in [ON, With { ctrl: true, ..held }, With { control: false, ..held }] {
+            assert_eq!(k.look(a, true, w), Out::Pass);
+        }
+    }
+
+    #[test]
+    fn control_windows_and_v_opens_the_sound() {
+        let (win, v, mut k) = (VK_LWIN.0, VK_V.0, Keys::default());
+        let held = With {
+            win: true,
+            ctrl: true,
+            ..ON
+        };
+        k.look(win, true, With { ctrl: true, ..ON });
+        assert_eq!(
+            (k.look(v, true, held), k.look(v, true, held)),
+            (Out::Sound, Out::Swallow)
+        );
+        assert_eq!(
+            (k.look(v, false, held), k.look(win, false, ON)),
+            (Out::Swallow, Out::Pass)
+        );
+        // Pasting, and the clipboard's history.
+        for w in [
+            ON,
+            With { ctrl: true, ..ON },
+            With { win: true, ..ON },
+            With { control: false, ..held },
+        ] {
+            assert_eq!(k.look(v, true, w), Out::Pass);
+        }
+    }
+
+    #[test]
     fn only_the_windows_key_alone_opens_start() {
         let (win, mut k) = (VK_LWIN.0, Keys::default());
         assert_eq!((k.look(win, true, ON), k.look(win, false, ON)), (Out::Pass, Out::Start));
@@ -578,7 +658,8 @@ mod tests {
             assert_eq!(k.look(win, true, With { again: true, ..ON }), Out::Pass);
         }
         assert_eq!(k.look(win, false, ON), Out::Start);
-        // Win + A is Windows' own, also when the Windows key goes on repeating.
+        // Win + E is Windows' own, also when the Windows key goes on repeating.
+        const A: u16 = VK_E.0;
         k.look(win, true, ON);
         assert_eq!(k.look(A, true, With { win: true, ..ON }), Out::Pass);
         k.look(win, true, With { again: true, ..ON });

@@ -1,6 +1,6 @@
 // Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! The menu bar.
-use crate::config::{Backdrop, BatteryLook, ClockClick, Hide, Surface, TextColor, TrayLook};
+use crate::config::{BatteryLook, ClockClick, Hide, Surface, TextColor, TrayLook};
 use crate::dock::Shared;
 use crate::fade::{self, Fade};
 use crate::glyph;
@@ -329,6 +329,10 @@ pub struct Bar {
     /// Since when the pointer has been at the very top.
     edge: Option<Instant>,
     dirty: bool,
+    /// Drawn for the coming refresh already.
+    painted: bool,
+    /// What was open then.
+    menu: Option<Owner>,
 }
 
 /// What comes before the time in the clock's text.
@@ -414,6 +418,8 @@ impl Bar {
             through: false,
             edge: None,
             dirty: true,
+            painted: false,
+            menu: None,
         }
     }
     /// The dark top behind it.
@@ -445,7 +451,7 @@ impl Bar {
         let old = self.rect;
         self.rect = (s.left, top, s.right - s.left, h);
         win::place(self.hwnd, self.rect.0, self.rect.1, self.rect.2, self.rect.3);
-        let sees = Skin::bar(&sh.cfg, sh.dark()).sees() && sh.cfg.glass.backdrop == Backdrop::Live;
+        let sees = Skin::bar(&sh.cfg, sh.dark()).sees();
         if self.surface.resize(gpu, self.rect.2 as u32, self.rect.3 as u32) || self.rect != old || !sees {
             self.lively = false;
         }
@@ -516,7 +522,7 @@ impl Bar {
 
     /// The wallpaper is another one.
     pub fn wallpaper(&mut self, gpu: &Gpu, sh: &Shared) {
-        if !self.lively || sh.cfg.glass.backdrop != Backdrop::Live {
+        if !self.lively {
             self.backdrop(gpu, sh);
         }
         sh.worker.again(self.place);
@@ -640,7 +646,7 @@ impl Bar {
             }
             return;
         }
-        if rect != self.rect || !Skin::bar(&sh.cfg, sh.dark()).sees() || sh.cfg.glass.backdrop != Backdrop::Live {
+        if rect != self.rect || !Skin::bar(&sh.cfg, sh.dark()).sees() {
             return;
         }
         if !self.windowed {
@@ -833,11 +839,16 @@ impl Bar {
         );
         Some(match cell.what {
             What::Menu(i) => Press::Menu(i, x(cell.rect.left()), below),
+            // Ours takes the place of Windows' quick settings.
+            What::Battery(..) | What::Keys(&[WIN, 0x41]) if self.cells.iter().any(|c| c.what == What::Control) => {
+                let (x, y) = self.under_control(cell);
+                Press::Control(x, y)
+            }
+            What::Battery(..) => Press::Keys(vec![WIN, 0x41]),
             What::Keys(k) => Press::Keys(k.to_vec()),
             What::Tray(_) => return None,
             What::Dots => Press::Dots,
             What::Mic => Press::Mic,
-            What::Battery(..) => Press::Keys(vec![WIN, 0x41]),
             What::Search => Press::Search,
             What::Playing => Press::Player(x(cell.rect.center().x), self.under_control(cell).1),
             What::Clock => return self.clock_opens(self.clicks.0),
@@ -855,10 +866,18 @@ impl Bar {
     /// Where the Control Center opens: its right edge and its top.
     fn under_control(&self, or: &Cell) -> (i32, i32) {
         let at = self.cells.iter().find(|c| c.what == What::Control).unwrap_or(or);
+        self.under(at.rect.right())
+    }
+    fn under(&self, right: f32) -> (i32, i32) {
         (
-            self.rect.0 + (at.rect.right() * self.scale) as i32,
+            self.rect.0 + (right * self.scale) as i32,
             self.rect.1 + self.rect.3 + (4.0 * self.scale) as i32 * 2,
         )
+    }
+    /// The same for a key, which has no place of its own: without its icon at the end of the bar.
+    pub fn control_place(&self) -> (i32, i32) {
+        let at = self.cells.iter().find(|c| c.what == What::Control);
+        self.under(at.map_or(self.rect.2 as f32 / self.scale - 8.0, |c| c.rect.right()))
     }
 
     /// Where the hour begins in the clock: the popup for the volume reaches that far.
@@ -1368,7 +1387,14 @@ impl Bar {
     pub fn unseen(&self, sh: &Shared) -> bool {
         sh.cfg.bar.enabled && (!self.visible || self.hidden > 0.5)
     }
+    /// Shows what has come since the last step, unless that would be a second picture for one refresh.
+    pub fn late(&mut self, gpu: &Gpu, sh: &Shared, c: (i32, i32)) {
+        if self.dirty && !self.painted {
+            self.tick(gpu, sh, 0.0, c, self.menu.clone());
+        }
+    }
     pub fn tick(&mut self, gpu: &Gpu, sh: &Shared, dt: f32, c: (i32, i32), open: Option<Owner>) -> bool {
+        (self.painted, self.menu) = (false, open.clone());
         if !self.visible {
             sh.worker.watch(self.place, worker::Live::Off);
             sh.worker.watch(self.above(), worker::Live::Off);
@@ -1418,7 +1444,7 @@ impl Bar {
         let to = hide as u8 as f32;
         let sliding = self.hidden != to;
         let skin = Skin::bar(&sh.cfg, sh.dark());
-        let needs = lit || skin.sees() && sh.cfg.glass.backdrop == Backdrop::Live;
+        let needs = lit || skin.sees();
         let waits = self.waits.hold(gone && !hide && sh.snap.fullscreen && needs);
         self.hidden = if waits {
             1.0
@@ -1797,6 +1823,7 @@ impl Bar {
         )
         .into_iter()
         .collect();
+        self.painted = true;
         self.dirty = !self
             .surface
             .paint(gpu, &self.ctx, out, &self.scene, self.scale, &plate, &[]);
