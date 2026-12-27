@@ -1533,71 +1533,26 @@ impl Panel {
                 );
                 for (i, l) in self.lamps.iter().enumerate() {
                     let r = lamp(self.card, i, self.lamps.len());
-                    let (up, y, v) = (r.center().y - 15.0, r.center().y + 11.0, self.bright_of(l));
-                    text(
-                        p,
-                        pos2(r.left() + 18.0, up),
-                        &l.name,
-                        gpu::bold(12.5),
-                        ink,
-                        r.width() - 84.0,
-                    );
-                    if let Some(v) = v {
-                        let much = format!("{:.0}%", v * 100.0);
-                        p.text(
-                            pos2(r.right() - 16.0, up),
-                            Align2::RIGHT_CENTER,
-                            much,
-                            gpu::font(11.0),
-                            faint,
-                        );
-                    }
-                    for (x, size) in [(r.left() + 24.0, 14.0), (r.right() - 23.0, 18.0)] {
-                        p.text(
-                            pos2(x, y),
-                            Align2::CENTER_CENTER,
-                            "\u{E706}",
-                            gpu::icons(size),
-                            if size < 15.0 { ink } else { faint },
-                        );
-                    }
-                    slider(p, track(r), y, v, ink, fade);
+                    let v = self.bright_of(l);
+                    let much = v.map(|v| format!("{:.0}%", v * 100.0));
+                    let ends = [("\u{E706}", 14.0), ("\u{E706}", 18.0)];
+                    level(p, r, (&l.name, much), ends, v, (ink, faint), fade);
                 }
                 return back(p, self.back(), self.hover == Some(BACK), ink);
             }
             if self.sound {
                 nearby::frame(p, self.card, "Sound", "Sound Settings", self.hover == Some(FOOT), ink);
-                let r = loud(self.card);
-                let (up, y) = (r.center().y - 15.0, r.center().y + 11.0);
-                p.text(
-                    pos2(r.left() + 18.0, up),
-                    Align2::LEFT_CENTER,
-                    "Volume",
-                    gpu::bold(12.5),
-                    ink,
-                );
                 let (v, muted) = s.volume.unwrap_or_default();
-                if s.volume.is_some() {
-                    let much = if muted {
+                let much = s.volume.map(|_| {
+                    if muted {
                         "Muted".into()
                     } else {
                         format!("{:.0}%", v * 100.0)
-                    };
-                    p.text(
-                        pos2(r.right() - 16.0, up),
-                        Align2::RIGHT_CENTER,
-                        much,
-                        gpu::font(11.0),
-                        faint,
-                    );
-                }
-                for (x, size, g, c) in [
-                    (r.left() + 24.0, 14.0, crate::bar::speaker(v, muted), ink),
-                    (r.right() - 23.0, 16.0, "\u{E995}", faint),
-                ] {
-                    p.text(pos2(x, y), Align2::CENTER_CENTER, g, gpu::icons(size), c);
-                }
-                slider(p, track(r), y, s.volume.map(|_| if muted { 0.0 } else { v }), ink, fade);
+                    }
+                });
+                let ends = [(crate::bar::speaker(v, muted), 14.0), ("\u{E995}", 16.0)];
+                let v = s.volume.map(|_| if muted { 0.0 } else { v });
+                level(p, loud(self.card), ("Volume", much), ends, v, (ink, faint), fade);
                 let n = s.outputs.len();
                 for (i, o) in s.outputs.iter().enumerate() {
                     let r = device(self.card, i, n);
@@ -2053,6 +2008,36 @@ fn player(
     );
 }
 
+/// A slider with its name and value above it, and a symbol at each end.
+fn level(
+    p: &Painter,
+    r: egui::Rect,
+    (name, much): (&str, Option<String>),
+    ends: [(&str, f32); 2],
+    v: Option<f32>,
+    (ink, faint): (Color32, Color32),
+    fade: f32,
+) {
+    let (up, y) = (r.center().y - 15.0, r.center().y + 11.0);
+    text(
+        p,
+        pos2(r.left() + 18.0, up),
+        name,
+        gpu::bold(12.5),
+        ink,
+        r.width() - 84.0,
+    );
+    if let Some(much) = much {
+        let at = pos2(r.right() - 16.0, up);
+        p.text(at, Align2::RIGHT_CENTER, much, gpu::font(11.0), faint);
+    }
+    let places = [(r.left() + 24.0, ink), (r.right() - 23.0, faint)];
+    for ((glyph, size), (x, c)) in ends.into_iter().zip(places) {
+        p.text(pos2(x, y), Align2::CENTER_CENTER, glyph, gpu::icons(size), c);
+    }
+    slider(p, track(r), y, v, ink, fade);
+}
+
 /// One line, left at `at.x` and centred on `at.y`, cut off with dots when it is too long.
 fn text(p: &Painter, at: egui::Pos2, s: &str, font: FontId, c: Color32, width: f32) {
     let mut job = egui::text::LayoutJob::simple_singleline(s.into(), font, c);
@@ -2065,18 +2050,12 @@ fn text(p: &Painter, at: egui::Pos2, s: &str, font: FontId, c: Color32, width: f
 #[cfg(feature = "offscreen")]
 impl Panel {
     pub fn spots(&self) -> Vec<(Control, (i32, i32))> {
-        let on = |p: egui::Pos2| {
-            (
-                self.rect.0 + (p.x * self.scale) as i32,
-                self.rect.1 + (p.y * self.scale) as i32,
-            )
-        };
         self.tiles
             .iter()
             .map(|t| {
                 (
                     t.what.clone(),
-                    on(if t.what.info().2 == (2, 1) {
+                    self.on_screen(if t.what.info().2 == (2, 1) {
                         knob(t.rect)
                     } else {
                         t.rect.center()
@@ -2085,45 +2064,40 @@ impl Panel {
             })
             .collect()
     }
+    /// Where a place on it is on the screen.
+    fn on_screen(&self, p: egui::Pos2) -> (i32, i32) {
+        (
+            self.rect.0 + (p.x * self.scale) as i32,
+            self.rect.1 + (p.y * self.scale) as i32,
+        )
+    }
     /// The sun that opens the page of the displays, the sliders on it, and its way back; each slider in its middle.
     pub fn suns(&self) -> (Option<(i32, i32)>, Vec<(i32, i32)>, (i32, i32)) {
-        let on = |p: egui::Pos2| {
-            (
-                self.rect.0 + (p.x * self.scale) as i32,
-                self.rect.1 + (p.y * self.scale) as i32,
-            )
-        };
         let sun = self.tiles.iter().find(|t| t.what == Control::Brightness);
         let n = if self.bright { self.lamps.len() } else { 0 };
         let all = (0..n).map(|i| {
             let r = lamp(self.card, i, n);
-            on(pos2(track(r).center(), r.center().y + 11.0))
+            self.on_screen(pos2(track(r).center(), r.center().y + 11.0))
         });
         (
-            sun.map(|t| on(pos2(t.rect.right() - 23.0, t.rect.bottom() - 19.0))),
+            sun.map(|t| self.on_screen(pos2(t.rect.right() - 23.0, t.rect.bottom() - 19.0))),
             all.collect(),
-            on(self.back().center()),
+            self.on_screen(self.back().center()),
         )
     }
     /// The symbol that opens the page of the sound, the middle of its volume and of each device on it, and its way back.
     pub fn sounds(&self) -> (Option<(i32, i32)>, Vec<(i32, i32)>, (i32, i32)) {
-        let on = |p: egui::Pos2| {
-            (
-                self.rect.0 + (p.x * self.scale) as i32,
-                self.rect.1 + (p.y * self.scale) as i32,
-            )
-        };
         let tile = self.tiles.iter().find(|t| t.what == Control::Volume);
         let (n, r) = (self.state.outputs.len(), loud(self.card));
         let mut all = vec![];
         if self.sound {
-            all.push(on(pos2(track(r).center(), r.center().y + 11.0)));
-            all.extend((0..n).map(|i| on(device(self.card, i, n).center())));
+            all.push(self.on_screen(pos2(track(r).center(), r.center().y + 11.0)));
+            all.extend((0..n).map(|i| self.on_screen(device(self.card, i, n).center())));
         }
         (
-            tile.map(|t| on(pos2(t.rect.right() - 23.0, t.rect.bottom() - 19.0))),
+            tile.map(|t| self.on_screen(pos2(t.rect.right() - 23.0, t.rect.bottom() - 19.0))),
             all,
-            on(self.back().center()),
+            self.on_screen(self.back().center()),
         )
     }
     pub fn window_id(&self) -> isize {

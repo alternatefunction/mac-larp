@@ -2691,12 +2691,7 @@ pub fn give_quick_back() {
 }
 /// Whether this is Windows' own notification center, with its calendar.
 pub fn is_center(h: HWND) -> bool {
-    let mut r = RECT::default();
-    let _ = unsafe { GetWindowRect(h, &mut r) };
-    let popup = h.0 as isize == NOTICES.load(std::sync::atomic::Ordering::Relaxed)
-        || text(h) == "New notification"
-        || r.right - r.left > 100 && r.bottom == r.top;
-    !popup
+    !shows_notices(h)
         && class(h) == "Windows.UI.Core.CoreWindow"
         && program_of(h.0 as isize)
             .to_lowercase()
@@ -2756,6 +2751,15 @@ pub fn notices_hidden() -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     NOTICES.load(Relaxed) != 0
 }
+/// Whether new notifications come up in it, if it is one of Windows' own. Its name is in the language of Windows, but
+/// with nothing to show it has a width and no height.
+fn shows_notices(h: HWND) -> bool {
+    let mut r = RECT::default();
+    let _ = unsafe { GetWindowRect(h, &mut r) };
+    h.0 as isize == NOTICES.load(std::sync::atomic::Ordering::Relaxed)
+        || text(h) == "New notification"
+        || r.right - r.left > 100 && r.bottom == r.top
+}
 /// Hides the window Windows shows its notifications in, or gives it back. Like the Start menu's it is there all the
 /// time, out of view.
 pub fn hide_notices(hide: bool) {
@@ -2768,10 +2772,7 @@ pub fn hide_notices(hide: bool) {
     while let Ok(h) = unsafe { FindWindowExW(None, prev, w!("Windows.UI.Core.CoreWindow"), None) } {
         prev = Some(h);
         let (id, visible) = (h.0 as isize, unsafe { IsWindowVisible(h) }.as_bool());
-        // Its name is in the language of Windows, but with nothing to show it has a width and no height.
-        let mut r = RECT::default();
-        let _ = unsafe { GetWindowRect(h, &mut r) };
-        let notices = id == known || text(h) == "New notification" || (r.right - r.left > 100 && r.bottom == r.top);
+        let notices = shows_notices(h);
         let ask = if hide {
             let mut cloaked = 0u32;
             let _ = unsafe { DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut c_void, 4) };
@@ -3076,7 +3077,7 @@ pub fn raised_desktop() -> Option<isize> {
     let (d, _) = desktop()?;
     // Older versions of Windows raise another of its windows than the one with the wallpaper.
     let top = above(d).into_iter().rfind(|h| is(*h)).unwrap_or(d);
-    // Normally nothing but the desktop's own windows and the dark tops lies below it.
+    // Normally nothing but the desktop's own windows lies below it.
     let mut at = hwnd(top);
     for _ in 0..2000 {
         at = unsafe { GetWindow(at, GW_HWNDNEXT) }.ok().filter(|n| !n.is_invalid())?;

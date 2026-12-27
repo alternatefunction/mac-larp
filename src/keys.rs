@@ -277,14 +277,13 @@ unsafe extern "system" fn on_key(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         if code == HC_ACTION as i32 {
             let k = (*(l.0 as *const KBDLLHOOKSTRUCT)).vkCode as u16;
-            let on = |k: VIRTUAL_KEY| GetAsyncKeyState(k.0 as i32) < 0;
             let with = With {
-                alt: on(VK_MENU),
-                ctrl: on(VK_CONTROL),
-                shift: on(VK_SHIFT),
+                alt: held(VK_MENU),
+                ctrl: held(VK_CONTROL),
+                shift: held(VK_SHIFT),
                 // Not the key this is about.
-                win: (on(VK_LWIN) && k != VK_LWIN.0) || (on(VK_RWIN) && k != VK_RWIN.0),
-                again: on(VIRTUAL_KEY(k)),
+                win: (held(VK_LWIN) && k != VK_LWIN.0) || (held(VK_RWIN) && k != VK_RWIN.0),
+                again: held(VIRTUAL_KEY(k)),
                 start: START.load(Relaxed),
                 switch: SWITCH.load(Relaxed),
                 notes: NOTES.load(Relaxed),
@@ -371,6 +370,10 @@ unsafe extern "system" fn on_key(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     }
 }
 
+/// Whether a key is down right now.
+fn held(k: VIRTUAL_KEY) -> bool {
+    unsafe { GetAsyncKeyState(k.0 as i32) < 0 }
+}
 /// Windows' Start menu still opens where we can't see the keys, such as over a program with administrator rights.
 /// It is closed at once, and ours takes its place.
 unsafe extern "system" fn on_front(_: HWINEVENTHOOK, event: u32, h: HWND, object: i32, _: i32, _: u32, _: u32) {
@@ -384,12 +387,11 @@ unsafe extern "system" fn on_front(_: HWINEVENTHOOK, event: u32, h: HWND, object
     crate::level::shown(h, &class);
     // Where a program has the whole screen the first Tab may go past us, and Windows opens its own switcher.
     if class == win::SWITCHER && SWITCH.load(Relaxed) {
-        let on = |k: VIRTUAL_KEY| unsafe { GetAsyncKeyState(k.0 as i32) } < 0;
-        if on(VK_MENU) && !on(VK_CONTROL) {
+        if held(VK_MENU) && !held(VK_CONTROL) {
             win::unsee(h.0 as isize, true);
             if KEYS.with_borrow_mut(Keys::theirs_came) {
                 crate::config::detail(|| "Windows' own Alt + Tab came up and was hidden".into());
-                tell(Event::Switch(Switch::Step(if on(VK_SHIFT) { -1 } else { 1 })));
+                tell(Event::Switch(Switch::Step(if held(VK_SHIFT) { -1 } else { 1 })));
             }
         } else if win::is_shown(h.0 as isize) {
             // Win + Tab stays what it is.
@@ -402,8 +404,7 @@ unsafe extern "system" fn on_front(_: HWINEVENTHOOK, event: u32, h: HWND, object
         if win::hide_quick() && QUICK_AT.get().is_none_or(|t| t.elapsed().as_millis() > 600) {
             QUICK_AT.set(Some(Instant::now()));
             crate::config::detail(|| "Windows' quick settings came up and were hidden".into());
-            let on = |k: VIRTUAL_KEY| unsafe { GetAsyncKeyState(k.0 as i32) } < 0;
-            tell(Event::Control(on(VK_CONTROL) && on(VK_V)));
+            tell(Event::Control(held(VK_CONTROL) && held(VK_V)));
         }
         return;
     }
@@ -650,7 +651,7 @@ mod tests {
 
     #[test]
     fn only_the_windows_key_alone_opens_start() {
-        let (win, mut k) = (VK_LWIN.0, Keys::default());
+        let (win, e, mut k) = (VK_LWIN.0, VK_E.0, Keys::default());
         assert_eq!((k.look(win, true, ON), k.look(win, false, ON)), (Out::Pass, Out::Start));
         // Held down it repeats.
         k.look(win, true, ON);
@@ -659,14 +660,13 @@ mod tests {
         }
         assert_eq!(k.look(win, false, ON), Out::Start);
         // Win + E is Windows' own, also when the Windows key goes on repeating.
-        const A: u16 = VK_E.0;
         k.look(win, true, ON);
-        assert_eq!(k.look(A, true, With { win: true, ..ON }), Out::Pass);
+        assert_eq!(k.look(e, true, With { win: true, ..ON }), Out::Pass);
         k.look(win, true, With { again: true, ..ON });
-        assert_eq!((k.look(A, false, ON), k.look(win, false, ON)), (Out::Pass, Out::Pass));
+        assert_eq!((k.look(e, false, ON), k.look(win, false, ON)), (Out::Pass, Out::Pass));
         // Its release was lost on the lock screen: the next press counts again.
         k.look(win, true, ON);
-        k.look(A, true, With { win: true, ..ON });
+        k.look(e, true, With { win: true, ..ON });
         k.look(win, true, ON);
         assert_eq!(k.look(win, false, ON), Out::Start);
         // A quick second tap, while our menu is still asking for the keyboard.
