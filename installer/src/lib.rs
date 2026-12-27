@@ -24,12 +24,14 @@ const OLD_APP: &str = "wacslop.exe";
 /// Where Windows lists installed programs, for this user only.
 pub const LISTED: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\MacLarp");
 /// The task that starts it at login, which the app makes itself (see its `login.rs`).
+fn task_name() -> String {
+    format!("mac larp ({})", std::env::var("USERNAME").unwrap_or_default())
+}
 fn task(what: &[&str]) -> bool {
     use std::os::windows::process::CommandExt;
-    let name = format!("mac larp ({})", std::env::var("USERNAME").unwrap_or_default());
     std::process::Command::new("schtasks.exe")
         .args(what)
-        .args(["/tn", &name])
+        .args(["/tn", &task_name()])
         // No window.
         .creation_flags(0x0800_0000)
         .output()
@@ -37,6 +39,24 @@ fn task(what: &[&str]) -> bool {
 }
 pub fn has_task() -> bool {
     task(&["/query"])
+}
+/// Whether the task starts this program, so that an update can leave it: making one takes administrator rights.
+pub fn task_starts(app: &Path) -> bool {
+    use windows::Win32::System::{Com::*, TaskScheduler::*, Variant::VARIANT};
+    use windows::core::BSTR;
+    let none = VARIANT::default();
+    let xml = || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let s: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
+        s.Connect(&none, &none, &none, &none)?;
+        s.GetFolder(&BSTR::from("\\"))?.GetTask(&BSTR::from(task_name()))?.Xml()
+    };
+    xml().is_ok_and(|x| starts(&x.to_string(), app))
+}
+fn starts(xml: &str, app: &Path) -> bool {
+    let app = app.to_string_lossy().replace('&', "&amp;");
+    xml.to_lowercase()
+        .contains(&format!("<command>{app}</command>").to_lowercase())
 }
 pub fn forget_task() {
     if has_task() {
@@ -276,5 +296,16 @@ impl Args {
             }
         }
         Ok(a)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_task_for_another_program_is_not_kept() {
+        let xml = r"<Exec><Command>C:\Tom &amp; Co\maclarp.exe</Command><Arguments>--login</Arguments></Exec>";
+        assert!(starts(xml, Path::new(r"c:\tom & co\MacLarp.exe")));
+        assert!(!starts(xml, Path::new(r"C:\maclarp.exe")));
     }
 }

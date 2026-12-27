@@ -1551,6 +1551,19 @@ pub fn scale(w: &winit::window::Window) -> f64 {
         _ => w.scale_factor(),
     }
 }
+/// The monitor this window is on, with its scale, which the window itself may not have been told.
+pub fn spot_under(w: &winit::window::Window) -> Spot {
+    if AWAY != 0 {
+        let r = screen();
+        return Spot {
+            rect: (r.left, r.top, r.right, r.bottom),
+            scale: scale(w) as f32,
+            hz: refresh_rate(),
+        };
+    }
+    let h = hwnd(crate::handle(w));
+    look(unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) }).1
+}
 /// Pictures a second the main monitor shows, or the one that counts on this thread.
 pub fn refresh_rate() -> f32 {
     HERE.get().map_or_else(|| rate(PCWSTR::null()), |s| s.hz)
@@ -3092,6 +3105,45 @@ const RUN: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 /// What Windows' list of startup apps has for us.
 pub fn in_startup_list() -> Option<String> {
     reg_string(RUN, w!("mac larp"))
+}
+/// The number Windows knows a user by.
+pub fn sid(user: &str) -> windows::core::Result<String> {
+    use windows::Win32::Security::{Authorization::ConvertSidToStringSidW, LookupAccountNameW, PSID, SID_NAME_USE};
+    let user = HSTRING::from(user);
+    let (mut id, mut n) = ([0u64; 16], 128u32);
+    let (mut domain, mut m, mut kind) = ([0u16; 256], 256u32, SID_NAME_USE(0));
+    let id = PSID(id.as_mut_ptr() as _);
+    let mut text = windows::core::PWSTR::null();
+    unsafe {
+        let to = Some(windows::core::PWSTR(domain.as_mut_ptr()));
+        LookupAccountNameW(None, &user, Some(id), &mut n, to, &mut m, &mut kind)?;
+        ConvertSidToStringSidW(id, &mut text)?;
+        let s = text.to_string();
+        let _ = LocalFree(Some(HLOCAL(text.0 as _)));
+        Ok(s?)
+    }
+}
+/// Runs another copy of this program with administrator rights, which Windows asks the user for, and waits for it.
+pub fn run_as_admin(args: &str) {
+    com_init();
+    let exe = HSTRING::from(std::env::current_exe().unwrap_or_default().as_path());
+    let args = HSTRING::from(args);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS,
+        hwnd: unsafe { GetForegroundWindow() },
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(exe.as_ptr()),
+        lpParameters: PCWSTR(args.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+    unsafe {
+        if ShellExecuteExW(&mut info).is_ok() && !info.hProcess.is_invalid() {
+            WaitForSingleObject(info.hProcess, 30_000);
+            let _ = CloseHandle(info.hProcess);
+        }
+    }
 }
 /// Back to usual, after a start with more priority.
 pub fn usual_priority() {

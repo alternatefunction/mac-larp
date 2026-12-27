@@ -143,7 +143,7 @@ impl Float {
         win::set_visible(self.hwnd, false);
         self.fading = None;
         let s = self.scale;
-        let m = (MARGIN * s) as i32;
+        let m = (MARGIN * s).round() as i32;
         let (w, h) = (
             ((most.x + 2.0 * MARGIN) * s).ceil() as i32,
             ((most.y + 2.0 * MARGIN) * s).ceil() as i32,

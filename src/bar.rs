@@ -424,6 +424,10 @@ impl Bar {
         self.dirty = true;
     }
 
+    /// Windows doesn't always tell when the scale in its settings is another one.
+    pub fn rescaled(&self) -> bool {
+        self.scale != win::scale(&self.window) as f32
+    }
     pub fn arrange(&mut self, gpu: &Gpu, sh: &Shared) {
         self.scale = win::scale(&self.window) as f32;
         let on = sh.cfg.bar.enabled && !sh.full();

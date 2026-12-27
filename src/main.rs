@@ -486,7 +486,7 @@ impl Main {
             return;
         };
         if u.settings.is_none() {
-            let (s, dpi) = (win::screen(), u.dock.window.scale_factor());
+            let (s, dpi) = (win::screen(), win::scale(&u.dock.window));
             let (w, h) = (s.right - s.left, s.bottom - s.top);
             let zoom = settings::zoom(&self.shared.cfg, dpi, w as f64, h as f64);
             let size = settings::size(zoom, dpi);
@@ -785,7 +785,11 @@ impl ApplicationHandler<Event> for Main {
         });
         match e {
             Event::Snapshot(s) => {
-                let place = (s.fullscreen, s.screen) != (sh.snap.fullscreen, sh.snap.screen);
+                let scaled = u.bar.rescaled();
+                let place = scaled || (s.fullscreen, s.screen) != (sh.snap.fullscreen, sh.snap.screen);
+                if let Some(s) = u.settings.as_mut().filter(|_| scaled) {
+                    s.again();
+                }
                 // One has gone from the full-screen app to another: they were only out over that one.
                 let front = win::foreground();
                 if sh.pinned && sh.snap.fullscreen && !s.fullscreen && front != 0 && !win::is_ours(front) {
@@ -1840,6 +1844,12 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("--watchdog") {
         if let Some(pid) = args.get(2).and_then(|p| p.parse().ok()) {
             helper_run(pid, args.get(3).map(String::as_str));
+        }
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some(login::MAKE) {
+        if let Some(user) = args.get(2) {
+            login::make_for(user);
         }
         return;
     }

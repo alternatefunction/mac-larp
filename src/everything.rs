@@ -623,6 +623,11 @@ fn large_displays() {
 
 #[test]
 #[ignore]
+fn other_scales() {
+    part("scales", scales);
+}
+#[test]
+#[ignore]
 fn other_monitors() {
     part("monitors", monitors);
 }
@@ -1939,7 +1944,7 @@ fn levels(r: &mut Rig) {
     }
     let (f, under) = (&r.look().level.float, r.look().bar.hour_left());
     // Without the room around the glass that its shadow needs.
-    let ends = f.place().0 + f.place().2 - (crate::float::MARGIN * f.scale) as i32;
+    let ends = f.place().0 + f.place().2 - (crate::float::MARGIN * f.scale).round() as i32;
     r.check(
         under.is_some_and(|u| u.abs_diff(ends) <= 2),
         format!("the popup ends at {ends}, the hour begins at {under:?}"),
@@ -4031,7 +4036,7 @@ fn settings_window(r: &mut Rig) {
     r.run(50);
 }
 
-const DISPLAYS: [(i32, i32, f64); 12] = [
+const DISPLAYS: [(i32, i32, f64); 14] = [
     (1280, 720, 1.0),
     (1366, 768, 1.0),
     (1920, 1080, 1.25),
@@ -4040,11 +4045,64 @@ const DISPLAYS: [(i32, i32, f64); 12] = [
     (2560, 1440, 1.0),
     (2560, 1440, 1.5),
     (3440, 1440, 1.0),
+    (2880, 1800, 1.25),
+    (2880, 1800, 1.75),
     (2880, 1800, 2.0),
     (3840, 2160, 1.0),
     (3840, 2160, 2.0),
     (1080, 1920, 1.0),
 ];
+/// The scale is changed in Windows while everything runs, and no window is told.
+fn scales(r: &mut Rig) {
+    let (w, h) = (2880, 1800);
+    let mut first: Option<[f64; 6]> = None;
+    for s in [1.0, 1.25, 1.5, 1.75, 2.0, 1.0] {
+        *DISPLAY.lock().unwrap() = Some((w, h, s));
+        let mut snap = r.snap.clone();
+        snap.screen = (0, 0, w, h);
+        r.send(Event::Snapshot(snap));
+        r.run(400);
+        if first.is_none() {
+            r.send(Event::OpenSettings);
+            r.run(400);
+        }
+        let mut sizes = [0.0; 6];
+        sizes[0] = r.look().bar.look().2.3 as f64;
+        sizes[1] = r.look().dock.window_rect().3 as f64;
+        sizes[2] = r.look().settings.as_ref().unwrap().window.inner_size().width as f64;
+        for (i, on) in [On::Menu, On::Control, On::Search].into_iter().enumerate() {
+            r.show(on);
+            let u = r.look();
+            sizes[3 + i] = match on {
+                On::Menu => u.popup.place().2,
+                On::Control => u.control.place().2,
+                _ => u.search.place().2,
+            } as f64;
+            let (u, sh) = r.ui();
+            u.popup.close();
+            u.control.close(sh);
+            u.search.close();
+        }
+        let ctx = &r.look().settings.as_ref().unwrap().ctx;
+        let drawn = ctx.pixels_per_point() as f64;
+        r.check(
+            (drawn - s).abs() < 0.01,
+            format!("{s}: the settings are drawn at {drawn}"),
+        );
+        println!("  -- at {s}: {sizes:?}");
+        let one = *first.get_or_insert(sizes);
+        for (i, name) in ["bar", "dock", "settings", "menu", "Control Center", "search"]
+            .iter()
+            .enumerate()
+        {
+            r.check(
+                (sizes[i] - one[i] * s).abs() < 4.0,
+                format!("{s}: the {name} is {} px, not {}", sizes[i], one[i] * s),
+            );
+        }
+    }
+    *DISPLAY.lock().unwrap() = Some((1920, 1080, 1.0));
+}
 /// Everything at its smallest and largest on displays of all sorts stays on the display.
 fn displays(r: &mut Rig, all: &[(i32, i32, f64)]) {
     for &(w, h, s) in all {

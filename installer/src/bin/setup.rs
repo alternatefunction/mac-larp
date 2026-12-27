@@ -56,9 +56,12 @@ fn install(args: Args) -> Result<()> {
     let app = dir.join(APP);
     link(&app)?;
     list(&dir)?;
-    // The app makes a new one, for where it is now.
-    forget_task();
-    if login {
+    // Its task stays if it starts this very program, and then the list would start it twice.
+    let task = login && task_starts(&app);
+    if !task {
+        forget_task();
+    }
+    if login && !task {
         write(RUN, w!("mac larp"), &format!("\"{}\"", app.display()))?;
     } else {
         forget(RUN, w!("mac larp"));

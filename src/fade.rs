@@ -126,7 +126,7 @@ impl Fade {
             self.hide();
             return true;
         };
-        let now = Some((bar, high, strength, up));
+        let now = Some((bar, high * scale, strength, up * scale));
         if self.now == now && self.over == over && !new {
             return true;
         }

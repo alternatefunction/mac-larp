@@ -244,10 +244,15 @@ pub struct Settings {
     /// Puts the cursor in the search box of a page that was just opened.
     focus: bool,
     login: bool,
+    /// Windows starts us late.
+    late: bool,
+    /// It was switched, and Windows may still be asking for permission.
+    asked: bool,
     textures: HashMap<String, TextureHandle>,
     pub next: std::time::Instant,
     pub closed: bool,
-    zoom: f32,
+    /// The size chosen, the scale of the monitor and the one the window was told.
+    zoom: (f32, f64, f64),
     opened: std::time::Instant,
 }
 
@@ -343,15 +348,22 @@ impl Settings {
             held: None,
             focus: false,
             login: crate::login::on(),
+            late: crate::login::late(),
+            asked: false,
             textures: HashMap::new(),
             next: std::time::Instant::now(),
             closed: false,
-            zoom,
+            zoom: (0.0, 0.0, 0.0),
             opened: std::time::Instant::now(),
         }
     }
     pub fn forget_icons(&mut self) {
         self.textures.clear();
+        self.ctx.request_repaint();
+        self.next = std::time::Instant::now();
+    }
+    /// Draws it again, at the size it is to have now.
+    pub fn again(&mut self) {
         self.ctx.request_repaint();
         self.next = std::time::Instant::now();
     }
@@ -375,28 +387,29 @@ impl Settings {
 
     /// Follows the text size setting: the window grows from its middle and stays on its screen.
     fn rescale(&mut self, cfg: &Config) {
-        let dpi = self.window.scale_factor();
-        let Some(m) = self.window.current_monitor() else {
-            return;
-        };
-        let (at, room) = (m.position(), m.size());
-        let z = zoom(cfg, dpi, room.width as f64, room.height as f64);
-        if z == self.zoom {
+        // What egui goes by is what the window was told, which may be out of date.
+        let (m, told) = (win::spot_under(&self.window), self.window.scale_factor());
+        let (at, room, dpi) = (m.rect, (m.rect.2 - m.rect.0, m.rect.3 - m.rect.1), m.scale as f64);
+        let z = zoom(cfg, dpi, room.0 as f64, room.1 as f64);
+        if (z, dpi, told) == self.zoom {
             return;
         }
-        self.zoom = z;
-        self.ctx.options_mut(|o| o.zoom_factor = z);
+        self.zoom = (z, dpi, told);
+        self.ctx.options_mut(|o| o.zoom_factor = z * (dpi / told) as f32);
+        self.ctx.request_repaint();
         let (old, new) = (self.window.outer_size(), size(z, dpi));
-        let place = |p: i32, old: u32, new: i32, from: i32, room: u32| {
-            (p + (old as i32 - new) / 2).min(from + room as i32 - new).max(from)
+        if (old.width as i32 - new.width).abs() < 3 && (old.height as i32 - new.height).abs() < 3 {
+            return;
+        }
+        let place = |p: i32, old: u32, new: i32, from: i32, room: i32| {
+            (p + (old as i32 - new) / 2).min(from + room - new).max(from)
         };
         let p = self.window.outer_position().unwrap_or_default();
         let _ = self.window.request_inner_size(new);
         self.window.set_outer_position(winit::dpi::PhysicalPosition::new(
-            place(p.x, old.width, new.width, at.x + win::AWAY, room.width),
-            place(p.y, old.height, new.height, at.y, room.height),
+            place(p.x, old.width, new.width, at.0 + win::AWAY, room.0),
+            place(p.y, old.height, new.height, at.1, room.1),
         ));
-        self.ctx.request_repaint();
     }
 
     pub fn draw(&mut self, gpu: &Gpu, sh: &mut Shared) {
@@ -1337,17 +1350,27 @@ impl Settings {
 
     fn general(&mut self, ui: &mut Ui, sh: &mut Shared, look: &Theming) {
         card(ui, look, "Startup", |ui| {
-            let was = self.login;
-            toggle(
-                ui,
-                look,
-                "Open at login",
-                "Starts mac larp with Windows",
-                &mut self.login,
-            );
-            if was != self.login {
-                crate::login::set(self.login);
-                self.login = crate::login::on();
+            let waiting = crate::login::waiting();
+            if waiting {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+            } else if self.asked {
+                (self.login, self.late) = (crate::login::on(), crate::login::late());
+            }
+            self.asked = waiting;
+            let was = waiting || self.login;
+            let mut on = was;
+            let note = if waiting {
+                "Windows asks for permission, once"
+            } else if self.late {
+                "Starts late, after other apps. To start right away, turn this off and on, and allow it."
+            } else {
+                "Right when you sign in, before other apps. Windows asks for permission when you turn it on."
+            };
+            toggle(ui, look, "Open at login", note, &mut on);
+            if on != was && !waiting {
+                crate::login::set(on);
+                (self.login, self.late, self.asked) = (crate::login::on(), false, true);
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
             }
         });
         updates(ui, sh, look);
