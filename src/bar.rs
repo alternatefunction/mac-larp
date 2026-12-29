@@ -5,7 +5,7 @@ use crate::dock::Shared;
 use crate::fade::{self, Fade};
 use crate::glyph;
 use crate::gpu::{self, GlassSurface, Gpu, Plate};
-use crate::menu::{Act, Entry, Owner, item, keys};
+use crate::menu::{Act, Entry, Owner, item};
 use crate::skin::{self, Skin};
 use crate::win::{self, EXPLORER, Win};
 use crate::worker;
@@ -15,13 +15,14 @@ use std::sync::Arc;
 use std::time::Instant;
 use winit::window::Window;
 
-const CTRL: u16 = 0x11;
-const SHIFT: u16 = 0x10;
 const WIN: u16 = 0x5B;
-const INSERT: u16 = 0x2D;
 
 /// Every logo is this large, whatever the picture and the text size.
 const LOGO: f32 = 15.0;
+
+/// The first of the user's own menus, and the one that holds those there is no room for.
+pub const OWN: usize = 2;
+const REST: usize = usize::MAX;
 
 /// The gap between any two things on the right side.
 const APART: f32 = 15.0;
@@ -213,6 +214,7 @@ enum What {
     Control,
     Wifi,
     Mic,
+    Volume,
     Tray(usize),
     Dots,
     Search,
@@ -231,6 +233,9 @@ pub enum Press {
     Player(i32, i32),
     Dots,
     Mic,
+    Volume,
+    /// A page of the Control Center, and where that opens.
+    Page(crate::control::Page, i32, i32),
     Search,
     Notes,
     Calendar,
@@ -243,6 +248,9 @@ struct Held {
     moved: bool,
     let_go: Option<Instant>,
 }
+
+/// How long the darker top takes to come up, in seconds.
+const VEIL: f32 = 0.25;
 
 pub struct Bar {
     pub window: Arc<Window>,
@@ -269,7 +277,7 @@ pub struct Bar {
     glanced: bool,
     pub fade: Fade,
     /// The wallpaper behind the bar while it is darkened, where that was taken, whether it moves, and whether it is new.
-    top: (Vec<u8>, (i32, i32, i32, i32), bool, bool),
+    top: (Arc<Vec<u8>>, (i32, i32, i32, i32), bool, bool),
     /// Whether it may go on below the bar, and when that was looked up.
     long: (bool, Option<Instant>),
     /// A window or a game lies behind the bar, and the darker top is a picture of that.
@@ -280,21 +288,17 @@ pub struct Bar {
     focus: Option<Win>,
     /// What was in front of everything at the last look, and whether there has been a window yet.
     turned: Option<isize>,
+    /// The window used last on any monitor, or 0 for the desktop.
+    latest: Option<isize>,
     begun: bool,
     /// The window this bar names.
     front: Option<Win>,
-    /// Shows the name and the menus of an app, or of the desktop.
+    /// Shows the name of an app, or of the desktop.
     named: bool,
-    /// The menus of that app.
-    names: Vec<String>,
-    /// Those it draws itself, of which window, and when we asked last.
-    seen: (isize, crate::uimenu::Seen, Instant),
-    /// The same of the windows before, so that going back to one shows its menus at once.
-    read: std::collections::HashMap<isize, crate::uimenu::Seen>,
-    /// Menus read while they were open for a moment, by window and place.
-    menus: std::collections::HashMap<(isize, usize), (crate::uimenu::Got, Instant)>,
-    /// The menu that opens as soon as it is read, and where.
-    waiting: Option<(isize, usize, usize, i32, i32, Instant)>,
+    /// How many of the user's own menus there is room for.
+    fits: usize,
+    /// The window that was named at the last look.
+    before: isize,
     logo: Option<egui::TextureHandle>,
     /// Pictures of the tray icons, and the click before on one.
     icons: Vec<Option<(Arc<egui::ColorImage>, egui::TextureHandle, bool)>>,
@@ -302,6 +306,8 @@ pub struct Bar {
     held: Option<Held>,
     /// What a click just made of the microphone, until Windows says the same.
     mic: Option<(bool, Instant)>,
+    /// The same for the volume.
+    loud: Option<(bool, Instant)>,
     /// What letting go now would lead to: the tray icons from the right, and whether the held one is hidden.
     plan: (Vec<String>, bool),
     /// The hidden tray icons show too.
@@ -316,6 +322,8 @@ pub struct Bar {
     /// Windows were behind it the last time it looked.
     windowed: bool,
     waits: crate::dock::Waits,
+    /// How far the darker top has come up, from 0 to 1.
+    veil: f32,
     plain: worker::Plain,
     /// The glass has a live picture, which the still wallpaper never replaces.
     lively: bool,
@@ -343,7 +351,7 @@ fn before_hour(clock: &str) -> &str {
 
 /// Text and symbols never get larger than the bar is high.
 fn zoom(sh: &Shared) -> f32 {
-    sh.cfg.text.bar.min(sh.cfg.bar.height / 17.0)
+    sh.cfg.text.size.min(sh.cfg.bar.height / 17.0)
 }
 
 /// How large the logo is, which never gets larger than the bar is high.
@@ -372,9 +380,10 @@ impl Bar {
             place: worker::Glass::Bar(monitor),
             focus: None,
             turned: None,
+            latest: None,
             begun: false,
-            read: Default::default(),
             named: monitor == 0,
+            fits: 0,
             center: true,
             clicks: (ClockClick::Notes, ClockClick::Calendar),
             stale: false,
@@ -396,15 +405,13 @@ impl Bar {
             glanced: false,
             fade,
             front: None,
-            names: vec![],
-            seen: (0, Default::default(), Instant::now()),
-            menus: Default::default(),
-            waiting: None,
+            before: 0,
             logo: None,
             icons: vec![],
             clicked: None,
             held: None,
             mic: None,
+            loud: None,
             plan: Default::default(),
             more: false,
             spread: 0.0,
@@ -413,6 +420,7 @@ impl Bar {
             hidden: 0.0,
             windowed: false,
             waits: Default::default(),
+            veil: 0.0,
             plain: Default::default(),
             lively: false,
             through: false,
@@ -436,7 +444,7 @@ impl Bar {
     }
     pub fn arrange(&mut self, gpu: &Gpu, sh: &Shared) {
         self.scale = win::scale(&self.window) as f32;
-        let on = sh.cfg.bar.enabled && !sh.full();
+        let on = sh.cfg.bar.enabled && !sh.cleared();
         if sh.cfg.bar.enabled && sh.cfg.bar.tray {
             sh.worker.tray();
         }
@@ -473,9 +481,10 @@ impl Bar {
         }
         if on != self.visible {
             self.visible = on;
-            // Over a full-screen app it slides in.
-            if on && sh.pinned {
+            // It always slides in, and what it looked like the last time must not flash up before.
+            if on {
                 self.hidden = 1.0;
+                self.surface.ui.blank(gpu, &self.ctx, self.scale);
             }
             win::set_visible(self.hwnd, on);
         }
@@ -548,7 +557,7 @@ impl Bar {
         if (bright - self.bright).abs() > 0.06 {
             self.bright = bright;
             // The main one speaks for all.
-            if self.place == worker::Glass::Bar(0) {
+            if self.main() {
                 skin::set_ground(bright);
             }
             self.dirty = true;
@@ -587,7 +596,7 @@ impl Bar {
     }
 
     /// A picture of the wallpaper behind the bar; None if it stands still.
-    pub fn top(&mut self, px: Option<Vec<u8>>, rect: (i32, i32, i32, i32)) {
+    pub fn top(&mut self, px: worker::Picture, rect: (i32, i32, i32, i32)) {
         if rect != self.strip() {
             return;
         }
@@ -604,7 +613,7 @@ impl Bar {
                 // What nobody can tell from the one that is shown isn't drawn.
                 let same = self.top.1 == rect
                     && self.top.0.len() == px.len()
-                    && self.top.0.iter().zip(&px).all(|(a, b)| a.abs_diff(*b) <= 3);
+                    && self.top.0.iter().zip(px.iter()).all(|(a, b)| a.abs_diff(*b) <= 3);
                 if same {
                     self.top.2 = true;
                 } else {
@@ -664,12 +673,23 @@ impl Bar {
         }
     }
 
+    /// Whether it is the one of the main monitor.
+    fn main(&self) -> bool {
+        self.place == worker::Glass::Bar(0)
+    }
     pub fn app(&self) -> isize {
         self.front.as_ref().map_or(0, |w| w.hwnd)
     }
+    /// The window used last, on whichever monitor it is, or 0 for the desktop. Gone or minimized, it is the one named here.
+    pub fn latest(&self, sh: &Shared) -> isize {
+        let there = |h: isize| sh.snap.windows.iter().any(|w| w.hwnd == h && w.frame.is_some());
+        self.latest
+            .filter(|&h| h == 0 || there(h))
+            .unwrap_or_else(|| self.app())
+    }
     /// Remembers the window that was in front on this monitor last; our own windows and the taskbar never count.
     pub fn refresh(&mut self, sh: &Shared) {
-        let main = self.place == worker::Glass::Bar(0);
+        let main = self.main();
         let at = |f| Some(sh.snap.home(f)).filter(|h| sh.bars.contains(h));
         // What is on no other monitor with a bar belongs to the main one.
         let mine = |w: &Win| {
@@ -690,18 +710,16 @@ impl Bar {
                 .as_ref()
                 .map(|o| (o.hwnd, sh.snap.windows.iter().find(|w| w.hwnd == o.hwnd))),
         );
+        let desktop = turned && matches!(win::class(win::hwnd(fg)).as_str(), "Progman" | "WorkerW");
+        if f.is_some() || desktop {
+            self.latest = Some(if desktop { 0 } else { fg });
+        }
         match (f, now) {
             (Some(f), _) if mine(f) => self.focus = Some(f.clone()),
             // It is closing, and Windows hasn't said yet what comes to the front.
             (None, Some((h, None))) if h == fg && fg != 0 => return,
             // A click on the desktop shows its menus, but not when it was that of another monitor.
-            _ if main
-                && turned
-                && matches!(win::class(win::hwnd(fg)).as_str(), "Progman" | "WorkerW")
-                && !on_another(sh, win::cursor()) =>
-            {
-                self.focus = None
-            }
+            _ if main && desktop && !on_another(sh, win::cursor()) => self.focus = None,
             // Still there, or minimized with nothing else in front yet.
             (_, Some((h, Some(w)))) if mine(w) || w.frame.is_none() && (h == fg || top().is_none()) => {
                 self.focus = Some(w.clone())
@@ -723,103 +741,13 @@ impl Bar {
             .filter(|w| !main || w.frame.is_some() || top().is_some());
         self.named = main || sh.bars.contains(&sh.snap.screen) && self.front.is_some();
         let h = self.front.as_ref().map_or(0, |w| w.hwnd);
-        if h != self.seen.0 || h != 0 && self.seen.2.elapsed().as_secs() > 20 {
-            if h != self.seen.0 {
-                self.seen.1 = self.read.get(&h).cloned().unwrap_or_default();
-                self.read.retain(|k, _| sh.snap.windows.iter().any(|w| w.hwnd == *k));
-                self.menus.retain(|k, _| sh.snap.windows.iter().any(|w| w.hwnd == k.0));
-            }
-            if h != self.seen.0 {
-                crate::config::detail(|| {
-                    let w = self.front.as_ref();
-                    format!("in front: {}", w.map_or("the desktop", |w| w.app.as_str()))
-                });
-            }
-            (self.seen.0, self.seen.2) = (h, Instant::now());
-            if h != 0 && !sh.full() && !crate::appmenu::classic(h) {
-                crate::uimenu::wanted(h, self.front.as_ref().is_some_and(|w| crate::appmenu::unknown(&w.app)));
-            }
+        if std::mem::replace(&mut self.before, h) != h {
+            crate::config::detail(|| {
+                let w = self.front.as_ref();
+                format!("in front: {}", w.map_or("the desktop", |w| w.app.as_str()))
+            });
         }
-        self.name();
         self.dirty = true;
-    }
-
-    fn name(&mut self) {
-        self.names = crate::appmenu::bar(self.front.as_ref().map(|w| (w.hwnd, w.app.as_str())), &self.seen.1);
-        // The app's name is there already; what is in its menu goes under that.
-        if self.own().is_some() {
-            self.names.remove(0);
-        }
-    }
-    /// The menu that an app calls by its own name, before all others.
-    fn own(&self) -> Option<&(String, Option<Vec<Entry>>)> {
-        let first = self.seen.1.0.first().filter(|_| !self.seen.1.1)?;
-        self.front
-            .as_ref()
-            .is_some_and(|w| w.name.eq_ignore_ascii_case(&first.0))
-            .then_some(first)
-    }
-    /// What could be read of an app that draws its own menus.
-    pub fn menus(&mut self, h: isize, v: crate::uimenu::Seen) {
-        // A window that is on its way up or down may have nothing to show for a moment; it is asked again later.
-        let soon = h == self.seen.0 && self.seen.2.elapsed().as_millis() < 1000;
-        if v.0.is_empty() && (soon || win::is_minimized(h)) && self.read.get(&h).is_some_and(|o| !o.0.is_empty()) {
-            return;
-        }
-        self.read.insert(h, v.clone());
-        if h == self.seen.0 && v != self.seen.1 {
-            self.seen.1 = v;
-            self.name();
-            self.dirty = true;
-        }
-    }
-    fn place(&self, i: usize) -> Option<usize> {
-        let name = self.names.get(i.checked_sub(2)?)?;
-        self.seen.1.0.iter().position(|s| s.0 == *name && s.1.is_none())
-    }
-    /// The window and place of a menu that has to be opened in the app first to be read.
-    pub fn unread(&self, i: usize) -> Option<(isize, usize)> {
-        let k = self.place(i)?;
-        // What an app draws itself can't be asked for its state again.
-        let fresh = match self.menus.get(&(self.seen.0, k)) {
-            Some((crate::uimenu::Got::Classic(m), _)) => crate::appmenu::popup(self.seen.0, *m, k).is_some(),
-            Some((crate::uimenu::Got::Own(_), t)) => t.elapsed().as_secs() < 45,
-            _ => false,
-        };
-        (!fresh).then_some((self.seen.0, k))
-    }
-    /// Has such a menu read. True if it is one.
-    pub fn fetch(&mut self, i: usize, x: i32, y: i32) -> bool {
-        let Some((h, k)) = self.unread(i) else {
-            return false;
-        };
-        // One at a time: two open menus would get in each other's way.
-        if self.waiting.is_none_or(|w| w.5.elapsed().as_millis() > 2500) {
-            self.waiting = Some((h, k, i, x, y, Instant::now()));
-            crate::uimenu::fetch(h, k);
-        }
-        true
-    }
-    /// Keeps what was read. Gives the menu to show now and its place.
-    /// Waits for a menu.
-    pub fn asks(&self) -> bool {
-        self.waiting.is_some()
-    }
-    pub fn got(&mut self, h: isize, k: usize, g: crate::uimenu::Got) -> Option<(usize, i32, i32)> {
-        let w = self.waiting.take()?;
-        if g == crate::uimenu::Got::Nothing {
-            return None;
-        }
-        self.menus.insert((h, k), (g, Instant::now()));
-        (h == self.seen.0 && (w.0, w.1) == (h, k)).then_some((w.2, w.3, w.4))
-    }
-    fn read(&self, i: usize) -> Option<Vec<Entry>> {
-        let k = self.place(i)?;
-        match &self.menus.get(&(self.seen.0, k))?.0 {
-            crate::uimenu::Got::Classic(m) => crate::appmenu::popup(self.seen.0, *m, k),
-            crate::uimenu::Got::Own(v) => Some(v.clone()),
-            _ => None,
-        }
     }
 
     pub fn hit(&self, c: (i32, i32)) -> Option<usize> {
@@ -849,6 +777,7 @@ impl Bar {
             What::Tray(_) => return None,
             What::Dots => Press::Dots,
             What::Mic => Press::Mic,
+            What::Volume => Press::Volume,
             What::Search => Press::Search,
             What::Playing => Press::Player(x(cell.rect.center().x), self.under_control(cell).1),
             What::Clock => return self.clock_opens(self.clicks.0),
@@ -892,8 +821,15 @@ impl Bar {
     }
     /// What a right click opens. Windows' own panels never do: ours take their place.
     pub fn right(&self, c: (i32, i32)) -> Option<Press> {
-        match self.cells[self.hit(c)?].what {
+        let cell = &self.cells[self.hit(c)?];
+        let page = |p| {
+            let (x, y) = self.under_control(cell);
+            Some(Press::Page(p, x, y))
+        };
+        match cell.what {
             What::Control => self.press(c),
+            What::Mic => page(crate::control::Page::Mic),
+            What::Volume => page(crate::control::Page::Sound),
             What::Clock => self.clock_opens(self.clicks.1),
             _ => None,
         }
@@ -915,13 +851,24 @@ impl Bar {
         }
     }
     /// Whether the microphone is muted.
-    fn muted(&self, sh: &Shared) -> Option<bool> {
+    pub fn muted(&self, sh: &Shared) -> Option<bool> {
         sh.snap.status.mic.map(|m| self.mic.map_or(m, |c| c.0))
     }
     /// A click on the microphone: what it is to become.
     pub fn switch_mic(&mut self, sh: &Shared) -> Option<bool> {
         let to = !self.muted(sh)?;
         self.mic = Some((to, Instant::now()));
+        self.dirty = true;
+        Some(to)
+    }
+    /// The same for the volume: how loud it is, and whether it is muted.
+    pub fn volume(&self, sh: &Shared) -> Option<(f32, bool)> {
+        let (v, mute) = sh.snap.status.volume?;
+        Some((v, self.loud.map_or(mute, |c| c.0)))
+    }
+    pub fn switch_volume(&mut self, sh: &Shared) -> Option<bool> {
+        let to = !self.volume(sh)?.1;
+        self.loud = Some((to, Instant::now()));
         self.dirty = true;
         Some(to)
     }
@@ -958,27 +905,6 @@ impl Bar {
         let mine: Vec<&Win> = sh.snap.windows.iter().filter(|w| w.app == id).collect();
         let all: Vec<isize> = mine.iter().map(|w| w.hwnd).collect();
         let open = |l: &str, t: &str| item(l, Act::Open(t.into()));
-        let front = app.map(|w| (w.hwnd, w.app.as_str()));
-        // The first two are ours; the rest belongs to the app.
-        let i = if i < 2 {
-            i
-        } else {
-            let Some(name) = self.names.get(i - 2) else {
-                return vec![];
-            };
-            if let Some(v) = self.read(i) {
-                return v;
-            }
-            if let Some(v) = crate::appmenu::entries(front, name, &self.seen.1) {
-                return v;
-            }
-            match name.as_str() {
-                "File" => 2,
-                "Edit" => 3,
-                "View" => 4,
-                _ => 5,
-            }
-        };
         match i {
             0 => vec![
                 open("About This PC", "ms-settings:about"),
@@ -997,93 +923,18 @@ impl Bar {
                 item("quit mac larp", Act::Quit),
             ],
             1 => match app {
-                Some(w) => {
-                    let mut v = match self.own() {
-                        Some((_, Some(items))) => items
-                            .iter()
-                            .filter(|e| !matches!(e, Entry::Item { label, .. } if label.starts_with("Quit")))
-                            .cloned()
-                            .chain([Entry::Line])
-                            .collect(),
-                        // Not read yet: it opens in the app.
-                        Some((n, None)) => vec![
-                            item(format!("{n} Menu"), Act::Read(w.hwnd, vec![n.clone()])),
-                            Entry::Line,
-                        ],
-                        None => vec![],
-                    };
-                    v.extend([
-                        item(format!("Hide {name}"), Act::Minimize(all.clone())),
-                        Entry::Line,
-                        item(format!("Quit {name}"), Act::Exit(all)),
-                    ]);
-                    crate::appmenu::tidy(v)
-                }
-                None => vec![open("Recycle Bin", "shell:RecycleBinFolder")],
+                Some(_) => vec![
+                    item(format!("Hide {name}"), Act::Minimize(all.clone())),
+                    Entry::Line,
+                    item(format!("Quit {name}"), Act::Exit(all)),
+                ],
+                None => vec![
+                    item("New Explorer Window", Act::Launch(id)),
+                    open("Recycle Bin", "shell:RecycleBinFolder"),
+                ],
             },
-            2 => {
-                let mut v = vec![item("New Window", Act::Launch(id))];
-                if let Some(w) = app {
-                    v.extend([
-                        keys("Open", "Ctrl+O", &[CTRL, 0x4F]),
-                        Entry::Line,
-                        keys("Save", "Ctrl+S", &[CTRL, 0x53]),
-                        keys("Print", "Ctrl+P", &[CTRL, 0x50]),
-                        Entry::Line,
-                        item("Close Window", Act::Close(vec![w.hwnd])),
-                    ]);
-                }
-                v
-            }
-            // Ctrl+Insert, not Ctrl+C: in a terminal Ctrl+C would stop the running program.
-            3 => vec![
-                keys("Undo", "Ctrl+Z", &[CTRL, 0x5A]),
-                keys("Redo", "Ctrl+Y", &[CTRL, 0x59]),
-                Entry::Line,
-                keys("Cut", "Ctrl+X", &[CTRL, 0x58]),
-                keys("Copy", "Ctrl+C", &[CTRL, INSERT]),
-                keys("Paste", "Ctrl+V", &[SHIFT, INSERT]),
-                keys("Select All", "Ctrl+A", &[CTRL, 0x41]),
-                Entry::Line,
-                keys("Find", "Ctrl+F", &[CTRL, 0x46]),
-                keys("Emoji & Symbols", "Win+.", &[WIN, 0xBE]),
-            ],
-            4 => vec![
-                keys("Actual Size", "Ctrl+0", &[CTRL, 0x30]),
-                keys("Zoom In", "Ctrl++", &[CTRL, 0xBB]),
-                keys("Zoom Out", "Ctrl+-", &[CTRL, 0xBD]),
-                Entry::Line,
-                keys("Enter Full Screen", "F11", &[0x7A]),
-            ],
-            _ => {
-                let Some(w) = app else {
-                    return vec![keys("Show All Windows", "Win+Tab", &[WIN, 0x09])];
-                };
-                let mut v = vec![
-                    item("Minimize", Act::Minimize(vec![w.hwnd])),
-                    item(
-                        if win::is_maximized(w.hwnd) || crate::fill::filled(w.hwnd) {
-                            "Restore"
-                        } else {
-                            "Zoom"
-                        },
-                        Act::Zoom(w.hwnd),
-                    ),
-                    Entry::Line,
-                    keys("Move to Left Half", "Win+←", &[WIN, 0x25]),
-                    keys("Move to Right Half", "Win+→", &[WIN, 0x27]),
-                    Entry::Line,
-                    keys("Show All Windows", "Win+Tab", &[WIN, 0x09]),
-                    Entry::Line,
-                ];
-                v.extend(mine.iter().map(|x| Entry::Item {
-                    label: x.title.clone(),
-                    hint: "".into(),
-                    act: Some(Act::Activate(x.hwnd)),
-                    check: x.hwnd == w.hwnd,
-                }));
-                v
-            }
+            REST => sh.cfg.own.from(self.fits),
+            n => sh.cfg.own.menu(n - OWN),
         }
     }
 
@@ -1132,6 +983,54 @@ impl Bar {
         });
     }
 
+    /// The user's own menus, from `x` to `end` at most, on the monitor chosen for them. Those there is no room for are together in one more.
+    fn lay_own(&mut self, sh: &Shared, mut x: f32, end: f32) {
+        self.fits = 0;
+        let here = match crate::screens::for_menus(&sh.cfg, &sh.snap.displays) {
+            Some(d) => !self.main() && d.rect == sh.snap.screen,
+            None => self.main(),
+        };
+        if !here {
+            return;
+        }
+        let names = sh.cfg.own.names();
+        let (z, h) = (zoom(sh), sh.cfg.bar.height);
+        let font = gpu::font(13.5 * z);
+        let ctx = self.ctx.clone();
+        let words = |t: &str| ctx.fonts_mut(|f| f.layout_no_wrap(t.into(), font.clone(), Color32::WHITE).size().x);
+        let names: Vec<(String, f32)> = names
+            .into_iter()
+            .map(|n| {
+                let n = cut(&n, 220.0 * z, words);
+                let wide = words(&n) + 20.0;
+                (n, wide)
+            })
+            .collect();
+        const MORE: &str = "\u{BB}";
+        let more = words(MORE) + 20.0;
+        let all: f32 = names.iter().map(|n| n.1).sum();
+        let last = if x + all <= end { end } else { end - more };
+        let mut cells = vec![];
+        for (i, (name, wide)) in names.iter().enumerate() {
+            if x + wide > last {
+                if x + more <= end {
+                    cells.push((MORE.to_string(), x, more, REST));
+                }
+                break;
+            }
+            cells.push((name.clone(), x, *wide, OWN + i));
+            x += wide;
+            self.fits = i + 1;
+        }
+        self.cells.extend(cells.into_iter().map(|(text, x, wide, i)| Cell {
+            rect: egui::Rect::from_min_size(pos2(x, 0.0), vec2(wide, h)),
+            text,
+            font: font.clone(),
+            what: What::Menu(i),
+            out: 1.0,
+        }));
+    }
+
     fn lay(&mut self, sh: &Shared, clock: &str, player: bool) {
         let (w, h) = (self.rect.2 as f32 / self.scale, sh.cfg.bar.height);
         let z = zoom(sh);
@@ -1143,17 +1042,12 @@ impl Bar {
                 What::Menu(1),
             ));
         }
-        if self.named && sh.cfg.bar.menus {
-            for (i, t) in self.names.iter().enumerate() {
-                left.push((t.clone(), gpu::font(13.5 * z), What::Menu(i + 2)));
-            }
-        }
         let (b, s) = (&sh.cfg.bar, &sh.snap.status);
         let mut right = vec![(clock.to_string(), gpu::font(13.5 * z), What::Clock)];
         if sh.cfg.control.enabled {
             right.push(("Control Center".into(), gpu::icons(15.0 * z), What::Control));
         }
-        let muted = self.muted(sh);
+        let (muted, volume) = (self.muted(sh), self.volume(sh));
         let mut icon = |t: &str, what: What| right.push((t.into(), gpu::icons(15.0 * z), what));
         let quick = || What::Keys(&[WIN, 0x41]);
         if b.search {
@@ -1182,9 +1076,9 @@ impl Bar {
             icon(if m { "\u{F781}" } else { "\u{E720}" }, What::Mic);
         }
         if b.volume
-            && let Some((v, mute)) = s.volume
+            && let Some((v, mute)) = volume
         {
-            icon(speaker(v, mute), quick());
+            icon(speaker(v, mute), What::Volume);
         }
         if b.battery
             && let Some((pct, ac)) = s.battery
@@ -1228,6 +1122,7 @@ impl Bar {
             });
             x += cw;
         }
+        self.lay_own(sh, x, w * 0.62);
         let mut x = w - 8.0;
         for (text, font, what) in right {
             let cw = if what == What::Control {
@@ -1404,7 +1299,8 @@ impl Bar {
             self.wallpaper(gpu, sh);
         }
         let (gone, (x, y, w, h)) = (self.hidden >= 1.0, self.rect);
-        let covered = (sh.cfg.bar.hide != Hide::Never || sh.pinned) && sh.snap.covers((x, y, x + w, y + h));
+        let covered =
+            (sh.cfg.bar.hide != Hide::Never || sh.pinned || sh.snap.fullscreen) && sh.snap.covers((x, y, x + w, y + h));
         let on = c.0 >= x && c.0 < x + w;
         // Once it is on its way out it stays as long as the pointer is on it. Bringing it out takes
         // a moment at the very top, or it would get in the way of the buttons of a window there.
@@ -1445,13 +1341,20 @@ impl Bar {
         let sliding = self.hidden != to;
         let skin = Skin::bar(&sh.cfg, sh.dark());
         let needs = lit || skin.sees();
-        let waits = self.waits.hold(gone && !hide && sh.snap.fullscreen && needs);
+        // The app may have the monitor in front, or behind the window that was just switched to.
+        let whole = sh.snap.fullscreen || behind.is_some();
+        let out = gone && !hide && whole && needs;
+        if out && self.waits.begins() {
+            // From the last time it was out, and long over.
+            self.top = Default::default();
+        }
+        let waits = self.waits.hold(out);
         self.hidden = if waits {
             1.0
         } else if sh.cfg.reduce_motion || (to - self.hidden).abs() < 0.002 {
             to
         } else {
-            self.hidden + (to - self.hidden) * (1.0 - (-dt * crate::dock::SLIDE * sh.cfg.bar.hide_speed).exp())
+            self.hidden + (to - self.hidden) * (1.0 - (-dt * crate::dock::slide(hide, sh)).exp())
         };
         let want = if self.hidden >= 1.0 && !waits {
             worker::Live::Off
@@ -1475,7 +1378,8 @@ impl Bar {
         let dimming = self.glare != old;
         // Coming out over a window: the screen still shows exactly what will be behind it.
         if gone
-            && !sh.snap.fullscreen
+            && self.hidden < 1.0
+            && (!whole || self.waits.late())
             && matches!(want, worker::Live::Windows(..))
             && let Some(px) = win::grab(x, y, w, h)
         {
@@ -1521,12 +1425,15 @@ impl Bar {
                 self.dirty = true;
             }
         }
-        // Windows is asked every two seconds; an answer from before the click must not flip it back.
-        if self.mic.is_some_and(|(m, t)| {
-            t.elapsed().as_millis() > 300 && sh.snap.status.mic == Some(m) || t.elapsed().as_millis() > 4500
-        }) {
-            self.mic = None;
-            self.dirty = true;
+        // Windows is asked twice a second; an answer from before the click must not flip it back.
+        let told = |c: Option<(bool, Instant)>, now: Option<bool>| {
+            c.is_some_and(|(m, t)| t.elapsed().as_millis() > 300 && now == Some(m) || t.elapsed().as_millis() > 4500)
+        };
+        if told(self.mic, sh.snap.status.mic) {
+            (self.mic, self.dirty) = (None, true);
+        }
+        if told(self.loud, sh.snap.status.volume.map(|v| v.1)) {
+            (self.loud, self.dirty) = (None, true);
         }
         // Light text that was chosen has to be readable on a bright wallpaper.
         let shade =
@@ -1556,13 +1463,13 @@ impl Bar {
         if dark_over
             && behind.is_none()
             && gone
-            && !sh.snap.fullscreen
+            && (!sh.snap.fullscreen || self.waits.late())
             && self.hidden < 1.0
             && let Some(px) = win::grab(strip.0, strip.1, strip.2, strip.3)
         {
             self.measure(&px[..((w * h * 4) as usize).min(px.len())]);
             self.glare = self.glare_to;
-            self.top = (px, strip, true, true);
+            self.top = (Arc::new(px), strip, true, true);
         }
         if shade > 0.0
             && !dark_over
@@ -1571,14 +1478,28 @@ impl Bar {
         {
             let (x, y) = (strip.0 - sh.snap.screen.0, strip.1 - sh.snap.screen.1);
             let px = worker::crop(img, x, y, strip.2.max(1) as u32, strip.3.max(1) as u32);
-            self.top = (px, strip, false, true);
+            self.top = (Arc::new(px), strip, false, true);
         }
+        // It comes and goes softly, not from one picture to the next.
+        let there = shade > 0.0 && self.top.1 == strip && !self.top.0.is_empty();
+        let veil = self.veil;
+        self.veil = if !there {
+            0.0
+        } else if sh.cfg.reduce_motion {
+            1.0
+        } else {
+            (self.veil + dt * sh.cfg.speed / VEIL).min(1.0)
+        };
+        let veiling = self.veil != veil;
+        let soft = self.veil * self.veil * (3.0 - 2.0 * self.veil);
+        // On a dark top the text needs no shadow. That goes as the top comes, or the text would seem to jump.
+        let under = 1.0 - (shade * soft / 0.1).min(1.0);
         let faded = self.fade.show(
             gpu,
             strip,
             self.scale,
             sh.cfg.bar.height,
-            shade,
+            shade * soft,
             slid,
             (self.top.1 == strip).then_some(self.top.0.as_slice()),
             self.top.3,
@@ -1600,11 +1521,12 @@ impl Bar {
                 (self.spread + (to - self.spread).signum() * dt / 0.32).clamp(0.0, 1.0)
             };
         }
-        let moving = gpu::flow(&mut self.scene, dt) || sliding || spreading || dimming;
+        let moving = gpu::flow(&mut self.scene, dt) || sliding || spreading || dimming || veiling;
         if !(self.dirty || moving || now != self.last) {
             return !faded;
         }
-        let up = vec2(0.0, -slid);
+        // By whole pixels: text and symbols are put on those one by one, and would settle one after the other.
+        let up = vec2(0.0, -(slid * self.scale).round() / self.scale);
         if let Some(g) = self.glass {
             self.scene
                 .place(g, Self::slab(self.rect.2 as f32 / self.scale, sh.cfg.bar.height + up.y));
@@ -1613,7 +1535,7 @@ impl Bar {
         // Without glass the text would be lost over a window, so it gets something to stand on.
         let clear = sh.cfg.bar.surface == Surface::Clear;
         // Over a full-screen app it is only a guest, and as clear as ever.
-        let solid = covered && clear && !lit && !(sh.pinned && sh.snap.fullscreen);
+        let solid = covered && clear && !lit && !sh.snap.fullscreen;
         let dark_text = match (sh.cfg.bar.text, skin.kind) {
             (TextColor::Light, _) => false,
             (TextColor::Dark, _) => true,
@@ -1747,8 +1669,8 @@ impl Bar {
                             let at = pos2(right - (BATTERY + BATTERY_GAP) * z, m.y + down);
                             p.text(at, Align2::RIGHT_CENTER, &c.text, c.font.clone(), color);
                         };
-                        if !dark_text && clear && !solid && shade == 0.0 {
-                            write(0.8, Color32::from_black_alpha(90));
+                        if !dark_text && clear && !solid && under > 0.0 {
+                            write(0.8, Color32::from_black_alpha((90.0 * under) as u8));
                         }
                         write(0.0, ink);
                     }
@@ -1759,8 +1681,7 @@ impl Bar {
                     // Paused, it steps back a little, at once; any fainter it is lost on a bright wallpaper.
                     let on = match sh.song.as_ref().is_some_and(|s| s.playing) {
                         true => 1.0,
-                        false if shade > 0.0 => 0.94,
-                        false => 0.85,
+                        false => 0.94 - 0.09 * under,
                     };
                     let room = rect.width() - APART * z;
                     let write = |down: f32, color: Color32| {
@@ -1773,8 +1694,8 @@ impl Bar {
                             color,
                         );
                     };
-                    if !dark_text && clear && !solid && shade == 0.0 {
-                        write(0.8, Color32::from_black_alpha(90));
+                    if !dark_text && clear && !solid && under > 0.0 {
+                        write(0.8, Color32::from_black_alpha((90.0 * under) as u8));
                     }
                     write(0.0, ink.gamma_multiply(on));
                 } else if c.what == What::Control {
@@ -1797,8 +1718,8 @@ impl Bar {
                             p.text(at, Align2::CENTER_CENTER, &c.text, c.font.clone(), color);
                         }
                     };
-                    if !dark_text && clear && !solid && shade == 0.0 {
-                        write(m + vec2(0.0, 0.8), Color32::from_black_alpha(90));
+                    if !dark_text && clear && !solid && under > 0.0 {
+                        write(m + vec2(0.0, 0.8), Color32::from_black_alpha((90.0 * under) as u8));
                     }
                     write(m, ink);
                 }
@@ -1850,12 +1771,22 @@ impl Bar {
     /// What is on it, and the middle of each on the screen.
     pub fn titles(&self) -> Vec<String> {
         if self.named {
-            std::iter::once(self.front.as_ref().map_or("Desktop".into(), |f| f.name.clone()))
-                .chain(self.names.iter().cloned())
-                .collect()
+            vec![self.front.as_ref().map_or("Desktop".into(), |f| f.name.clone())]
         } else {
             vec![]
         }
+    }
+    /// The user's own menus in it, and where they are.
+    pub fn menus_there(&self) -> Vec<(String, i32, i32)> {
+        let own = |c: &&Cell| matches!(c.what, What::Menu(OWN..));
+        self.cells
+            .iter()
+            .filter(own)
+            .map(|c| {
+                let m = c.rect.center() * self.scale;
+                (c.text.clone(), self.rect.0 + m.x as i32, self.rect.1 + m.y as i32)
+            })
+            .collect()
     }
     pub fn things(&self) -> Vec<(String, i32, i32)> {
         self.cells
@@ -1870,6 +1801,7 @@ impl Bar {
                     What::Control => "control",
                     What::Wifi => "wifi",
                     What::Mic => "mic",
+                    What::Volume => "volume",
                     What::Tray(_) => "tray",
                     What::Dots => "dots",
                     What::Search => "search",

@@ -2,7 +2,8 @@
 //! mac larp: a macOS-style menu bar, dock and search for Windows.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod accent;
-mod appmenu;
+mod admin;
+mod asks;
 mod banners;
 mod bar;
 mod beat;
@@ -19,7 +20,7 @@ mod fill;
 mod float;
 mod glyph;
 mod gpu;
-mod handles;
+mod guard;
 mod icons;
 mod index;
 mod keys;
@@ -31,23 +32,22 @@ mod mac;
 mod menu;
 mod nearby;
 mod notes;
-mod office;
+mod own;
 mod peek;
 mod popups;
+mod power;
 mod screens;
 mod search;
 mod settings;
-mod shipped;
-mod sight;
 mod skin;
 mod stage;
 mod start;
+mod sure;
 mod switch;
 mod system;
 mod tile;
 mod toast;
 mod tray;
-mod uimenu;
 mod update;
 mod win;
 mod worker;
@@ -75,7 +75,8 @@ struct Ui {
     dock: Dock,
     bar: bar::Bar,
     popup: Popup,
-    side: Popup,
+    /// The menus beside it, each beside the one before; made when they are first needed.
+    sides: Vec<Popup>,
     control: control::Panel,
     search: search::Search,
     peek: peek::Peek,
@@ -83,11 +84,67 @@ struct Ui {
     notes: notes::Center,
     popups: popups::Popups,
     level: level::Popup,
+    sure: sure::Sure,
     tile: tile::Preview,
     settings: Option<settings::Settings>,
     extras: Vec<screens::Extra>,
 }
 impl Ui {
+    /// The open menu and all that are open beside it: which ones that are goes by where the pointer is.
+    fn menus(&mut self, el: &ActiveEventLoop, sh: &Shared, dt: f32, c: (i32, i32)) -> bool {
+        let Self { gpu, popup, sides, .. } = self;
+        // Of two that lie over each other it is on the one further in.
+        let on = match sides.iter().rposition(|s| s.owner.is_some() && s.inside(c)) {
+            Some(i) => Some(i + 1),
+            None => (popup.owner.is_some() && popup.inside(c)).then_some(0),
+        };
+        let mut busy = popup.tick(gpu, sh, dt, c, on.is_some_and(|i| i > 0));
+        for (i, s) in sides.iter_mut().enumerate() {
+            busy |= s.tick(gpu, sh, dt, c, on != Some(i + 1));
+        }
+        for i in 0.. {
+            let above = if i == 0 { &mut *popup } else { &mut sides[i - 1] };
+            let what = above.owner.is_some().then(|| above.beside());
+            match what {
+                Some(Some(Some((row, at, entries)))) => {
+                    above.set_mark(Some(row));
+                    if sides.len() == i {
+                        let (w, h) = chrome(el, "mac larp Submenu", false);
+                        sides.push(Popup::new(gpu, w, h));
+                    }
+                    sides[i].open(gpu, sh, Owner::Side(i), at, entries);
+                    sides[i + 1..].iter_mut().for_each(Popup::close);
+                    return true;
+                }
+                Some(None) if above.mark().is_some() => {}
+                _ => {
+                    above.set_mark(None);
+                    sides[i..].iter_mut().for_each(Popup::close);
+                    return busy;
+                }
+            }
+        }
+        busy
+    }
+    /// Panels that have been closed for this long give back the memory for their pictures.
+    fn rest(&mut self, after: Duration) {
+        for p in std::iter::once(&mut self.popup).chain(&mut self.sides) {
+            p.rest(&self.gpu, after);
+        }
+        self.control.rest(&self.gpu, after);
+        self.search.rest(&self.gpu, after);
+        for f in [
+            &mut self.peek.float,
+            &mut self.switch.float,
+            &mut self.notes.float,
+            &mut self.popups.float,
+            &mut self.level.float,
+            &mut self.tile.float,
+            &mut self.sure.float,
+        ] {
+            f.rest(&self.gpu, after);
+        }
+    }
     /// Keeps the menu bar and the dock above a full-screen app that wants to be on top as well.
     fn stay_above(&self) {
         for h in [self.bar.hwnd, self.dock.hwnd]
@@ -151,12 +208,22 @@ fn chrome(el: &ActiveEventLoop, title: &str, drop: bool) -> (Arc<Window>, isize)
         .with_no_redirection_bitmap(true)
         .with_skip_taskbar(true)
         .with_undecorated_shadow(false)
-        .with_drag_and_drop(drop)
+        .with_drag_and_drop(drop && !win::is_admin())
         .with_corner_preference(CornerPreference::DoNotRound);
     let w = Arc::new(el.create_window(a).expect("window"));
     let h = handle(&w);
     win::set_chrome(h, false);
     (w, h)
+}
+
+/// Files dropped onto a dock also arrive while we have administrator rights.
+fn drops(h: isize, proxy: &winit::event_loop::EventLoopProxy<Event>) {
+    if win::is_admin() {
+        let proxy = proxy.clone();
+        win::take_drops(h, move |p| {
+            let _ = proxy.send_event(Event::Dropped(p));
+        });
+    }
 }
 
 impl Main {
@@ -185,7 +252,6 @@ impl Main {
     fn close_all(&mut self) {
         let Some(u) = &mut self.ui else { return };
         u.popup.close();
-        u.side.close();
         u.control.close(&self.shared);
         u.notes.close();
         u.peek.close();
@@ -237,6 +303,7 @@ impl Main {
                 d.name, d.rect, d.hz
             ));
             let (w, h) = chrome(el, "mac larp Dock", true);
+            drops(h, sh.worker.proxy());
             let dock = Dock::new(&u.gpu, w, h, n);
             let (w, h) = chrome(el, "mac larp Menu Bar", false);
             let (fw, fh) = chrome(el, "mac larp Fade", false);
@@ -267,7 +334,6 @@ impl Main {
     }
 
     fn act(&mut self, el: &ActiveEventLoop, act: Act) {
-        use windows::Win32::UI::WindowsAndMessaging::{SW_MAXIMIZE, SW_RESTORE};
         config::detail(|| match &act {
             // What is copied is nobody's business.
             Act::Copy(_) => "does: Copy".into(),
@@ -290,15 +356,8 @@ impl Main {
             }
             Act::Close(v) => v.into_iter().for_each(win::close),
             Act::Exit(v) => win::quit(&v),
-            Act::Office(h, k, id, hint) => office::run(h, k, id, hint),
             Act::Force(v) => win::force_quit(&v),
             Act::Minimize(v) => v.into_iter().for_each(stage::lower),
-            Act::Zoom(h) if fill::toggle(h) => {}
-            Act::Zoom(h) => win::show(h, if win::is_maximized(h) { SW_RESTORE } else { SW_MAXIMIZE }),
-            Act::Command(h, m, w, l) => win::command(h, m, w, l),
-            Act::Pick(h, name) => uimenu::choose_control(h, name),
-            Act::Choose(h, path) => uimenu::choose(h, path),
-            Act::Read(h, path) => uimenu::choose_read(h, path),
             Act::Keys(k) => win::send_keys(&k),
             Act::Pin(id, name) => {
                 let p = self.shared.cfg.pins.get_or_insert_default();
@@ -313,6 +372,11 @@ impl Main {
             }
             Act::EmptyTrash => win::empty_trash(),
             Act::Settings => self.show_settings(el),
+            Act::Search => self.show_search(),
+            Act::Center(control) => {
+                let e = if control { Event::Control(None) } else { Event::Center };
+                let _ = self.shared.worker.proxy().send_event(e);
+            }
             Act::Controls => {
                 self.show_settings(el);
                 if let Some(s) = self.ui.as_mut().and_then(|u| u.settings.as_mut()) {
@@ -321,8 +385,16 @@ impl Main {
             }
             Act::Lock => win::lock(),
             Act::Sleep => win::sleep(),
-            Act::Shutdown => win::shutdown_dialog(),
-            Act::Restart => win::restart(),
+            Act::Shutdown | Act::Restart => {
+                let what = if act == Act::Restart {
+                    sure::What::Restart
+                } else {
+                    sure::What::Shutdown
+                };
+                if let Some(u) = &mut self.ui {
+                    u.sure.ask(&u.gpu, &self.shared, what);
+                }
+            }
             Act::Quit if win::AWAY != 0 => println!("would quit"),
             Act::Quit => {
                 config::log("quit from the menu");
@@ -331,16 +403,22 @@ impl Main {
         }
     }
 
-    /// An entry of an open menu. Shortcuts go to the app whose bar it was.
+    /// An entry of an open menu. Shortcuts go to the app used last, on whichever monitor it is.
     fn chosen(&mut self, el: &ActiveEventLoop, act: Act) {
         if matches!(act, Act::Keys(_))
-            && let Some(u) = &self.ui
-            && matches!(
-                u.popup.owner.as_ref().or(u.popup.closed.as_ref().map(|c| &c.0)),
-                Some(Owner::Bar(1..))
-            )
+            && let Some(u) = &mut self.ui
+            && let Some(Owner::Bar(1..)) = u.popup.owner.as_ref().or(u.popup.closed.as_ref().map(|c| &c.0))
         {
-            win::bring_front(u.bar.app());
+            let app = u.bar.latest(&self.shared);
+            // Windows keeps keys from a program with more rights than ours, without a word.
+            if app != 0
+                && win::above_us(app)
+                && let Some(w) = self.shared.snap.windows.iter().find(|w| w.hwnd == app).cloned()
+            {
+                let note = admin::note_keys(&w.app, &w.name);
+                return u.popups.add(&u.gpu, &self.shared, vec![note]);
+            }
+            win::bring_front(app);
         }
         self.act(el, act);
     }
@@ -391,11 +469,20 @@ impl Main {
         self.leave_full(h);
         stage::raise(h);
     }
+    /// The bar and the dock slide away from over the full-screen app.
+    fn unpin(&mut self) {
+        (self.shared.pinned, self.shared.leaves) = (false, Some(Instant::now()));
+        self.place_all();
+    }
     fn leave_full(&mut self, h: isize) {
-        // The bar and the dock were only out over that app; they aren't there any more when one comes back to it.
-        if search::leave_for(h) && std::mem::take(&mut self.shared.pinned) {
-            self.shared.leaves = Some(Instant::now());
-            self.place_all();
+        // The bar and the dock were only out over that app; they aren't there any more when one comes back to it. On
+        // the way to a window that has them as well they stay, or they would go and come back at once.
+        if search::leave_for(h) && self.shared.pinned {
+            if win::fullscreen(h) {
+                self.unpin();
+            } else {
+                self.shared.parting = Some(Instant::now());
+            }
         }
         // Its icon may have moved since the last look.
         self.places();
@@ -523,7 +610,7 @@ impl Main {
         }
         let Some(u) = &mut self.ui else { return };
         accent::update(new);
-        skin::set_feel(new.feel);
+        skin::set_feel(new.feel, new.speed);
         worker::set_darken(new.glass.darken);
         config::set_detail(new.detail);
         let art = new.dock.art() != old.dock.art();
@@ -549,7 +636,7 @@ impl Main {
                 c.bar.clone(),
                 c.glass.darken,
                 c.hide_taskbar,
-                c.text.labels,
+                c.text.labels(),
             )
         };
         let moved = place(&self.shared.cfg) != place(old);
@@ -654,21 +741,16 @@ impl Main {
     }
 
     fn quit(&mut self) {
+        // First of all: a window that loses its picture while it can be seen flashes white.
+        win::hide_ours();
         if self.unsaved.take().is_some() {
             self.shared.cfg.save();
         }
         stage::quit();
-        win::hide_start(false);
-        win::give_search_back();
-        win::give_switcher_back();
-        win::give_quick_back();
-        win::hide_center(false);
-        win::give_snap_back();
-        win::give_shadow_back();
-        win::hide_notices(false);
-        system::end_quiet();
+        guard::stop();
+        give_windows_back();
+        give_settings_back(Some(std::process::id()));
         system::undim();
-        banners::on(Some(std::process::id()));
         self.sides.close();
         if let Some(u) = &mut self.ui {
             u.dock.close();
@@ -699,10 +781,12 @@ fn set_taskbar(hide: bool, was: Option<bool>) -> Option<bool> {
         return hide.then_some(false);
     }
     if !hide {
+        guard::let_go(guard::TASKBAR);
         win::restore_taskbar(was.unwrap_or(false));
         return None;
     }
-    let auto = win::taskbar_autohide();
+    let auto = win::users_autohide();
+    win::note_autohide(auto);
     helper(if auto { "1" } else { "0" });
     win::hide_taskbar(true);
     Some(auto)
@@ -715,14 +799,14 @@ impl ApplicationHandler<Event> for Main {
         }
         let gpu = gpu::Gpu::new();
         let (w, h) = chrome(el, "mac larp", true);
+        drops(h, self.shared.worker.proxy());
+        win::at_sign_out(h, give_all_back);
         let dock = Dock::new(&gpu, w, h, 0);
         let (w, h) = chrome(el, "mac larp Menu Bar", false);
         let (fw, fh) = chrome(el, "mac larp Fade", false);
         let bar = bar::Bar::new(&gpu, w, h, 0, fade::Fade::new(&gpu, fw, fh));
         let (w, h) = chrome(el, "mac larp Menu", false);
         let popup = Popup::new(&gpu, w, h);
-        let (w, h) = chrome(el, "mac larp Submenu", false);
-        let side = Popup::new(&gpu, w, h);
         let (w, h) = chrome(el, "mac larp Control Center", false);
         let control = control::Panel::new(&gpu, w, h);
         let (w, h) = chrome(el, "mac larp Search", false);
@@ -738,17 +822,18 @@ impl ApplicationHandler<Event> for Main {
         let popups = popups::Popups::new(&gpu, w, h, notes.tx.clone());
         let (w, h) = chrome(el, "mac larp Volume", false);
         let level = level::Popup::new(&gpu, w, h);
+        let (w, h) = chrome(el, "mac larp Question", false);
+        let sure = sure::Sure::new(&gpu, w, h);
         let (w, h) = chrome(el, "mac larp Tile", false);
         let tile = tile::Preview::new(&gpu, w, h);
         tile::tell(self.shared.worker.proxy());
         stage::start();
-        uimenu::start(self.shared.worker.proxy().clone());
         self.ui = Some(Ui {
             gpu,
             dock,
             bar,
             popup,
-            side,
+            sides: vec![],
             control,
             search,
             peek,
@@ -756,6 +841,7 @@ impl ApplicationHandler<Event> for Main {
             notes,
             popups,
             level,
+            sure,
             tile,
             settings: None,
             extras: vec![],
@@ -780,7 +866,6 @@ impl ApplicationHandler<Event> for Main {
             Event::Wallpaper(..) => "wallpaper",
             Event::Live(..) => "picture",
             Event::Controls(_) => "controls",
-            Event::Menus(..) | Event::Grabbed(..) => "menus",
             Event::Tray(_) => "tray",
             Event::Popup(_) | Event::Notes(_) => "notes",
             _ => "other",
@@ -794,9 +879,21 @@ impl ApplicationHandler<Event> for Main {
                 }
                 // One has gone from the full-screen app to another: they were only out over that one.
                 let front = win::foreground();
-                if sh.pinned && sh.snap.fullscreen && !s.fullscreen && front != 0 && !win::is_ours(front) {
+                if sh.pinned
+                    && sh.snap.fullscreen
+                    && !s.fullscreen
+                    && front != 0
+                    && !win::is_ours(front)
+                    // What was seen a moment ago may be from before that app was back.
+                    && !win::fullscreen(front)
+                {
                     search::leave_for(front);
                     (sh.pinned, sh.leaves) = (false, Some(Instant::now()));
+                }
+                // From the desktop to an app that has the whole screen they slide away, as they do with the Windows key.
+                let filled = s.fullscreen && !sh.snap.fullscreen || s.full.iter().any(|m| !sh.snap.full.contains(m));
+                if filled && !sh.pinned && sh.leaves.is_none() {
+                    sh.leaves = Some(Instant::now());
                 }
                 let dark = s.dark != sh.snap.dark;
                 if u.search.open && s.windows != sh.snap.windows {
@@ -811,6 +908,12 @@ impl ApplicationHandler<Event> for Main {
                 let front = sh.snap.windows.iter().find(|w| w.hwnd == sh.snap.foreground);
                 if let Some(w) = front.filter(|w| w.app != self.front) {
                     self.front = w.app.clone();
+                    // Not while it would go unseen; then it is said another time.
+                    let quiet = || sh.quiet || sh.snap.fullscreen || system::focus() == Some(true);
+                    if win::AWAY == 0 && admin::untold(&sh.cfg, &w.app, w.hwnd) && !quiet() {
+                        sh.cfg.told.push(w.app.clone());
+                        u.popups.add(&u.gpu, sh, vec![admin::note(&w.app, &w.name)]);
+                    }
                     let _ = sh.system.send(system::Cmd::Front(w.app.clone()));
                 }
                 if !sh.snap.displays.is_empty() {
@@ -829,8 +932,6 @@ impl ApplicationHandler<Event> for Main {
                     }
                     u.bar.arrange(&u.gpu, sh);
                     u.dock.arrange(&u.gpu, sh);
-                    u.dock.wallpaper(&u.gpu, sh);
-                    u.bar.wallpaper(&u.gpu, sh);
                 }
                 if dark {
                     u.dock.style(sh);
@@ -856,9 +957,8 @@ impl ApplicationHandler<Event> for Main {
                     });
                 }
                 // Its menus are of the app that was in front.
-                if app(u) != before && matches!(u.popup.owner, Some(Owner::Bar(1..))) {
+                if app(u) != before && u.popup.owner == Some(Owner::Bar(1)) {
                     u.popup.close();
-                    u.side.close();
                 }
                 u.dock.refresh_items(sh);
                 u.dock.mark();
@@ -883,12 +983,16 @@ impl ApplicationHandler<Event> for Main {
                     u.popups.icon(&id, icon.as_ref());
                 }
                 if art == sh.cfg.dock.art() {
-                    sh.icons.insert(id, icon);
-                    u.dock.mark();
+                    // Each has made its own of the one before.
+                    u.dock.new_icon(&id);
                     for e in &mut u.extras {
-                        e.dock.mark();
+                        e.dock.new_icon(&id);
                     }
-                    u.control.mark();
+                    u.control.new_icon(&id);
+                    if let Some(s) = &mut u.settings {
+                        s.new_icon(&id);
+                    }
+                    sh.icons.insert(id, icon);
                     if let Some(s) = &mut u.settings {
                         s.next = Instant::now();
                     }
@@ -909,19 +1013,24 @@ impl ApplicationHandler<Event> for Main {
                 self.walls.push((at, w));
             }
             Event::Live(who, px, r) => {
+                let fits = sh.worker.fits(who);
                 sh.worker.taken(who);
+                if !fits {
+                    return;
+                }
+                let now = px.as_ref().map(|p| &p[..]);
                 match who {
-                    worker::Glass::Dock(0) => u.dock.live(&u.gpu, sh, px.as_deref(), r),
-                    worker::Glass::Bar(0) => u.bar.live(&u.gpu, sh, px.as_deref(), r),
+                    worker::Glass::Dock(0) => u.dock.live(&u.gpu, sh, now, r),
+                    worker::Glass::Bar(0) => u.bar.live(&u.gpu, sh, now, r),
                     worker::Glass::Top(0) => u.bar.top(px, r),
                     worker::Glass::Dock(n) => {
                         if let Some(e) = u.extras.iter_mut().find(|e| e.n == n) {
-                            e.with(sh, |_, d, sh| d.live(&u.gpu, sh, px.as_deref(), r))
+                            e.with(sh, |_, d, sh| d.live(&u.gpu, sh, now, r))
                         }
                     }
                     worker::Glass::Bar(n) => {
                         if let Some(e) = u.extras.iter_mut().find(|e| e.n == n) {
-                            e.with(sh, |b, _, sh| b.live(&u.gpu, sh, px.as_deref(), r))
+                            e.with(sh, |b, _, sh| b.live(&u.gpu, sh, now, r))
                         }
                     }
                     worker::Glass::Top(n) => {
@@ -930,23 +1039,42 @@ impl ApplicationHandler<Event> for Main {
                         }
                     }
                     worker::Glass::Popup => {
-                        u.popup.live(&u.gpu, px.as_deref(), r);
-                        u.control.live(&u.gpu, px.as_deref(), r);
-                        u.search.live(&u.gpu, px.as_deref(), r);
-                        u.peek.float.live(&u.gpu, px.as_deref(), r);
-                        u.switch.float.live(&u.gpu, px.as_deref(), r);
-                        u.notes.float.live(&u.gpu, px.as_deref(), r);
+                        u.popup.live(&u.gpu, now, r);
+                        u.control.live(&u.gpu, now, r);
+                        u.search.live(&u.gpu, now, r);
+                        u.peek.float.live(&u.gpu, now, r);
+                        u.switch.float.live(&u.gpu, now, r);
+                        u.notes.float.live(&u.gpu, now, r);
                     }
-                    worker::Glass::Side => {
-                        u.side.live(&u.gpu, px.as_deref(), r);
-                        u.popup.live(&u.gpu, px.as_deref(), r);
+                    worker::Glass::Side(n) => {
+                        // Over the search the menu itself is the second one.
+                        u.popup.live(&u.gpu, now, r);
+                        if let Some(s) = u.sides.get_mut(n as usize) {
+                            s.live(&u.gpu, now, r);
+                        }
                     }
-                    worker::Glass::Notes => u.popups.float.live(&u.gpu, px.as_deref(), r),
-                    worker::Glass::Tile => u.tile.float.live(&u.gpu, px.as_deref(), r),
-                    worker::Glass::Level => u.level.float.live(&u.gpu, px.as_deref(), r),
+                    worker::Glass::Notes => u.popups.float.live(&u.gpu, now, r),
+                    worker::Glass::Tile => u.tile.float.live(&u.gpu, now, r),
+                    worker::Glass::Level => u.level.float.live(&u.gpu, now, r),
+                    worker::Glass::Sure => u.sure.float.live(&u.gpu, now, r),
                 }
             }
             Event::Logo(p) => sh.cfg.bar.logo = Some(p),
+            Event::Picked(what, path) => {
+                if let Some(s) = &mut u.settings {
+                    s.picked(sh, what, path);
+                }
+            }
+            Event::Recorded(keys) => {
+                if let Some(s) = &mut u.settings {
+                    s.recorded(sh, keys);
+                }
+            }
+            Event::Do(act) => self.act(el, act),
+            Event::Dropped(p) => {
+                let a = win::app_from_file(&p);
+                self.act(el, Act::Pin(a.id, a.name));
+            }
             Event::Controls(s) => {
                 let song = s.media.as_ref().map(|m| dock::Song {
                     text: m.line(&control::app_name(sh, &m.id)),
@@ -960,28 +1088,6 @@ impl ApplicationHandler<Event> for Main {
                     }
                 }
                 u.control.update(*s)
-            }
-            Event::Menus(h, v) => {
-                for e in &mut u.extras {
-                    e.bar.menus(h, v.clone());
-                }
-                u.bar.menus(h, v)
-            }
-            Event::Grabbed(h, k, g) => {
-                // Only one of the bars has asked.
-                let i = u.extras.iter().position(|e| e.bar.asks());
-                self.enter(i);
-                if let Some(u) = &mut self.ui
-                    && let Some((n, x, y)) = u.bar.got(h, k, g)
-                {
-                    let m = u.bar.menu(n, &self.shared);
-                    if !m.is_empty() {
-                        self.at = i;
-                        u.popup
-                            .open(&u.gpu, &self.shared, Owner::Bar(n), Anchor::Below(x, y), m);
-                    }
-                }
-                self.leave();
             }
             Event::Links(l) => u.control.links(l),
             Event::Tray(v) => {
@@ -1064,8 +1170,8 @@ impl ApplicationHandler<Event> for Main {
                     u.notes.toggle(&u.gpu, &self.shared);
                 }
             }
-            Event::Control(sound) => {
-                let open = u.control.open && (!sound || u.control.sound);
+            Event::Control(page) => {
+                let open = u.control.open && (page.is_none() || u.control.page == page);
                 self.close_all();
                 if let Some(u) = &mut self.ui
                     && !open
@@ -1073,8 +1179,8 @@ impl ApplicationHandler<Event> for Main {
                     u.search.close();
                     let (x, y) = u.bar.control_place();
                     u.control.toggle(&u.gpu, &mut self.shared, x, y, Show::Tiles);
-                    if sound {
-                        u.control.show_sound(&self.shared);
+                    if let Some(p) = page {
+                        u.control.show_page(&self.shared, p);
                     }
                 }
             }
@@ -1190,6 +1296,11 @@ impl Main {
                     self.act(el, a);
                 }
             }
+            WindowEvent::KeyboardInput { event, .. } if id == u.sure.float.window.id() => {
+                if let Some(w) = u.sure.key(&event) {
+                    win::power_off(w == sure::What::Restart);
+                }
+            }
             WindowEvent::MouseWheel { delta, .. } if id == u.notes.float.window.id() => {
                 u.notes.wheel(notes::lines(&delta))
             }
@@ -1213,6 +1324,15 @@ impl Main {
                         && let Some(a) = u.switch.click(c)
                     {
                         self.act(el, a);
+                    }
+                    return;
+                }
+                if id == u.sure.float.window.id() {
+                    if button == MouseButton::Left
+                        && !down
+                        && let Some(w) = u.sure.click(c)
+                    {
+                        win::power_off(w == sure::What::Restart);
                     }
                     return;
                 }
@@ -1334,6 +1454,7 @@ impl Main {
                                 | Press::Control(..)
                                 | Press::Networks(..)
                                 | Press::Player(..)
+                                | Press::Page(..)
                         )
                     ) {
                         win::close_shell();
@@ -1341,13 +1462,13 @@ impl Main {
                     match press {
                         Some(Press::Menu(i, x, y)) => {
                             u.control.close(&self.shared);
-                            // The menus are those of this monitor's app, though another one may have the keyboard.
+                            // The app's menu is that of this monitor's app, though another one may have the keyboard.
                             let app = u.bar.app();
-                            if i > 0 && app != 0 && !win::is_minimized(app) {
+                            if i == 1 && app != 0 && !win::is_minimized(app) {
                                 win::bring_front(app);
                             }
                             let o = Owner::Bar(i);
-                            if u.popup.owner.as_ref() == Some(&o) || u.bar.fetch(i, x, y) {
+                            if u.popup.owner.as_ref() == Some(&o) {
                                 u.popup.close();
                             } else if !u.popup.just_closed(&o) {
                                 let m = u.bar.menu(i, &self.shared);
@@ -1363,6 +1484,22 @@ impl Main {
                             u.popup.close();
                             if let Some(on) = u.bar.switch_mic(&self.shared) {
                                 let _ = self.shared.system.send(crate::system::Cmd::Mic(on));
+                            }
+                        }
+                        Some(Press::Volume) => {
+                            u.popup.close();
+                            if let Some(on) = u.bar.switch_volume(&self.shared) {
+                                let _ = self.shared.system.send(crate::system::Cmd::Mute(on));
+                            }
+                        }
+                        Some(Press::Page(p, x, y)) => {
+                            u.popup.close();
+                            let there = u.control.open && u.control.page == Some(p);
+                            if !u.control.open || there {
+                                u.control.toggle(&u.gpu, &mut self.shared, x, y, Show::Tiles);
+                            }
+                            if u.control.open {
+                                u.control.show_page(&self.shared, p);
                             }
                         }
                         Some(Press::Search) => self.show_search(),
@@ -1410,16 +1547,18 @@ impl Main {
                     && !down
                     && let Some(a) = u.popup.click(c)
                 {
-                    u.side.close();
                     // These change something without going anywhere.
                     if !matches!(a, Act::Pin(..) | Act::Unpin(_) | Act::Copy(_)) {
                         u.search.close();
                     }
                     self.chosen(el, a);
-                } else if id == u.side.window.id()
-                    && button == MouseButton::Left
+                } else if button == MouseButton::Left
                     && !down
-                    && let Some(a) = u.side.click(c)
+                    && let Some(a) = u
+                        .sides
+                        .iter_mut()
+                        .find(|s| s.window.id() == id)
+                        .and_then(|s| s.click(c))
                 {
                     u.popup.close();
                     self.chosen(el, a);
@@ -1457,6 +1596,16 @@ impl Main {
             self.place_all();
             self.search_key();
         }
+        // The app still has the whole screen: the window is on another monitor, or it never came.
+        if let Some(t) = self.shared.parting {
+            let over = !self.shared.pinned;
+            if over || t.elapsed() > Duration::from_millis(400) {
+                self.shared.parting = None;
+                if !over {
+                    self.unpin();
+                }
+            }
+        }
         let giving = search::giving_back();
         // A click on the full-screen app sends them back as well.
         let choosing = self.ui.as_ref().is_some_and(|u| u.switch.on);
@@ -1491,7 +1640,6 @@ impl Main {
         if let Some(Owner::Bar(open)) = u.popup.owner
             && let Some(Press::Menu(i, x, y)) = u.bar.press(c)
             && i != open
-            && !u.bar.fetch(i, x, y)
         {
             let m = u.bar.menu(i, &self.shared);
             u.popup
@@ -1504,36 +1652,9 @@ impl Main {
                 u.popup.close();
             }
         }
-        let beside = u.side.owner.is_some() && u.side.inside(c);
         let mut busy = {
             let _t = clock::timed("popup step");
-            u.popup.tick(&u.gpu, &self.shared, dt, c, beside)
-        };
-        if u.popup.owner.is_none() {
-            u.side.close();
-        } else {
-            match u.popup.beside() {
-                Some(Some((i, at, v))) => {
-                    u.side.open(&u.gpu, &self.shared, Owner::Side(i), at, v);
-                    u.popup.set_mark(Some(i));
-                }
-                Some(None) => u.side.close(),
-                None => {}
-            }
-            // Pressing an entry on the left closes the side, too; it comes back with the pointer.
-            if u.side.owner.is_none() {
-                u.popup.set_mark(None);
-            }
-        }
-        busy |= {
-            let _t = clock::timed("side step");
-            u.side.tick(
-                &u.gpu,
-                &self.shared,
-                dt,
-                c,
-                u.popup.owner.is_some() && u.popup.inside(c),
-            )
+            u.menus(el, &self.shared, dt, c)
         };
         busy |= {
             let _t = clock::timed("control step");
@@ -1561,7 +1682,7 @@ impl Main {
             self.shared.quiet = quiet;
             let _ = self.shared.system.send(system::Cmd::Quiet(quiet));
         }
-        busy |= self.shared.leaves.is_some() || giving;
+        busy |= self.shared.leaves.is_some() || self.shared.parting.is_some() || giving;
         let owner = u
             .popup
             .owner
@@ -1607,8 +1728,11 @@ impl Main {
         };
         busy |= {
             let _t = clock::timed("volume step");
-            u.level.tick(&u.gpu, &self.shared, dt) | u.tile.tick(&u.gpu, dt)
+            u.level.tick(&u.gpu, &self.shared, dt) | u.tile.tick(&u.gpu, dt) | u.sure.tick(&u.gpu, dt, c)
         };
+        if let Some(w) = u.sure.unanswered() {
+            win::power_off(w == sure::What::Restart);
+        }
         // What is open belongs to one of the bars or docks.
         let of = |i: Option<usize>| owner.clone().filter(|_| self.at == i);
         u.dock.peeking = u.peek.float.open && self.at.is_none();
@@ -1619,22 +1743,34 @@ impl Main {
             self.shared.cfg.search.enabled && self.shared.cfg.search.files,
         );
         let d = &self.shared.cfg.dock;
-        stage::set_style(d.shrink, d.shrink_speed);
+        stage::set_style(d.shrink, 1.25 * self.shared.cfg.speed);
         fill::set_glide(!self.shared.cfg.reduce_motion);
-        let docks = d.enabled && !self.shared.full()
+        let docks = d.enabled && !self.shared.cleared()
             || self.shared.cfg.monitors.dock
                 && u.extras
                     .iter()
                     .any(|e| !self.shared.snap.full.contains(&e.display.rect));
         keys::choosing(u.switch.choosing() && u.switch.float.open);
-        win::replace_search(self.shared.cfg.search.enabled);
+        // Before anything of it is given back.
+        let own = &self.shared.cfg;
+        let parts = [
+            (guard::TASKBAR, self.taskbar.is_some()),
+            (guard::START, own.start.enabled),
+            (guard::QUICK, own.replaces_quick()),
+            (guard::CENTER, own.notes.center),
+            (guard::SHADOW, !own.shadow),
+            (guard::SNAP, own.round && own.tiles),
+        ];
+        guard::keep(parts.iter().filter(|p| p.1).map(|p| p.0).sum());
+        // Windows' Start menu needs its own search.
+        win::replace_search(self.shared.cfg.search.enabled && self.shared.cfg.start.enabled);
         keys::set(
             self.shared.worker.proxy(),
             self.shared.cfg.start.enabled,
             // Over full-screen games and videos too.
             self.shared.cfg.switch.enabled,
             self.shared.cfg.notes.center,
-            self.shared.cfg.bar.enabled && self.shared.cfg.control.enabled,
+            self.shared.cfg.replaces_quick(),
             self.shared.cfg.level.enabled,
         );
         stage::set_on(d.minimize && docks && !self.shared.cfg.reduce_motion);
@@ -1690,23 +1826,27 @@ impl Main {
         });
         // Over the search the menu is the second one, too.
         let over = u.popup.owner == Some(Owner::Search);
-        let side = if over {
-            Some(u.popup.place())
-        } else {
-            u.side.owner.is_some().then(|| u.side.place())
-        };
+        let side = over.then(|| u.popup.place());
         let notes = u.popups.float.open.then(|| u.popups.float.place());
         let level = (u.level.float.open || u.level.float.fading()).then(|| u.level.float.place());
         let tile = u.tile.float.open.then(|| u.tile.float.place());
+        let sure = (u.sure.float.open || u.sure.float.fading()).then(|| u.sure.float.place());
         let (x, y, w, h) = u.search.place();
         let searching = (u.search.hwnd, (x, y, x + w, y + h));
-        for (glass, r) in [
+        let first = [(worker::Glass::Side(0), side)]
+            .into_iter()
+            .filter(|_| over || u.sides.is_empty());
+        let sides = u.sides.iter().zip(0..=u8::MAX).skip(usize::from(over)).map(|(s, n)| {
+            let there = s.owner.is_some() || s.fading();
+            (worker::Glass::Side(n), there.then(|| s.place()))
+        });
+        for (glass, r) in first.chain(sides).chain([
             (worker::Glass::Popup, open),
-            (worker::Glass::Side, side),
             (worker::Glass::Notes, notes),
             (worker::Glass::Level, level),
             (worker::Glass::Tile, tile),
-        ] {
+            (worker::Glass::Sure, sure),
+        ]) {
             self.shared.worker.watch(
                 glass,
                 r.map_or(worker::Live::Off, |r| {
@@ -1721,7 +1861,7 @@ impl Main {
                     let live = self
                         .shared
                         .behind(&skin::Skin::menus(&self.shared.cfg, self.shared.dark()), r);
-                    if over && glass == worker::Glass::Side {
+                    if over && glass == worker::Glass::Side(0) {
                         live.under(searching)
                     } else {
                         live
@@ -1734,7 +1874,7 @@ impl Main {
             self.checked = now;
             worker::set_darken(self.shared.cfg.glass.darken);
             config::set_detail(self.shared.cfg.detail);
-            if accent::update(&self.shared.cfg) | skin::set_feel(self.shared.cfg.feel) {
+            if accent::update(&self.shared.cfg) | skin::set_feel(self.shared.cfg.feel, self.shared.cfg.speed) {
                 u.control.mark();
                 u.notes.mark();
                 u.dock.mark();
@@ -1751,7 +1891,6 @@ impl Main {
                     .iter()
                     .filter(|d| d.main || u.extras.iter().any(|e| e.display.id == d.id))
                     .collect();
-                win::keep_shadow_off(!c.shadow);
                 if !ours.is_empty() {
                     self.sides.keep(
                         c.round,
@@ -1772,7 +1911,7 @@ impl Main {
             if self.shared.pinned {
                 u.stay_above();
             }
-            let shell = win::taskbar().map_or(0, |h| h.0 as isize);
+            let shell = guard::shell();
             // A new taskbar means Explorer was restarted: the space we had reserved is gone.
             if shell != 0
                 && std::mem::replace(&mut self.shell, shell) != shell
@@ -1794,20 +1933,7 @@ impl Main {
                     win::hide_taskbar(true);
                 }
             }
-            // Explorer brings its taskbar back whenever it feels like it.
-            if self.taskbar.is_some() && win::AWAY == 0 {
-                win::hide_taskbar(false);
-            }
-            if self.shared.cfg.start.enabled {
-                win::hide_start(true);
-            }
-            win::hide_search();
-            if self.shared.cfg.bar.enabled && self.shared.cfg.control.enabled {
-                win::hide_quick();
-            }
-            if self.shared.cfg.notes.center {
-                win::hide_center(true);
-            }
+            u.rest(Duration::from_secs(60));
         }
         self.clock.done(busy);
         let mut wake = if busy || owner.as_ref().is_some_and(|o| *o != Owner::Search) {
@@ -1825,6 +1951,10 @@ impl Main {
             }
             wake = wake.min(s.next);
         }
+        if admin::leaving() {
+            config::log("another copy takes over, with other rights");
+            return el.exit();
+        }
         if self.unsaved.is_some_and(|t| t.elapsed() > Duration::from_millis(600)) {
             self.unsaved = None;
             self.shared.cfg.save();
@@ -1839,10 +1969,8 @@ impl Main {
     }
 }
 
-/// The helper's whole life: waits for mac larp to end and tidies up after it.
-fn helper_run(pid: u32, what: Option<&str>) {
-    let from = Instant::now();
-    let code = win::wait_for(pid);
+/// The parts of Windows that ours take the place of. Anybody may call this, however mac larp ended.
+fn give_windows_back() {
     win::hide_start(false);
     win::give_search_back();
     win::give_switcher_back();
@@ -1850,15 +1978,36 @@ fn helper_run(pid: u32, what: Option<&str>) {
     win::hide_center(false);
     win::give_snap_back();
     win::give_shadow_back();
+    win::hide_notices(false);
+}
+/// What Windows keeps even when the PC is switched off; `by` only what that copy of us changed.
+fn give_settings_back(by: Option<u32>) {
+    banners::on(by);
+    system::end_quiet();
+}
+/// Everything at once, for the uninstaller and for signing out: nobody else may be left to do it.
+fn give_all_back() {
+    if win::AWAY == 0 {
+        guard::stop();
+        give_windows_back();
+        win::restore_taskbar(win::users_autohide());
+        give_settings_back(None);
+        system::undim();
+    }
+}
+
+/// The helper's whole life: waits for mac larp to end and tidies up after it.
+fn helper_run(pid: u32, what: Option<&str>) {
+    let from = Instant::now();
+    let code = win::wait_for(pid);
+    give_windows_back();
     if what != Some("-") {
         return win::restore_taskbar(what == Some("1"));
     }
     // Something that goes wrong right at the start would only go wrong again.
     let again =
         code.is_some_and(win::crashed) && from.elapsed() > Duration::from_secs(if win::AWAY == 0 { 60 } else { 5 });
-    banners::on(Some(pid));
-    win::hide_notices(false);
-    system::end_quiet();
+    give_settings_back(Some(pid));
     // A dimmed display stays dimmed: the new one knows what it was before.
     if !again {
         return system::undim();
@@ -1885,9 +2034,16 @@ fn main() {
         }
         return;
     }
+    if admin::takes_over(&args) {
+        return;
+    }
     let Some(instance) = win::single_instance() else {
         return;
     };
+    // Only when no other copy runs: it still needs what this gives back.
+    if args.get(1).map(String::as_str) == Some("--restore") {
+        return give_all_back();
+    }
     std::panic::set_hook(Box::new(|e| {
         config::log(&format!(
             "crashed in {}: {e}",
@@ -1905,6 +2061,10 @@ fn main() {
         }
         win::rename_login_item();
         login::from_the_list();
+        // What an earlier version read off the screen.
+        let _ = std::fs::remove_file(config::path().with_file_name("menus.json"));
+        std::thread::spawn(update::tidy);
+        win::hear_everybody();
     }
     let cfg = Config::load();
     let worker = Worker::start(el.create_proxy(), instance);
@@ -1926,6 +2086,7 @@ fn main() {
             song: None,
             pinned: false,
             leaves: None,
+            parting: None,
             quiet: false,
             bars: vec![],
         },

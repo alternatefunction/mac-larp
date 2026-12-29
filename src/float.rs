@@ -19,7 +19,7 @@ const NEXT: f32 = 0.045;
 /// How long everything takes to fade out, in seconds.
 const OUT: f32 = 0.13;
 pub fn out() -> f32 {
-    OUT / crate::skin::feel().leave
+    OUT / crate::skin::speed()
 }
 /// When a leaving pane is far enough away for others to take its place.
 const CLEAR: f32 = 0.26;
@@ -66,6 +66,8 @@ pub struct Float {
     pub fed: bool,
     /// Shows what is behind it unchanged, and only once there is a live picture of that.
     clear: bool,
+    /// How round the corners of glass are, points.
+    round: f32,
     /// Nothing fades or glides.
     quick: bool,
     surface: GlassSurface,
@@ -100,6 +102,7 @@ impl Float {
             pace: 1.0,
             fed: false,
             clear: false,
+            round: 18.0,
             quick: false,
             scene,
             panel: None,
@@ -116,6 +119,11 @@ impl Float {
     /// Makes it as clear as a window pane.
     pub fn cleared(mut self) -> Self {
         (self.clear, self.surface.exact) = (true, true);
+        self
+    }
+    /// Gives it other corners than most panes have.
+    pub fn rounded(mut self, round: f32) -> Self {
+        self.round = round;
         self
     }
     /// Shows a pane at `x`, `y` (px); the window has room for one of `most` points.
@@ -370,6 +378,12 @@ impl Float {
             self.scene.remove(l.glass);
         }
     }
+    /// Closed for this long, it needs no memory for pictures.
+    pub fn rest(&mut self, gpu: &Gpu, after: std::time::Duration) {
+        if !win::is_shown(self.hwnd) {
+            self.surface.rest(gpu, &self.ctx, self.scale, after);
+        }
+    }
     pub fn fading(&self) -> bool {
         self.fading.is_some()
     }
@@ -425,7 +439,7 @@ impl Float {
         match self.skin.kind {
             _ if self.clear => crate::tile::ROUND,
             Surface::Acrylic => 8.0,
-            _ => 18.0,
+            _ => self.round,
         }
     }
     /// Moves the glass on; true while it isn't at rest.

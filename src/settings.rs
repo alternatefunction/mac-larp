@@ -14,6 +14,8 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 use winit::window::Window;
 
+mod menus;
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Page {
     General,
@@ -22,6 +24,7 @@ enum Page {
     Dock,
     Apps,
     Bar,
+    Menus,
     Control,
     Notes,
     Search,
@@ -29,69 +32,63 @@ enum Page {
     Tiling,
     Monitors,
 }
-const PAGES: [(Page, &str, &str); 12] = [
+const PAGES: [(Page, &str, &str); 13] = [
     (Page::General, "General", "\u{E713}"),
+    (Page::Start, "Replace Windows", "\u{ECA5}"),
     (Page::Looks, "Appearance", "\u{E771}"),
-    (Page::Material, "Materials", "\u{E790}"),
+    (Page::Material, "Glass and materials", "\u{E790}"),
+    (Page::Bar, "Menu bar", "\u{E90E}"),
+    (Page::Menus, "My menus", "\u{E8FD}"),
     (Page::Dock, "Dock", "\u{E75B}"),
     (Page::Apps, "Dock apps", "\u{E71D}"),
-    (Page::Bar, "Menu bar", "\u{E90E}"),
     (Page::Control, "Control Center", "\u{E9E9}"),
-    (Page::Notes, "Notifications", "\u{EA8F}"),
+    (Page::Notes, "Notifications and popups", "\u{EA8F}"),
     (Page::Search, "Search", "\u{E721}"),
-    (Page::Start, "Windows", "\u{ECA5}"),
-    (Page::Tiling, "Tiling", "\u{E89F}"),
+    (Page::Tiling, "App windows", "\u{E89F}"),
     (Page::Monitors, "Other monitors", "\u{E7F4}"),
 ];
 /// Headings of the list of pages, and the page each one is above.
 const GROUPS: [(Page, &str); 4] = [
     (Page::General, "mac larp"),
-    (Page::Dock, "Dock"),
-    (Page::Bar, "Menu bar and panels"),
-    (Page::Start, "Windows and monitors"),
+    (Page::Looks, "Look"),
+    (Page::Bar, "On the screen"),
+    (Page::Tiling, "Windows and monitors"),
 ];
 /// Every setting, its symbol and where it is: for the symbols on the cards and for the search.
 const ALL: &[(&str, &str, Page)] = &[
     ("Show the dock", "\u{E75B}", Page::Dock),
     ("Icon style", "\u{E771}", Page::Dock),
     ("Icon color", "\u{E790}", Page::Dock),
-    ("Icons in the accent color", "\u{E790}", Page::Dock),
+    ("Use the accent color", "\u{E790}", Page::Dock),
     ("Icon size", "\u{E740}", Page::Dock),
     ("Magnification", "\u{E71E}", Page::Dock),
     ("Magnified size", "\u{E8A3}", Page::Dock),
     ("Space between icons", "\u{E76F}", Page::Dock),
-    ("Padding", "\u{E744}", Page::Dock),
     ("Corner radius", "\u{E71A}", Page::Dock),
-    ("Distance from the edge", "\u{E74B}", Page::Dock),
+    ("Distance from the screen edge", "\u{E74B}", Page::Dock),
     ("Hide the dock", "\u{ED1A}", Page::Dock),
-    ("Hide speed", "\u{EC4A}", Page::Dock),
     ("Bounce opening apps", "\u{E768}", Page::Dock),
     ("Minimize into the dock icon", "\u{E73F}", Page::Dock),
     ("Minimize animation", "\u{E768}", Page::Dock),
-    ("Minimize speed", "\u{EC4A}", Page::Dock),
     ("Show windows on hover", "\u{E7C4}", Page::Dock),
-    ("Wait before showing", "\u{E916}", Page::Dock),
-    ("Preview size", "\u{E740}", Page::Dock),
     ("Show dots under open apps", "\u{E712}", Page::Dock),
     ("Show names on hover", "\u{E8EC}", Page::Dock),
     ("Show open apps that aren't pinned", "\u{E718}", Page::Dock),
     ("Show the Recycle Bin", "\u{E74D}", Page::Dock),
     ("Show the menu bar", "\u{E90E}", Page::Bar),
     ("Height", "\u{E74A}", Page::Bar),
-    ("App menus", "\u{E700}", Page::Bar),
     ("Text color", "\u{E8D3}", Page::Bar),
     ("Logo", "\u{E91B}", Page::Bar),
     ("Logo size", "\u{E91B}", Page::Bar),
-    ("Make it white", "\u{E793}", Page::Bar),
+    ("White logo", "\u{E793}", Page::Bar),
     ("Hide the menu bar", "\u{ED1A}", Page::Bar),
-    ("Hide speed", "\u{EC4A}", Page::Bar),
     ("Show the date", "\u{E787}", Page::Bar),
     ("24-hour time", "\u{E823}", Page::Bar),
     ("Show seconds", "\u{E916}", Page::Bar),
     ("What's playing", "\u{E8D6}", Page::Bar),
-    ("Also while paused", "\u{E769}", Page::Bar),
+    ("Show while paused", "\u{E769}", Page::Bar),
     ("Song name length", "\u{E8D2}", Page::Bar),
-    ("Darker top", "\u{E793}", Page::Bar),
+    ("Shade behind the bar", "\u{E793}", Page::Bar),
     ("Search icon", "\u{E721}", Page::Bar),
     ("Tray icons", "\u{E71D}", Page::Bar),
     ("Tray icon style", "\u{E771}", Page::Bar),
@@ -105,59 +102,44 @@ const ALL: &[(&str, &str, Page)] = &[
     ("Menu bar material", "\u{E90E}", Page::Material),
     ("Opacity", "\u{E793}", Page::Material),
     ("Tint", "\u{E790}", Page::Material),
-    ("Own color", "\u{E790}", Page::Material),
+    ("Custom color", "\u{E790}", Page::Material),
     ("Color", "\u{E790}", Page::Material),
     ("Preset", "\u{E771}", Page::Material),
-    ("Clear to tinted", "\u{E793}", Page::Material),
+    ("Tint amount", "\u{E793}", Page::Material),
     ("Darken bright wallpapers", "\u{E793}", Page::Material),
     ("Glass tint", "\u{E790}", Page::Material),
     ("Tint color", "\u{E790}", Page::Material),
     ("Tint strength", "\u{E793}", Page::Material),
-    ("Refraction", "\u{E759}", Page::Material),
-    ("Edge depth", "\u{E81E}", Page::Material),
-    ("Color dispersion", "\u{E790}", Page::Material),
-    ("Frost", "\u{E9CA}", Page::Material),
-    ("Edge highlight", "\u{E706}", Page::Material),
-    ("Highlight spread", "\u{E740}", Page::Material),
-    ("Light angle", "\u{E7AD}", Page::Material),
-    ("Border", "\u{E71A}", Page::Material),
+    ("Blur", "\u{E9CA}", Page::Material),
     ("Show in the menu bar", "\u{E90E}", Page::Control),
-    ("Control Center size", "\u{E740}", Page::Control),
     ("Edge lighting", "\u{E706}", Page::Control),
     ("Dim Display brightness", "\u{EC8A}", Page::Control),
-    ("Dim in", "\u{E708}", Page::Control),
-    ("Dim out", "\u{E706}", Page::Control),
-    ("Hide Windows' notifications", "\u{ED1A}", Page::Notes),
+    ("Hide Windows' notifications", "\u{ED1A}", Page::Start),
     ("Do Not Disturb in full screen", "\u{E708}", Page::Notes),
-    ("Show our own popups", "\u{EA8F}", Page::Notes),
+    ("Show notification popups", "\u{EA8F}", Page::Notes),
     ("Time on screen", "\u{E823}", Page::Notes),
-    ("Popups at once", "\u{E8A9}", Page::Notes),
-    ("Popup size", "\u{E740}", Page::Notes),
-    ("Show what they say", "\u{E8BD}", Page::Notes),
+    ("Show the message", "\u{E8BD}", Page::Notes),
     ("Show over full-screen apps", "\u{E7FC}", Page::Notes),
-    ("Try it", "\u{E768}", Page::Notes),
-    ("Replace Windows' Notification Center", "\u{E823}", Page::Notes),
-    ("Left click on the clock", "\u{E823}", Page::Notes),
-    ("Right click on the clock", "\u{E787}", Page::Notes),
+    ("Test popup", "\u{E768}", Page::Notes),
+    ("Replace Windows' Notification Center", "\u{E823}", Page::Start),
+    ("Left click on the clock", "\u{E823}", Page::Bar),
+    ("Right click on the clock", "\u{E787}", Page::Bar),
     ("Calendar", "\u{E787}", Page::Notes),
     ("Notifications of each app", "\u{E713}", Page::Notes),
-    ("Search with a shortcut", "\u{E721}", Page::Search),
+    ("Search with a shortcut", "\u{E721}", Page::Start),
     ("Shortcut", "\u{E765}", Page::Search),
     ("Open over full-screen apps", "\u{E7FC}", Page::Search),
     ("All Apps button", "\u{E71D}", Page::Search),
     ("Files and folders", "\u{E8B7}", Page::Search),
     ("Search the web", "\u{E774}", Page::Search),
     ("Windows key shows the bar and dock", crate::glyph::WINDOWS, Page::Start),
-    ("Our own volume and brightness popup", "\u{E995}", Page::Start),
-    ("Stays for", "\u{E916}", Page::Start),
-    ("Size of the popup", "\u{E740}", Page::Start),
+    ("Replace the volume and brightness popup", "\u{E995}", Page::Start),
     ("Replace Alt + Tab", "\u{E7C4}", Page::Start),
-    ("Show", "\u{E8A9}", Page::Start),
-    ("Switcher size", "\u{E740}", Page::Start),
+    ("Show windows as", "\u{E8A9}", Page::Tiling),
     ("Use mac larp on other monitors", "\u{E7F4}", Page::Monitors),
     ("Menu bar on other monitors", "\u{E90E}", Page::Monitors),
     ("Hide the menu bar", "\u{ED1A}", Page::Monitors),
-    ("App name and menus on each monitor", "\u{E700}", Page::Monitors),
+    ("App name on each monitor", "\u{E700}", Page::Monitors),
     ("Control Center on other monitors", "\u{E9E9}", Page::Monitors),
     ("What's playing", "\u{E8D6}", Page::Monitors),
     ("Search icon", "\u{E721}", Page::Monitors),
@@ -168,34 +150,33 @@ const ALL: &[(&str, &str, Page)] = &[
     ("Battery", "\u{E83F}", Page::Monitors),
     ("Dock on other monitors", "\u{E75B}", Page::Monitors),
     ("Hide the dock", "\u{ED1A}", Page::Monitors),
-    ("Hide speed", "\u{EC4A}", Page::Monitors),
+    ("Show my menus", "\u{E8FD}", Page::Menus),
+    ("Monitor for my menus", "\u{E7F4}", Page::Menus),
+    ("Preset", "\u{E71D}", Page::Menus),
     ("Theme", "\u{E793}", Page::Looks),
     ("Accent color", "\u{E790}", Page::Looks),
     ("Your color", "\u{E790}", Page::Looks),
+    ("Animation speed", "\u{EC4A}", Page::Looks),
+    ("Text size", "\u{E8D2}", Page::Looks),
+    ("Panels and popups", "\u{E740}", Page::Looks),
+    ("Window previews", "\u{E7C4}", Page::Looks),
     ("Reduce motion", "\u{E7AD}", Page::Looks),
-    ("Menu bar text", "\u{E8D2}", Page::Looks),
-    ("Menu text", "\u{E8D2}", Page::Looks),
-    ("App name text", "\u{E8D2}", Page::Looks),
     ("Size of this window", "\u{E740}", Page::General),
-    ("Fade speed", "\u{EC4A}", Page::Looks),
-    ("Accent in menus", "\u{E793}", Page::Looks),
     ("Hide the Windows taskbar", "\u{E75B}", Page::Start),
     ("Open at login", "\u{E7E8}", Page::General),
+    ("Run as administrator", "\u{E7EF}", Page::General),
     ("Version", "\u{E777}", Page::General),
-    ("Round corners and room at the sides", "\u{E922}", Page::Tiling),
+    ("Replace Quick Settings", "\u{E9E9}", Page::Start),
+    ("All of these", "\u{ECA5}", Page::Start),
+    ("Round corners and a gap", "\u{E922}", Page::Tiling),
     ("Shadow behind windows", "\u{E7C4}", Page::Tiling),
-    ("Windows side by side", "\u{E89F}", Page::Tiling),
-    ("Room between windows", "\u{E89F}", Page::Tiling),
+    ("Tile windows side by side", "\u{E89F}", Page::Start),
     ("Windows key and arrows", "\u{E765}", Page::Tiling),
     ("Drag to an edge", "\u{E7C2}", Page::Tiling),
-    ("Drag to the top to maximize", "\u{E922}", Page::Tiling),
-    ("Drag to a corner", "\u{E7C2}", Page::Tiling),
-    ("Show where it goes", "\u{E890}", Page::Tiling),
-    ("Transparency of the preview", "\u{E890}", Page::Tiling),
-    ("Brightness of the preview", "\u{E706}", Page::Tiling),
-    ("Choose what goes beside it", "\u{E8A9}", Page::Tiling),
-    ("Room at the sides", "\u{E922}", Page::Tiling),
-    ("Look for updates by itself", "\u{E774}", Page::General),
+    ("Preview where it lands", "\u{E890}", Page::Tiling),
+    ("Suggest a second window", "\u{E8A9}", Page::Tiling),
+    ("Gap around windows", "\u{E922}", Page::Tiling),
+    ("Check for updates automatically", "\u{E774}", Page::General),
     ("Detailed log", "\u{E9D9}", Page::General),
     ("Log", "\u{E8A5}", Page::General),
     ("Restore default settings", "\u{E777}", Page::General),
@@ -234,6 +215,7 @@ pub struct Settings {
     page: Page,
     search: String,
     held: Option<Held>,
+    menus: menus::State,
     /// What is typed into the search of the navigation pane.
     wanted: String,
     /// The softened wallpaper behind the window (Windows' Mica), and what it was made from.
@@ -345,6 +327,7 @@ impl Settings {
             mica: None,
             badge: None,
             held: None,
+            menus: Default::default(),
             focus: false,
             login: crate::login::on(),
             late: crate::login::late(),
@@ -360,6 +343,10 @@ impl Settings {
         self.textures.clear();
         self.ctx.request_repaint();
         self.next = std::time::Instant::now();
+    }
+    /// An app has another icon than before.
+    pub fn new_icon(&mut self, id: &str) {
+        self.textures.remove(id);
     }
     /// Draws it again, at the size it is to have now.
     pub fn again(&mut self) {
@@ -504,6 +491,7 @@ impl Settings {
     fn go(&mut self, page: Page) {
         if self.page != page {
             self.held = None;
+            self.menus.leave();
             self.search.clear();
             self.focus = page == Page::Apps;
         }
@@ -763,6 +751,7 @@ impl Settings {
                     Page::Dock => dock(ui, sh, look),
                     Page::Material => material(ui, sh, look),
                     Page::Bar => bar(ui, sh, look, crate::handle(&self.window)),
+                    Page::Menus => self.own_menus(ui, sh, look),
                     Page::Control => self.control(ui, sh, look),
                     Page::Notes => notes(ui, sh, look),
                     Page::Search => search(ui, sh, look),
@@ -1240,7 +1229,6 @@ impl Settings {
         card(ui, look, "Panel", |ui| {
             let c = &mut sh.cfg.control;
             toggle(ui, look, "Show in the menu bar", "", &mut c.enabled);
-            percent(ui, look, "Control Center size", &mut c.size, 0.7..=1.6);
             toggle(
                 ui,
                 look,
@@ -1272,8 +1260,6 @@ impl Settings {
                     )
                 },
             );
-            slide(ui, look, "Dim in", &mut c.dim_in, 0.0..=10.0, 1, " s");
-            slide(ui, look, "Dim out", &mut c.dim_out, 0.0..=10.0, 1, " s");
         });
     }
 
@@ -1371,6 +1357,28 @@ impl Settings {
                 (self.login, self.late, self.asked) = (crate::login::on(), false, true);
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
             }
+            if crate::admin::refused() {
+                sh.cfg.admin = false;
+            }
+            let waiting = crate::admin::waiting();
+            if waiting {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+            }
+            let was = sh.cfg.admin;
+            let mut on = was;
+            let note = if waiting {
+                "Windows asks for permission"
+            } else if !crate::win::can_be_admin() {
+                "Only for accounts with administrator rights"
+            } else {
+                "Shortcuts also work over apps run as administrator. Windows asks at every start."
+            };
+            toggle(ui, look, "Run as administrator", note, &mut on);
+            if on != was && !waiting && (crate::win::can_be_admin() || !on) {
+                sh.cfg.admin = on;
+                crate::admin::set(on);
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+            }
         });
         updates(ui, sh, look);
         window(ui, sh, look);
@@ -1380,11 +1388,12 @@ impl Settings {
                 ui,
                 look,
                 "Restore default settings",
-                "Keeps the apps in your dock",
+                "Keeps the apps in your dock and your own menus",
                 |ui| {
                     if button(ui, "Reset") {
                         sh.cfg = Config {
                             pins: sh.cfg.pins.take(),
+                            own: std::mem::take(&mut sh.cfg.own),
                             ..Default::default()
                         };
                     }
@@ -1414,7 +1423,7 @@ fn logging(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
             ui,
             look,
             "Detailed log",
-            "Also notes what you click in mac larp, the apps in front, menus that are read, and what was slow. Never what you type.",
+            "Also notes what you click in mac larp, the apps in front, and what was slow. Never what you type.",
             &mut sh.cfg.detail,
         );
         row(ui, look, "Log", "Copy it to send it when something goes wrong", |ui| {
@@ -1465,7 +1474,7 @@ fn updates(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
         toggle(
             ui,
             look,
-            "Look for updates by itself",
+            "Check for updates automatically",
             "Once a day. A dot on the settings tells of a new version.",
             &mut sh.cfg.updates,
         );
@@ -1500,7 +1509,6 @@ fn looks(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
                 ui.color_edit_button_srgb(&mut sh.cfg.accent_rgb);
             });
         }
-        percent(ui, look, "Accent in menus", &mut sh.cfg.feel.menu, 0.2..=1.0);
     });
     card(ui, look, "Motion", |ui| {
         toggle(
@@ -1510,15 +1518,14 @@ fn looks(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
             "No bouncing or sliding",
             &mut sh.cfg.reduce_motion,
         );
-        slide(ui, look, "Fade speed", &mut sh.cfg.feel.leave, 0.25..=3.0, 2, "x");
-    });
-    card(ui, look, "Text size", |ui| {
-        let t = &mut sh.cfg.text;
-        percent(ui, look, "Menu bar text", &mut t.bar, 0.7..=1.6);
-        percent(ui, look, "Menu text", &mut t.menus, 0.7..=2.0);
-        if sh.cfg.dock.labels {
-            percent(ui, look, "App name text", &mut t.labels, 0.7..=2.0);
+        if !sh.cfg.reduce_motion {
+            slide(ui, look, "Animation speed", &mut sh.cfg.speed, 0.5..=2.0, 2, "x");
         }
+    });
+    card(ui, look, "Sizes", |ui| {
+        percent(ui, look, "Text size", &mut sh.cfg.text.size, 0.7..=1.6);
+        percent(ui, look, "Panels and popups", &mut sh.cfg.popups, 0.7..=1.6);
+        percent(ui, look, "Window previews", &mut sh.cfg.previews, 0.6..=1.6);
     });
 }
 
@@ -1579,21 +1586,12 @@ fn monitors(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
         if !m.bar {
             return;
         }
-        ui.push_id("bar", |ui| {
-            hide(
-                ui,
-                look,
-                "Hide the menu bar",
-                "top",
-                &mut m.bar_hide,
-                &mut m.bar_hide_speed,
-            )
-        });
+        ui.push_id("bar", |ui| hide(ui, look, "Hide the menu bar", "top", &mut m.bar_hide));
         toggle(
             ui,
             look,
-            "App name and menus on each monitor",
-            "Those of the app used there last",
+            "App name on each monitor",
+            "That of the app used there last",
             &mut m.follow,
         );
         toggle(ui, look, "Control Center on other monitors", "", &mut m.control);
@@ -1633,16 +1631,7 @@ fn monitors(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
     card(ui, look, "Dock", |ui| {
         toggle(ui, look, "Dock on other monitors", "With the same apps", &mut m.dock);
         if m.dock {
-            ui.push_id("dock", |ui| {
-                hide(
-                    ui,
-                    look,
-                    "Hide the dock",
-                    "bottom",
-                    &mut m.dock_hide,
-                    &mut m.dock_hide_speed,
-                )
-            });
+            ui.push_id("dock", |ui| hide(ui, look, "Hide the dock", "bottom", &mut m.dock_hide));
         }
     });
 }
@@ -1655,7 +1644,7 @@ fn dock(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
             combo(ui, look, &mut d.look, &Look::ALL)
         });
         if d.look == Look::MonoTinted {
-            toggle(ui, look, "Icons in the accent color", "", &mut d.icon_accent);
+            toggle(ui, look, "Use the accent color", "", &mut d.icon_accent);
         }
         if d.look.tinted() && !(d.look == Look::MonoTinted && d.icon_accent) {
             row(ui, look, "Icon color", "", |ui| {
@@ -1680,20 +1669,26 @@ fn dock(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
             }
         }
     });
-    card(ui, look, "Shape", |ui| {
+    card(ui, look, "Size and spacing", |ui| {
         slider(ui, look, "Space between icons", &mut d.spacing, 0.0..=30.0, 0);
-        slider(ui, look, "Padding", &mut d.padding, 2.0..=30.0, 0);
         slider(ui, look, "Corner radius", &mut d.radius, 0.0..=60.0, 0);
-        slider(ui, look, "Distance from the edge", &mut d.gap, 0.0..=40.0, 0);
+        slider(ui, look, "Distance from the screen edge", &mut d.gap, 0.0..=40.0, 0);
     });
-    card(ui, look, "Contents", |ui| {
+    card(ui, look, "What it shows", |ui| {
         toggle(ui, look, "Show open apps that aren't pinned", "", &mut d.show_running);
         toggle(ui, look, "Show the Recycle Bin", "", &mut d.show_trash);
         toggle(ui, look, "Show dots under open apps", "", &mut d.indicators);
         toggle(ui, look, "Show names on hover", "", &mut d.labels);
+        toggle(
+            ui,
+            look,
+            "Show windows on hover",
+            "Point at an open app to see its windows",
+            &mut d.peek,
+        );
     });
     card(ui, look, "Hiding", |ui| {
-        hide(ui, look, "Hide the dock", "bottom", &mut d.hide, &mut d.hide_speed)
+        hide(ui, look, "Hide the dock", "bottom", &mut d.hide)
     });
     card(ui, look, "Opening and minimizing", |ui| {
         toggle(ui, look, "Bounce opening apps", "", &mut d.bounce);
@@ -1708,22 +1703,7 @@ fn dock(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
             row(ui, look, "Minimize animation", "", |ui| {
                 combo(ui, look, &mut d.shrink, &Shrink::ALL)
             });
-            slide(ui, look, "Minimize speed", &mut d.shrink_speed, 0.25..=2.0, 2, "x");
         }
-    });
-    card(ui, look, "Window previews", |ui| {
-        toggle(
-            ui,
-            look,
-            "Show windows on hover",
-            "Point at an open app to see its windows",
-            &mut d.peek,
-        );
-        if !d.peek {
-            return;
-        }
-        slide(ui, look, "Wait before showing", &mut d.peek_delay, 0.1..=1.5, 1, " s");
-        percent(ui, look, "Preview size", &mut d.peek_size, 0.6..=1.8);
     });
 }
 
@@ -1746,7 +1726,7 @@ fn surface(ui: &mut Ui, look: &Theming, label: &str, note: &str, s: &mut Surface
             Surface::Opaque => {}
             _ => return,
         }
-        toggle(ui, look, "Own color", "Off uses the gray of the theme", &mut p.own);
+        toggle(ui, look, "Custom color", "Off uses the gray of the theme", &mut p.own);
         if p.own {
             row(ui, look, "Color", "", |ui| {
                 ui.color_edit_button_srgb(&mut p.rgb);
@@ -1802,7 +1782,8 @@ fn material(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
         if p != g.preset {
             g.apply_preset(p);
         }
-        percent(ui, look, "Clear to tinted", &mut g.transparency, 0.0..=1.0);
+        slider(ui, look, "Blur", &mut g.frost, 0.0..=40.0, 1);
+        percent(ui, look, "Tint amount", &mut g.transparency, 0.0..=1.0);
         percent(ui, look, "Darken bright wallpapers", &mut g.darken, 0.0..=1.0);
         toggle(ui, look, "Glass tint", "", &mut g.tint);
         if g.tint {
@@ -1812,43 +1793,15 @@ fn material(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
             percent(ui, look, "Tint strength", &mut g.tint_strength, 0.0..=1.0);
         }
     });
-    card(ui, look, "Refraction", |ui| {
-        slider(ui, look, "Refraction", &mut g.refraction, 0.0..=1.0, 2);
-        slider(ui, look, "Edge depth", &mut g.depth, 1.0..=60.0, 0);
-        slider(ui, look, "Color dispersion", &mut g.dispersion, 0.0..=1.0, 2);
-        slider(ui, look, "Frost", &mut g.frost, 0.0..=40.0, 1);
-    });
-    card(ui, look, "Light", |ui| {
-        slider(ui, look, "Edge highlight", &mut g.specular, 0.0..=1.0, 2);
-        slider(ui, look, "Highlight spread", &mut g.splay, 0.0..=1.0, 2);
-        slider(ui, look, "Light angle", &mut g.light_angle, -180.0..=180.0, 0);
-        percent(ui, look, "Border", &mut g.border, 0.0..=1.0);
-    });
 }
 
 fn notes(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
     let c = &mut sh.cfg.notes;
-    card(ui, look, "Windows", |ui| {
-        toggle(
-            ui,
-            look,
-            "Hide Windows' notifications",
-            "None of them show while mac larp runs. They are in our Notification Center, and come back when it quits.",
-            &mut c.hide,
-        );
-        toggle(
-            ui,
-            look,
-            "Do Not Disturb in full screen",
-            "On by itself in games and videos, and off again afterwards",
-            &mut c.quiet,
-        );
-    });
     card(ui, look, "Popups", |ui| {
         toggle(
             ui,
             look,
-            "Show our own popups",
+            "Show notification popups",
             "New notifications slide in as glass at the top right",
             &mut c.popups,
         );
@@ -1856,25 +1809,10 @@ fn notes(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
             return;
         }
         slide(ui, look, "Time on screen", &mut c.seconds, 2.0..=30.0, 0, " s");
-        row(
-            ui,
-            look,
-            "Popups at once",
-            "Older ones make room and stay in the Notification Center",
-            |ui| {
-                combo(
-                    ui,
-                    look,
-                    &mut c.most,
-                    &[(1, "1"), (2, "2"), (3, "3"), (4, "4"), (5, "5")],
-                )
-            },
-        );
-        percent(ui, look, "Popup size", &mut c.size, 0.7..=1.6);
         toggle(
             ui,
             look,
-            "Show what they say",
+            "Show the message",
             "Off shows only which app it is from",
             &mut c.text,
         );
@@ -1885,29 +1823,16 @@ fn notes(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
             "Such as games and videos",
             &mut c.fullscreen,
         );
-        row(ui, look, "Try it", "They are made of the dock's material", |ui| {
+        row(ui, look, "Test popup", "They are made of the dock's material", |ui| {
             if button(ui, "Show one") {
                 crate::popups::TRY.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         });
     });
     card(ui, look, "Notification Center", |ui| {
-        toggle(
-            ui,
-            look,
-            "Replace Windows' Notification Center",
-            "Win + N opens it too. Off opens Windows' own.",
-            &mut c.center,
-        );
         if c.center {
             toggle(ui, look, "Calendar", "Below the notifications", &mut c.calendar);
         }
-        row(ui, look, "Left click on the clock", "", |ui| {
-            combo(ui, look, &mut c.clock_left, &crate::config::ClockClick::ALL)
-        });
-        row(ui, look, "Right click on the clock", "", |ui| {
-            combo(ui, look, &mut c.clock_right, &crate::config::ClockClick::ALL)
-        });
         row(
             ui,
             look,
@@ -1920,23 +1845,40 @@ fn notes(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
             },
         );
     });
+    card(ui, look, "Do Not Disturb", |ui| {
+        toggle(
+            ui,
+            look,
+            "Do Not Disturb in full screen",
+            "On by itself in games and videos, and off again afterwards",
+            &mut c.quiet,
+        );
+    });
 }
 
-/// Maximized windows and those side by side.
+/// The windows of apps: switching between them, maximized ones and those side by side.
 fn tiling(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
     let c = &mut sh.cfg;
+    if c.switch.enabled {
+        let c = &mut c.switch;
+        card(ui, look, "Alt + Tab", |ui| {
+            row(ui, look, "Show windows as", "", |ui| {
+                combo(ui, look, &mut c.look, &crate::config::SwitchLook::ALL)
+            });
+        });
+    }
     card(ui, look, "Maximized windows", |ui| {
         toggle(
             ui,
             look,
-            "Round corners and room at the sides",
+            "Round corners and a gap",
             "Maximize a window again to get its old size back",
             &mut c.round,
         );
         if c.round {
             let mut room = c.sides.unwrap_or(c.dock.gap);
             let before = room;
-            slider(ui, look, "Room at the sides", &mut room, 0.0..=40.0, 0);
+            slider(ui, look, "Gap around windows", &mut room, 0.0..=40.0, 0);
             if room != before {
                 c.sides = Some(room);
             }
@@ -1951,153 +1893,174 @@ fn tiling(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
             &mut c.shadow,
         );
     });
-    if !c.round {
+    if !(c.round && c.tiles) {
         return;
     }
-    let room = c.sides.unwrap_or(c.dock.gap);
-    card(ui, look, "Tiling", |ui| {
+    card(ui, look, "Side by side", |ui| {
         toggle(
             ui,
             look,
-            "Windows side by side",
-            "In halves and quarters of the screen. Windows' own Snap is off meanwhile.",
-            &mut c.tiles,
+            "Suggest a second window",
+            "Shows your other windows in the free part. Click one, or use the arrow keys and Enter.",
+            &mut c.beside,
         );
-        if c.tiles {
-            let mut gap = c.tiling.gap.unwrap_or(room);
-            let before = gap;
-            slider(ui, look, "Room between windows", &mut gap, 0.0..=40.0, 0);
-            if gap != before {
-                c.tiling.gap = Some(gap);
-            }
-            toggle(
-                ui,
-                look,
-                "Choose what goes beside it",
-                "Shows your other windows in the free part. Click one, or use the arrow keys and Enter.",
-                &mut c.beside,
-            );
-            toggle(
-                ui,
-                look,
-                "Windows key and arrows",
-                "Left and right for halves, then up and down for quarters. Up alone maximizes.",
-                &mut c.tiling.keys,
-            );
-        }
-    });
-    if !c.tiles {
-        return;
-    }
-    let c = &mut c.tiling;
-    card(ui, look, "Dragging windows", |ui| {
+        toggle(
+            ui,
+            look,
+            "Windows key and arrows",
+            "Left and right for halves, then up and down for quarters. Up alone maximizes.",
+            &mut c.tiling.keys,
+        );
         toggle(
             ui,
             look,
             "Drag to an edge",
-            "To the left or the right for half of the screen",
-            &mut c.drag,
+            "The sides for half of the screen, a corner for a quarter, and the top to maximize",
+            &mut c.tiling.drag,
         );
-        if c.drag {
+        if c.tiling.drag {
             toggle(
                 ui,
                 look,
-                "Drag to the top to maximize",
-                "Push it against the menu bar",
-                &mut c.top,
-            );
-            toggle(
-                ui,
-                look,
-                "Drag to a corner",
-                "For a quarter of the screen",
-                &mut c.corners,
-            );
-            toggle(
-                ui,
-                look,
-                "Show where it goes",
+                "Preview where it lands",
                 "A light pane, before you let go of the window",
-                &mut c.preview,
+                &mut c.tiling.preview,
             );
-            if c.preview {
-                let mut clear = ((1.0 - c.opacity) * 100.0).round() / 100.0;
-                let was = clear;
-                percent(ui, look, "Transparency of the preview", &mut clear, 0.0..=0.95);
-                if clear != was {
-                    c.opacity = 1.0 - clear;
-                }
-                percent(ui, look, "Brightness of the preview", &mut c.brightness, 0.0..=1.0);
-            }
         }
     });
 }
 
+/// Every part of Windows that ours can take the place of. How ours look is on their own pages.
 fn start(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
-    card(ui, look, "Windows taskbar", |ui| {
+    let c = &mut sh.cfg;
+    caption(
+        ui,
+        look,
+        "Choose which parts of Windows mac larp takes the place of. All of them come back when you quit or remove it.",
+    );
+    card(ui, look, "", |ui| {
+        row(ui, look, "All of these", "", |ui| {
+            let mut all = None;
+            if button(ui, "Use mac larp's") {
+                all = Some(true);
+            }
+            if button(ui, "Use Windows'") {
+                all = Some(false);
+            }
+            if let Some(on) = all {
+                for x in [
+                    &mut c.hide_taskbar,
+                    &mut c.start.enabled,
+                    &mut c.switch.enabled,
+                    &mut c.level.enabled,
+                    &mut c.notes.hide,
+                    &mut c.notes.center,
+                    &mut c.control.quick,
+                    &mut c.search.enabled,
+                    &mut c.tiles,
+                ] {
+                    *x = on;
+                }
+                // Tiles only go with these.
+                c.round |= on;
+            }
+        });
+    });
+    card(ui, look, "Taskbar and Start", |ui| {
         toggle(
             ui,
             look,
             "Hide the Windows taskbar",
-            "It comes back when mac larp quits",
-            &mut sh.cfg.hide_taskbar,
-        )
-    });
-    let c = &mut sh.cfg.start;
-    card(ui, look, "Windows key", |ui| {
+            match (c.hide_taskbar, c.dock.enabled, c.bar.enabled) {
+                (true, false, _) => "Careful: our dock is off as well, so nothing shows your open apps.",
+                (true, _, false) => "Careful: our menu bar is off as well, so nothing shows the tray icons.",
+                (false, true, _) => "Careful: it is in the same place as our dock.",
+                _ => "It comes back when mac larp quits",
+            },
+            &mut c.hide_taskbar,
+        );
         toggle(
             ui,
             look,
             "Windows key shows the bar and dock",
-            "Wherever they are hidden, in full-screen games too. Press it again to hide them. Windows' own Start menu stays closed.",
-            &mut c.enabled,
+            "Wherever they are hidden, in full-screen games too. Press it again to hide them. Off opens Windows' own Start menu.",
+            &mut c.start.enabled,
         );
     });
-    let c = &mut sh.cfg.level;
-    card(ui, look, "Volume and brightness", |ui| {
-        toggle(
-            ui,
-            look,
-            "Our own volume and brightness popup",
-            "At the top right when you press the keys. Windows' own stays away.",
-            &mut c.enabled,
-        );
-        if c.enabled {
-            slide(ui, look, "Stays for", &mut c.seconds, 0.5..=5.0, 1, " s");
-            percent(ui, look, "Size of the popup", &mut c.size, 0.7..=1.6);
-        }
-    });
-    let c = &mut sh.cfg.switch;
-    card(ui, look, "Window switcher", |ui| {
+    card(ui, look, "Shortcuts and keys", |ui| {
         toggle(
             ui,
             look,
             "Replace Alt + Tab",
             "Hold Alt and press Tab, in full-screen games too. Delete closes a window, Esc cancels.",
-            &mut c.enabled,
+            &mut c.switch.enabled,
         );
-        if c.enabled {
-            row(ui, look, "Show", "", |ui| {
-                combo(ui, look, &mut c.look, &crate::config::SwitchLook::ALL)
-            });
-            percent(ui, look, "Switcher size", &mut c.size, 0.6..=1.6);
-        }
+        toggle(
+            ui,
+            look,
+            "Replace the volume and brightness popup",
+            "At the top right when you press the keys. Windows' own stays away.",
+            &mut c.level.enabled,
+        );
     });
-}
-
-fn search(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
-    let c = &mut sh.cfg.search;
-    card(ui, look, "Opening", |ui| {
+    card(ui, look, "Quick Settings, search and Snap", |ui| {
+        let note = if c.control.quick && !c.replaces_quick() {
+            "Has no effect now: it needs our menu bar and the Control Center in it."
+        } else {
+            "Win + A, Win + P, Win + K and Ctrl + Win + V open our Control Center"
+        };
+        toggle(ui, look, "Replace Quick Settings", note, &mut c.control.quick);
         toggle(
             ui,
             look,
             "Search with a shortcut",
             "Finds apps, files and settings, and does sums",
-            &mut c.enabled,
+            &mut c.search.enabled,
         );
-        if !c.enabled {
-            return;
+        // Tiles only go with round corners.
+        let was = c.tiles && c.round;
+        let mut on = was;
+        toggle(
+            ui,
+            look,
+            "Tile windows side by side",
+            "In halves and quarters of the screen. Windows' own Snap is off meanwhile. Turns on the round corners of maximized windows too.",
+            &mut on,
+        );
+        if on != was {
+            c.tiles = on;
+            c.round |= on;
         }
+    });
+    card(ui, look, "Notifications", |ui| {
+        toggle(
+            ui,
+            look,
+            "Hide Windows' notifications",
+            if c.notes.hide && !c.notes.center && !c.notes.popups {
+                "Careful: ours are off as well, so you won't see any."
+            } else {
+                "None of them show while mac larp runs. They are in our Notification Center, and come back when it quits."
+            },
+            &mut c.notes.hide,
+        );
+        toggle(
+            ui,
+            look,
+            "Replace Windows' Notification Center",
+            "Win + N opens it too. Off opens Windows' own.",
+            &mut c.notes.center,
+        );
+    });
+}
+
+fn search(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
+    let c = &mut sh.cfg.search;
+    if !c.enabled {
+        caption(ui, look, "Our search is off. It is turned on under Replace Windows.");
+        return;
+    }
+    card(ui, look, "Opening", |ui| {
         row(
             ui,
             look,
@@ -2117,9 +2080,6 @@ fn search(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
             &mut c.fullscreen,
         );
     });
-    if !c.enabled {
-        return;
-    }
     card(ui, look, "Apps", |ui| {
         toggle(
             ui,
@@ -2153,19 +2113,12 @@ fn search(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
 }
 
 fn bar(ui: &mut Ui, sh: &mut Shared, look: &Theming, window: isize) {
-    let (b, worker) = (&mut sh.cfg.bar, &sh.worker);
+    let (b, notes, worker) = (&mut sh.cfg.bar, &mut sh.cfg.notes, &sh.worker);
     card(ui, look, "", |ui| {
         toggle(ui, look, "Show the menu bar", "", &mut b.enabled)
     });
     card(ui, look, "Look", |ui| {
         slider(ui, look, "Height", &mut b.height, 22.0..=48.0, 0);
-        toggle(
-            ui,
-            look,
-            "App menus",
-            "The menus of the app in front, such as File and Edit",
-            &mut b.menus,
-        );
         row(
             ui,
             look,
@@ -2174,13 +2127,19 @@ fn bar(ui: &mut Ui, sh: &mut Shared, look: &Theming, window: isize) {
             |ui| combo(ui, look, &mut b.text, &crate::config::TextColor::ALL),
         );
         if b.text == crate::config::TextColor::Light {
-            percent(ui, look, "Darker top", &mut b.shade, 0.0..=0.8);
+            percent(ui, look, "Shade behind the bar", &mut b.shade, 0.0..=0.8);
         }
     });
     card(ui, look, "Date and time", |ui| {
         toggle(ui, look, "Show the date", "", &mut b.date);
         toggle(ui, look, "24-hour time", "", &mut b.clock_24h);
         toggle(ui, look, "Show seconds", "", &mut b.seconds);
+        row(ui, look, "Left click on the clock", "", |ui| {
+            combo(ui, look, &mut notes.clock_left, &crate::config::ClockClick::ALL)
+        });
+        row(ui, look, "Right click on the clock", "", |ui| {
+            combo(ui, look, &mut notes.clock_right, &crate::config::ClockClick::ALL)
+        });
     });
     card(ui, look, "Music and videos", |ui| {
         toggle(
@@ -2191,7 +2150,7 @@ fn bar(ui: &mut Ui, sh: &mut Shared, look: &Theming, window: isize) {
             &mut b.playing,
         );
         if b.playing {
-            toggle(ui, look, "Also while paused", "", &mut b.paused);
+            toggle(ui, look, "Show while paused", "", &mut b.paused);
             percent(ui, look, "Song name length", &mut b.song, 0.4..=2.5);
         }
     });
@@ -2254,7 +2213,7 @@ fn bar(ui: &mut Ui, sh: &mut Shared, look: &Theming, window: isize) {
             toggle(
                 ui,
                 look,
-                "Make it white",
+                "White logo",
                 "Also takes off a plain background",
                 &mut b.logo_white,
             );
@@ -2262,7 +2221,7 @@ fn bar(ui: &mut Ui, sh: &mut Shared, look: &Theming, window: isize) {
         percent(ui, look, "Logo size", &mut b.logo_size, 0.7..=1.6);
     });
     card(ui, look, "Hiding", |ui| {
-        hide(ui, look, "Hide the menu bar", "top", &mut b.hide, &mut b.hide_speed)
+        hide(ui, look, "Hide the menu bar", "top", &mut b.hide)
     });
 }
 
@@ -2596,7 +2555,7 @@ fn share(ui: &mut Ui, look: &Theming, label: &str, v: &mut f32, range: RangeIncl
     }
 }
 
-fn hide(ui: &mut Ui, look: &Theming, label: &str, edge: &str, v: &mut Hide, speed: &mut f32) {
+fn hide(ui: &mut Ui, look: &Theming, label: &str, edge: &str, v: &mut Hide) {
     let note = match v {
         Hide::Never => String::new(),
         Hide::Covered => {
@@ -2616,9 +2575,6 @@ fn hide(ui: &mut Ui, look: &Theming, label: &str, edge: &str, v: &mut Hide, spee
             ],
         )
     });
-    if *v != Hide::Never {
-        slide(ui, look, "Hide speed", speed, 0.5..=2.0, 2, "x");
-    }
 }
 
 /// A drop-down list. The one chosen has a mark in the accent colour.
@@ -2781,7 +2737,17 @@ impl Settings {
             events,
             ..Default::default()
         };
-        ctx.run_ui(input, |ui| self.ui(ui, sh, &look)).textures_delta.clear();
+        ctx.enable_accesskit();
+        let mut out = ctx.run_ui(input, |ui| self.ui(ui, sh, &look));
+        out.textures_delta.clear();
+        // Release builds of egui tell names to screen readers only.
+        let names: std::collections::HashMap<_, _> = out
+            .platform_output
+            .accesskit_update
+            .into_iter()
+            .flat_map(|u| u.nodes)
+            .filter_map(|(id, n)| Some((id, n.label()?.to_string())))
+            .collect();
         ctx.viewport(|v| {
             v.prev_pass
                 .widgets
@@ -2794,11 +2760,7 @@ impl Settings {
                         w.id,
                         w.sense,
                         w.enabled,
-                        v.prev_pass
-                            .widgets
-                            .info(w.id)
-                            .and_then(|i| i.label.clone())
-                            .unwrap_or_default(),
+                        names.get(&w.id.accesskit_id()).cloned().unwrap_or_default(),
                     )
                 })
                 .collect()
@@ -2889,7 +2851,7 @@ mod tests {
     }
     #[test]
     fn every_setting_can_be_found() {
-        assert_eq!(matching("frost")[0].0, "Frost");
+        assert_eq!(matching("blur")[0].0, "Blur");
         assert_eq!(
             (matching("dock hide")[0].0, matching("shortcut")[0].2),
             ("Hide the dock", Page::Search)

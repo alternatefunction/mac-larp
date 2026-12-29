@@ -13,6 +13,8 @@ if [ $# -gt 0 ]; then group "$@"; set -- "$@"; else
   group times_and_triggers every_control_of_the_settings
   group dock_looks glass_looks bar_looks panel_looks
   group other_monitors other_scales memory
+  group closed_menu_and_control closed_notes closed_search closed_windows
+  group own_menus own_settings updates careless_in_the_settings careless_on_the_desktop
   group small_displays middle_displays large_displays
 fi
 grep -hE 'BAD|panicked|checks,' "$out"/*.txt

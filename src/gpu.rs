@@ -15,6 +15,23 @@ pub struct Gpu {
     pub adapter: wgpu::Adapter,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
+    /// See `no_gaps`.
+    gaps: bool,
+}
+
+/// What stands for nothing in a picture that is laid over others, and in what lies behind the glass, whose alpha says
+/// that there is no glass. Neither can be seen.
+const CLEAR: [u8; 4] = [0, 0, 0, 1];
+const BLACK: [u8; 4] = [0, 0, 1, 0];
+/// Some of Intel's graphics leave out every 4 x 4 pixels of a picture that are nothing but zeros, and show what the
+/// memory held before: red or purple boxes around symbols. So there are none for them. The same as in
+/// https://github.com/gfx-rs/wgpu/issues/3552.
+fn no_gaps(px: &mut [u8], instead: [u8; 4]) {
+    for p in px.chunks_exact_mut(4) {
+        if p == [0; 4] {
+            p.copy_from_slice(&instead);
+        }
+    }
 }
 
 const GLASS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -180,12 +197,35 @@ impl Gpu {
         }))
         .expect("a DirectX 12 device");
         device.set_device_lost_callback(|_, _| LOST.store(true, std::sync::atomic::Ordering::Relaxed));
+        const INTEL: u32 = 0x8086;
+        let forced = win::AWAY != 0 && std::env::var_os("MACLARP_NO_GAPS").is_some();
+        let gaps = adapter.get_info().vendor == INTEL || forced;
         Self {
             instance,
             adapter,
             device,
             queue,
+            gaps,
         }
+    }
+    /// Sends one of egui's pictures to the graphics card.
+    fn give(&self, to: &mut egui_wgpu::Renderer, id: egui::TextureId, d: &egui::epaint::ImageDelta) {
+        let egui::ImageData::Color(img) = &d.image;
+        if !self.gaps || !img.pixels().contains(&egui::Color32::TRANSPARENT) {
+            return to.update_texture(&self.device, &self.queue, id, d);
+        }
+        let mut img = egui::ColorImage::clone(img);
+        let [r, g, b, a] = CLEAR;
+        for p in img.pixels_mut() {
+            if *p == egui::Color32::TRANSPARENT {
+                *p = egui::Color32::from_rgba_premultiplied(r, g, b, a);
+            }
+        }
+        let d = egui::epaint::ImageDelta {
+            image: img.into(),
+            ..d.clone()
+        };
+        to.update_texture(&self.device, &self.queue, id, &d);
     }
 }
 
@@ -327,6 +367,12 @@ impl UiSurface {
         self.surface.configure(&gpu.device, &self.config);
         true
     }
+    /// Leaves nothing in it. A window that is shown again has what was in it the last time, until the next frame.
+    pub fn blank(&mut self, gpu: &Gpu, ctx: &egui::Context, scale: f32) {
+        let out = paint_frame(ctx, (self.config.width, self.config.height), scale, |_| {});
+        self.paint(gpu, ctx, out, nothing);
+        win::next_picture();
+    }
     /// Draws one frame. `under` records whatever goes below the UI and must fill the view.
     /// Returns false when the swapchain had nothing to draw to; try again next tick.
     pub fn paint(
@@ -340,7 +386,7 @@ impl UiSurface {
         // Texture updates come once: apply them even when this frame can't be shown.
         for (id, deltas) in &out.textures_delta.set {
             for d in deltas {
-                self.egui.update_texture(&gpu.device, &gpu.queue, *id, d);
+                gpu.give(&mut self.egui, *id, d);
             }
         }
         let next = {
@@ -489,11 +535,18 @@ pub fn pass<'a>(
 /// Takes out the thin red and blue edges Windows gives text (ClearType): bent by the glass they
 /// turn into coloured smears. Brightness stays as sharp as it is; colour is averaged over a few
 /// pixels along the row, where those edges cancel each other out and real colours don't change.
-pub fn plain_text(px: &[u8], width: usize) -> Vec<u8> {
-    let mut out = px.to_vec();
+pub fn plain_text(px: &[u8], width: usize, out: &mut Vec<u8>) {
+    out.clear();
+    out.extend_from_slice(px);
     if width > 0 {
-        in_bands(px, &mut out, width * 4, |px, out| plain_rows(px, out, width));
+        in_bands(px, out, width * 4, |px, out| plain_rows(px, out, width));
     }
+}
+/// The same into a picture of its own.
+#[cfg(test)]
+pub fn plain_copy(px: &[u8], width: usize) -> Vec<u8> {
+    let mut out = vec![];
+    plain_text(px, width, &mut out);
     out
 }
 /// Large pictures are worked on in four parts at once, or one would take longer than the display shows it.
@@ -625,6 +678,10 @@ pub struct GlassSurface {
     content_changed: bool,
     /// Shows what is behind it just as it is, text too.
     pub exact: bool,
+    /// Used for every picture: Windows takes long to hand out a fresh megabyte.
+    scratch: Vec<u8>,
+    /// When it was last drawn.
+    used: std::time::Instant,
 }
 
 impl GlassSurface {
@@ -721,6 +778,8 @@ impl GlassSurface {
             layers,
             content_changed: true,
             exact: false,
+            scratch: vec![],
+            used: std::time::Instant::now(),
         }
     }
 
@@ -826,9 +885,13 @@ impl GlassSurface {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
+        let mut px = std::borrow::Cow::Borrowed(img.as_raw().as_slice());
+        if gpu.gaps {
+            no_gaps(px.to_mut(), CLEAR);
+        }
         gpu.queue.write_texture(
             tex.as_image_copy(),
-            img.as_raw(),
+            &px,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(img.width() * 4),
@@ -851,7 +914,7 @@ impl GlassSurface {
         let mut out = paint_frame(ctx, (8, 8), scale, |_| {});
         for (id, deltas) in &out.textures_delta.set {
             for d in deltas {
-                self.ui.egui.update_texture(&gpu.device, &gpu.queue, *id, d);
+                gpu.give(&mut self.ui.egui, *id, d);
             }
         }
         out.textures_delta.clear();
@@ -878,6 +941,18 @@ impl GlassSurface {
         true
     }
 
+    /// For one that nobody sees: gives back all of its pictures, once it wasn't drawn for this long. They are made anew
+    /// when it opens, as they are for every other size.
+    pub fn rest(&mut self, gpu: &Gpu, ctx: &egui::Context, scale: f32, after: std::time::Duration) {
+        if self.used.elapsed() < after || !self.resize(gpu, 1, 1) {
+            return;
+        }
+        self.scratch = vec![];
+        // The glass keeps its own until it is drawn in another size.
+        let out = paint_frame(ctx, (1, 1), scale, |_| {});
+        self.paint(gpu, ctx, out, &Scene::new(), scale, &[], &[]);
+    }
+
     /// `rgba` is `size()` pixels with alpha 0 (see `COMPOSITE`).
     pub fn set_backdrop(&mut self, gpu: &Gpu, rgba: &[u8]) {
         self.set_part(gpu, rgba, 0, self.layers.size.0);
@@ -888,13 +963,17 @@ impl GlassSurface {
         if x + w > all || rgba.len() != (w * h * 4) as usize {
             return;
         }
-        let plain;
-        let rgba = if self.exact {
-            rgba
-        } else {
-            plain = plain_text(rgba, w as usize);
-            &plain
-        };
+        let own = &mut self.scratch;
+        if !self.exact {
+            plain_text(rgba, w as usize, own);
+        } else if gpu.gaps {
+            own.clear();
+            own.extend_from_slice(rgba);
+        }
+        if gpu.gaps {
+            no_gaps(own, BLACK);
+        }
+        let rgba = if self.exact && !gpu.gaps { rgba } else { own };
         gpu.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 origin: wgpu::Origin3d { x, y: 0, z: 0 },
@@ -925,6 +1004,7 @@ impl GlassSurface {
         plates: &[Plate],
         panes: &[Pane],
     ) -> bool {
+        self.used = std::time::Instant::now();
         let Self {
             ui,
             liquid,
@@ -1113,7 +1193,8 @@ pub fn mac_context() -> egui::Context {
     )
 }
 
-/// A font file. They are large and never change, so all windows share one copy.
+/// A font file. They are large and never change, so all windows share one copy: Windows' own, where only what is
+/// really used of it takes room.
 fn font_file(path: &std::path::Path) -> Option<&'static [u8]> {
     type Files = std::collections::HashMap<std::path::PathBuf, &'static [u8]>;
     static READ: std::sync::Mutex<Option<Files>> = std::sync::Mutex::new(None);
@@ -1122,7 +1203,7 @@ fn font_file(path: &std::path::Path) -> Option<&'static [u8]> {
     if let Some(d) = all.get(path) {
         return Some(d);
     }
-    let d: &'static [u8] = std::fs::read(path).ok()?.leak();
+    let d = win::whole_file(path).or_else(|| Some(&*std::fs::read(path).ok()?.leak()))?;
     all.insert(path.into(), d);
     Some(d)
 }
@@ -1314,6 +1395,16 @@ mod tests {
         }
     }
     #[test]
+    fn nothing_is_left_out_of_a_picture() {
+        let mut px = vec![0, 0, 0, 0, 9, 8, 7, 0, 0, 0, 0, 255];
+        super::no_gaps(&mut px, super::CLEAR);
+        assert_eq!(px, [0, 0, 0, 1, 9, 8, 7, 0, 0, 0, 0, 255]);
+        let mut px = vec![0; 8];
+        super::no_gaps(&mut px, super::BLACK);
+        // What lies behind the glass must not count as glass.
+        assert_eq!(px, [0, 0, 1, 0, 0, 0, 1, 0]);
+    }
+    #[test]
     fn titles_in_other_scripts_have_letters() {
         let ctx = super::mac_context();
         ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
@@ -1343,7 +1434,7 @@ mod text_tests {
         // A plain colour is left alone.
         let red: Vec<u8> = [200, 30, 40, 255].repeat(40);
         assert!(
-            plain_text(&red, 20)
+            plain_copy(&red, 20)
                 .chunks(4)
                 .all(|p| p[0].abs_diff(200) < 3 && p[1].abs_diff(30) < 3 && p[2].abs_diff(40) < 3 && p[3] == 255)
         );
@@ -1351,7 +1442,7 @@ mod text_tests {
         let mut row = [0, 0, 0, 255].repeat(20);
         row[36..40].copy_from_slice(&[0, 100, 255, 255]);
         row[40..44].copy_from_slice(&[255, 155, 0, 255]);
-        let out = plain_text(&row, 20);
+        let out = plain_copy(&row, 20);
         assert!(out.chunks(4).all(|p| p[0].abs_diff(p[2]) < 12), "{out:?}");
         assert!(out[37] > 60 && out[41] > 120 && out[4 * 4] < 12);
     }
@@ -1361,7 +1452,7 @@ mod text_tests {
     fn clean_a_picture() {
         if let (Ok(i), Ok(o)) = (std::env::var("IN"), std::env::var("OUT")) {
             let p = image::open(i).unwrap().to_rgba8();
-            image::RgbaImage::from_raw(p.width(), p.height(), plain_text(&p, p.width() as usize))
+            image::RgbaImage::from_raw(p.width(), p.height(), plain_copy(&p, p.width() as usize))
                 .unwrap()
                 .save(o)
                 .unwrap();
@@ -1369,7 +1460,7 @@ mod text_tests {
         let px = vec![90; 1920 * 122 * 4];
         let t = std::time::Instant::now();
         for _ in 0..50 {
-            std::hint::black_box(plain_text(&px, 1920));
+            std::hint::black_box(plain_copy(&px, 1920));
         }
         println!("CLEAN {:.2} ms", t.elapsed().as_secs_f32() * 20.0);
     }

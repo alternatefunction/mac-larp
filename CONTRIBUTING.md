@@ -9,21 +9,22 @@ One loop in `src/main.rs` owns every window and draws them. Whatever may take lo
 | Files | What they are for |
 |---|---|
 | `main.rs`, `clock.rs`, `worker.rs` | The loop, the timing of frames, background work |
-| `config.rs`, `settings.rs` | The settings, their defaults and their window |
+| `config.rs`, `settings.rs`, `settings/` | The settings, their defaults and their window |
 | `dock.rs`, `peek.rs`, `stage.rs` | The dock, the previews of an app's windows, the animation of windows into it |
 | `bar.rs`, `tray.rs`, `menu.rs` | The menu bar, the tray icons, menus |
-| `appmenu.rs`, `uimenu.rs`, `office.rs`, `shipped.rs` | Finding the menus of other apps |
-| `control.rs`, `system.rs`, `links.rs`, `nearby.rs` | Control Center, and what it switches |
+| `own.rs` | The menus people make for themselves |
+| `control.rs`, `system.rs`, `links.rs`, `nearby.rs`, `power.rs` | Control Center, and what it switches |
+| `sure.rs` | The question before shutting down or restarting |
 | `search.rs`, `start.rs`, `index.rs` | The search, the list of apps in Start, the names of files |
 | `keys.rs`, `switch.rs` | The Windows key and Alt + Tab |
 | `notes.rs`, `popups.rs`, `banners.rs`, `toast.rs` | Notifications |
 | `screens.rs` | Other monitors |
 | `gpu.rs`, `skin.rs`, `float.rs`, `live.rs` | Drawing, materials, floating panes, the live picture behind the glass |
-| `fill.rs`, `tile.rs`, `zoom.rs` | Maximizing with room at the sides, tiling |
+| `fill.rs`, `tile.rs`, `zoom.rs`, `asks.rs` | Maximizing with room at the sides, tiling |
 | `level.rs`, `bright.rs` | The volume and brightness popup, brightness of every monitor |
 | `beat.rs`, `fade.rs`, `accent.rs` | Sound bars, fading, the accent color |
-| `handles.rs`, `sight.rs` | Menus from Windows' own table, and those that apps only draw |
-| `login.rs`, `update.rs` | Starting with Windows, updates |
+| `login.rs`, `admin.rs`, `update.rs` | Starting with Windows, administrator rights, updates |
+| `guard.rs` | Keeping the parts of Windows away that ours replace |
 | `icons.rs`, `clear.rs`, `mac.rs`, `glyph.rs` | Icons |
 | `win.rs` | Calls into Windows |
 | `installer/` | The installer and the uninstaller |

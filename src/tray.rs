@@ -571,10 +571,13 @@ fn windows() -> Vec<(u32, isize)> {
     unsafe {
         let _ = EnumWindows(Some(add), LPARAM(&mut v as *mut _ as isize));
         // Icons may also belong to windows that only take messages.
-        let mut last = None;
-        while let Ok(h) = FindWindowExW(Some(HWND_MESSAGE), last, None, None) {
+        // From one to the next: finding each anew starts at the first one every time.
+        let mut next = FindWindowExW(Some(HWND_MESSAGE), None, None, None);
+        // They may come and go meanwhile, so it must not go on for ever.
+        for _ in 0..20_000 {
+            let Ok(h) = next else { break };
             v.push((win::owner(h.0 as isize), h.0 as isize));
-            last = Some(h);
+            next = GetWindow(h, GW_HWNDNEXT);
         }
     }
     v
@@ -699,6 +702,58 @@ fn remembered() -> Vec<(String, u32, Option<[u8; 16]>, Vec<u8>)> {
     }
     out
 }
+/// What `remembered` gives, read anew only when Windows has written something there.
+#[derive(Default)]
+struct Memory {
+    /// The key, and what is signalled when it changes; None where that can't be had.
+    watch: Option<(
+        windows::Win32::System::Registry::HKEY,
+        windows::Win32::Foundation::HANDLE,
+    )>,
+    known: Option<Vec<(String, u32, Option<[u8; 16]>, Vec<u8>)>>,
+}
+impl Memory {
+    fn new() -> Self {
+        use windows::Win32::System::{Registry::*, Threading::CreateEventW};
+        let mut key = HKEY::default();
+        let path = w!("Control Panel\\NotifyIconSettings");
+        let watch = unsafe {
+            RegOpenKeyExW(HKEY_CURRENT_USER, path, None, KEY_READ, &mut key)
+                .ok()
+                .and_then(|_| CreateEventW(None, false, false, None))
+        };
+        let mut m = Self {
+            watch: watch.ok().map(|e| (key, e)),
+            known: None,
+        };
+        m.listen();
+        m
+    }
+    /// Windows says it once, so it has to be asked again each time.
+    fn listen(&mut self) {
+        use windows::Win32::System::Registry::*;
+        let what = REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET;
+        self.watch = self
+            .watch
+            .filter(|(key, e)| unsafe { RegNotifyChangeKeyValue(*key, true, what, Some(*e), true) }.is_ok());
+    }
+    /// Whether it had to be read.
+    fn look(&mut self) -> bool {
+        use windows::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject};
+        let new = self
+            .watch
+            .is_none_or(|(_, e)| unsafe { WaitForSingleObject(e, 0) } == WAIT_OBJECT_0);
+        if new {
+            // First of all, or a change while it is read would be missed.
+            self.listen();
+        }
+        if new || self.known.is_none() {
+            self.known = Some(remembered());
+            return true;
+        }
+        false
+    }
+}
 /// How long to wait after asking a program for the `n`th time.
 fn pause(n: u32) -> Duration {
     if n > 8 {
@@ -709,19 +764,34 @@ fn pause(n: u32) -> Duration {
 /// Compares the menu bar with the taskbar for as long as the program runs, and asks for what is missing.
 fn compare(ours: isize) {
     let mut asked: std::collections::HashMap<(u32, Id), (u32, Instant, bool)> = Default::default();
+    let (mut memory, mut running, mut have, mut round) = (Memory::new(), vec![], vec![], 0u32);
     loop {
         std::thread::sleep(Duration::from_millis(700));
-        let (running, have) = (win::processes(), HAVE.lock().unwrap().clone());
+        let now = HAVE.lock().unwrap().clone();
+        let new = memory.look() | (now != have);
+        have = now;
+        // An icon that comes the usual way is news already; this is for those that don't.
+        round = round.wrapping_add(1);
+        if new || round.is_multiple_of(3) {
+            running = win::processes();
+        }
         asked.retain(|k, _| running.iter().any(|p| p.0 == k.0));
         let mut all = None;
-        for (exe, number, guid, png) in remembered() {
-            for (pid, _) in running.iter().filter(|p| p.1 == exe) {
+        for (exe, number, guid, png) in memory.known.iter().flatten() {
+            let (number, guid) = (*number, *guid);
+            for (pid, _) in running.iter().filter(|p| p.1 == *exe) {
                 if guid.is_some() && have.iter().any(|h| h.2 == guid) {
                     break;
                 }
                 // Looking is not free either, for a program without an icon.
                 let key = (*pid, (0, number, guid));
                 if asked.get(&key).is_some_and(|(n, t, _)| t.elapsed() < pause(*n)) {
+                    continue;
+                }
+                // Its icon is there. Only for one that lacks it, all windows have to be looked through.
+                let is_there = |h: &Id| h.1 == number && win::owner(h.0 as i32 as isize) == *pid;
+                if guid.is_none() && have.iter().any(is_there) {
+                    asked.remove(&key);
                     continue;
                 }
                 let mut at = None;
@@ -734,10 +804,6 @@ fn compare(ours: isize) {
                             .filter(|w| w.0 == *pid)
                             .map(|w| w.1 as u32)
                             .collect();
-                        if mine.iter().any(|&w| have.iter().any(|h| (h.0, h.1) == (w, number))) {
-                            asked.remove(&key);
-                            continue;
-                        }
                         at = mine.into_iter().find(|&w| known((w, number, None)));
                         at.is_some()
                     }
@@ -751,7 +817,7 @@ fn compare(ours: isize) {
                 // It was asked twice and says nothing.
                 if n > 2
                     && let Some(w) = at
-                    && adopt(&exe, w, number, &png)
+                    && adopt(exe, w, number, png)
                 {
                     crate::config::log(&format!(
                         "{exe} does not send its tray icon again; using the one Windows keeps"
@@ -990,7 +1056,7 @@ pub fn start(proxy: EventLoopProxy<Event>) {
         return;
     }
     let badges = proxy.clone();
-    std::thread::spawn(move || {
+    crate::worker::lasting("tray", move || {
         match listen(
             Box::new(move |v| {
                 let _ = proxy.send_event(Event::Tray(v));
@@ -1005,7 +1071,7 @@ pub fn start(proxy: EventLoopProxy<Event>) {
                     crate::config::log(&format!("no badges: {e}"));
                 }
                 let h = h.0 as isize;
-                std::thread::spawn(move || compare(h));
+                crate::worker::lasting("tray check", move || compare(h));
             }
             Err(e) => {
                 crate::config::log(&format!("no tray icons: {e}"));
@@ -1099,6 +1165,20 @@ mod tests {
             b[32 + i * 2..34 + i * 2].copy_from_slice(&c.to_le_bytes());
         }
         b
+    }
+    #[test]
+    #[ignore]
+    fn what_is_remembered_is_read_once() {
+        let mut m = Memory::new();
+        assert!(m.look() && m.watch.is_some());
+        assert!(m.known.as_ref() == Some(&remembered()));
+        let t = Instant::now();
+        let again = (0..100).filter(|_| m.look()).count();
+        println!(
+            "MEMORY read {again} times more in 100 looks, {:?} each",
+            t.elapsed() / 100
+        );
+        assert!(again < 3);
     }
     #[test]
     fn icons_come_change_and_go() {

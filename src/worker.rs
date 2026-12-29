@@ -15,6 +15,8 @@ use winit::event_loop::EventLoopProxy;
 #[derive(Clone, Default, PartialEq)]
 pub struct Snapshot {
     pub windows: Vec<Win>,
+    /// What else lies between them; only glass shows it.
+    pub pieces: Vec<win::Piece>,
     pub foreground: isize,
     pub fullscreen: bool,
     /// The monitors a game or video covers.
@@ -70,24 +72,27 @@ impl Snapshot {
         !self.over(area).is_empty()
     }
     /// The windows that do, from the back to the front, without those another one hides there.
-    pub fn over(&self, area: (i32, i32, i32, i32)) -> Vec<Place> {
-        let mut v: Vec<&Win> = self
-            .windows
-            .iter()
-            .filter(|w| {
-                w.frame
-                    .is_some_and(|f| f.0 < area.2 && f.2 > area.0 && f.1 < area.3 && f.3 > area.1)
-            })
-            .collect();
-        v.sort_by_key(|w| w.z);
-        let full = v.iter().position(|w| {
-            w.frame
-                .is_some_and(|f| f.0 <= area.0 && f.1 <= area.1 && f.2 >= area.2 && f.3 >= area.3)
-        });
-        v.truncate(full.map_or(v.len(), |i| i + 1));
-        v.reverse();
-        v.into_iter().filter_map(|w| Some((w.hwnd, w.frame?))).collect()
+    pub fn over(&self, area: Area) -> Vec<Place> {
+        stacked(self.places().collect(), area)
     }
+    /// The same with everything else that is on the screen there.
+    pub fn over_all(&self, area: Area) -> Vec<Place> {
+        let pieces = self.pieces.iter().map(|p| (p.z, (p.hwnd, p.frame)));
+        stacked(self.places().chain(pieces).collect(), area)
+    }
+    fn places(&self) -> impl Iterator<Item = (usize, Place)> {
+        self.windows.iter().filter_map(|w| Some((w.z, (w.hwnd, w.frame?))))
+    }
+}
+/// Those of these windows that are in an area, from the back to the front, without what is hidden there.
+fn stacked(mut v: Vec<(usize, Place)>, a: Area) -> Vec<Place> {
+    v.retain(|(_, (_, f))| f.0 < a.2 && f.2 > a.0 && f.1 < a.3 && f.3 > a.1);
+    v.sort_by_key(|w| w.0);
+    let full = v
+        .iter()
+        .position(|(_, (_, f))| f.0 <= a.0 && f.1 <= a.1 && f.2 >= a.2 && f.3 >= a.3);
+    v.truncate(full.map_or(v.len(), |i| i + 1));
+    v.into_iter().rev().map(|w| w.1).collect()
 }
 
 /// A window and its frame.
@@ -108,6 +113,8 @@ pub fn among(mut w: Vec<Place>, new: Place, above: &[isize], a: Area) -> Vec<Pla
     w
 }
 
+/// What is behind a piece of glass, red first; None when the still wallpaper is all there is.
+pub type Picture = Option<Arc<Vec<u8>>>;
 /// What the live backdrop copies right now. The dock itself must never be in it, and it can't be
 /// kept out of a copy of the screen without vanishing from everyone's screenshots too.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -134,6 +141,15 @@ impl Live {
             }
             _ => self,
         }
+    }
+    /// Whether a picture made for this shows the same windows as `o` does, wherever they are by now.
+    pub fn alike(&self, o: &Self) -> bool {
+        let ids = |l: &Self| match l {
+            Self::Off => None,
+            Self::Wallpaper(_) | Self::Glance(_) => Some(vec![]),
+            Self::Windows(_, w) => Some(w.iter().map(|p| p.0).collect()),
+        };
+        ids(self) == ids(o)
     }
     /// The same as if this window weren't there.
     pub fn without(self, h: isize) -> Self {
@@ -171,14 +187,16 @@ pub enum Glass {
     /// The darker wallpaper behind a bar.
     Top(u8),
     Popup,
-    /// The menu beside a menu.
-    Side,
+    /// The menus beside a menu, by how far in they are; the first also is one over the search.
+    Side(u8),
     /// New notifications.
     Notes,
     /// The volume or the brightness.
     Level,
     /// Where a dragged window would go.
     Tile,
+    /// The question before the computer shuts down.
+    Sure,
 }
 
 /// One icon at 64, 128 and 256 px, so it stays sharp at every magnification.
@@ -225,22 +243,26 @@ impl Plain {
 
 pub enum Event {
     Snapshot(Snapshot),
+    /// A file was dropped onto a dock while we have administrator rights.
+    Dropped(std::path::PathBuf),
     Apps(Vec<App>),
     Icon(String, Art, Option<Icon>),
     /// The desktop picture of a monitor, sized to it.
     Wallpaper(Area, Arc<RgbaImage>),
-    /// A picture of what is behind the dock; None when the still wallpaper is all there is.
-    Live(Glass, Option<Vec<u8>>, (i32, i32, i32, i32)),
+    /// A picture of what is behind a piece of glass.
+    Live(Glass, Picture, (i32, i32, i32, i32)),
     /// A picture was chosen for the menu bar.
     Logo(String),
+    /// A file was chosen in the settings, for what it was asked for.
+    Picked(win::Ask, String),
+    /// Keys were pressed while the settings wait for a shortcut; None if it was given up.
+    Recorded(Option<Vec<u16>>),
+    /// An entry is tried out from the settings.
+    Do(crate::menu::Act),
     /// What the Control Center shows changed.
     Controls(Box<crate::system::State>),
     /// Networks and Bluetooth devices around.
     Links(crate::links::Links),
-    /// The menus of a window that draws its own.
-    Menus(isize, crate::uimenu::Seen),
-    /// One of them, read while it was open for a moment.
-    Grabbed(isize, usize, crate::uimenu::Got),
     /// The tray icons there are now.
     Tray(Vec<crate::tray::Icon>),
     /// A program has put a badge on a window's button in the taskbar, or taken it away: the window, the program, the badge.
@@ -262,8 +284,8 @@ pub enum Event {
     Update,
     /// Win + N, Windows' shortcut for its notifications.
     Center,
-    /// Win + A, Windows' shortcut for its quick settings, or Ctrl + Win + V for the sound in them (true).
-    Control(bool),
+    /// Win + A, Windows' shortcut for its quick settings, or one of those for a page of them.
+    Control(Option<crate::control::Page>),
     /// Alt + Tab.
     Switch(crate::keys::Switch),
     Notes(crate::notes::Notes),
@@ -278,6 +300,8 @@ pub struct Worker {
     icons: Sender<(String, Art)>,
     /// One for every piece of glass that has ever needed a live picture.
     slots: Mutex<HashMap<Glass, Slot>>,
+    /// Takes them to the thread that follows the windows for all of them.
+    eyes: Sender<crate::live::Eye>,
     quiet: bool,
 }
 #[derive(Default)]
@@ -287,21 +311,26 @@ struct Slot {
     busy: Arc<AtomicBool>,
     /// The picture that is up was lost, so the same one has to come again.
     again: Arc<AtomicBool>,
-    /// Sleeps while there is nothing to show.
-    thread: Option<std::thread::Thread>,
+    /// What the picture that is on its way was made for.
+    made: Arc<Mutex<Option<Live>>>,
 }
 
 impl Worker {
     pub fn start(proxy: EventLoopProxy<Event>, instance: isize) -> Self {
         let (icons, rx) = channel();
         let p = proxy.clone();
-        std::thread::spawn(move || watch(p, instance));
+        lasting("windows", move || watch(p, instance));
         let p = proxy.clone();
-        std::thread::spawn(move || load_icons(p, rx));
+        lasting("icons", move || load_icons(p, rx));
+        let (eyes, new) = channel();
+        let _ = std::thread::Builder::new()
+            .name("glass".into())
+            .spawn(move || crate::live::run(new));
         Self {
             proxy,
             icons,
             slots: Default::default(),
+            eyes,
             quiet: false,
         }
     }
@@ -318,6 +347,23 @@ impl Worker {
             s.busy.store(false, Ordering::Release);
         }
     }
+    /// Whether the picture that has just arrived shows what is wanted by now. One of the wallpaper that was still on
+    /// its way would flash up over a game. It is sent once more if not.
+    pub fn fits(&self, who: Glass) -> bool {
+        let slots = self.slots.lock().unwrap();
+        let Some(s) = slots.get(&who) else { return true };
+        let made = s.made.lock().unwrap().take();
+        let fits = made.is_none_or(|m| m.alike(&s.live.lock().unwrap()));
+        if !fits {
+            s.again.store(true, Ordering::Release);
+        }
+        fits
+    }
+    /// As if a picture made for this were on its way.
+    #[cfg(feature = "offscreen")]
+    pub fn made(&self, who: Glass, of: Live) {
+        *self.slots.lock().unwrap().entry(who).or_default().made.lock().unwrap() = Some(of);
+    }
     /// Has the live picture sent once more, even if nothing in it moves.
     pub fn again(&self, who: Glass) {
         if let Some(s) = self.slots.lock().unwrap().get(&who) {
@@ -331,27 +377,28 @@ impl Worker {
             return;
         }
         let s = slots.entry(who).or_insert_with(|| {
-            let mut s = Slot::default();
-            let (p, l, b, a) = (self.proxy.clone(), s.live.clone(), s.busy.clone(), s.again.clone());
+            let s = Slot::default();
             if !self.quiet {
-                // Every picture wakes the graphics card, and the darker top doesn't need as many as glass.
-                let least = Duration::from_millis(if matches!(who, Glass::Top(_)) { 31 } else { 0 });
-                let work = std::thread::spawn(move || {
-                    crate::live::run(l, b, a, least, move |px, area| {
+                let (p, made) = (self.proxy.clone(), s.made.clone());
+                let _ = self.eyes.send(crate::live::Eye {
+                    live: s.live.clone(),
+                    busy: s.busy.clone(),
+                    again: s.again.clone(),
+                    // Every picture wakes the graphics card, and the darker top doesn't need as many as glass.
+                    least: Duration::from_millis(if matches!(who, Glass::Top(_)) { 31 } else { 0 }),
+                    send: Box::new(move |px, area, of| {
+                        *made.lock().unwrap() = Some(of.clone());
                         p.send_event(Event::Live(who, px, area)).is_ok()
-                    })
+                    }),
                 });
-                s.thread = Some(work.thread().clone());
             }
             s
         });
         let mut live = s.live.lock().unwrap();
         if *live != want {
-            let slept = matches!(*live, Live::Off | Live::Glance(_));
             *live = want;
-            if let Some(t) = s.thread.as_ref().filter(|_| slept) {
-                t.unpark();
-            }
+            drop(live);
+            crate::live::moved();
         }
     }
     pub fn pick_logo(&self, owner: isize) {
@@ -372,16 +419,30 @@ impl Worker {
             }
         });
     }
+    /// Asks for a file or a folder; the answer comes as an event.
+    pub fn ask(&self, owner: isize, ask: win::Ask) {
+        if cfg!(feature = "offscreen") {
+            return println!("would ask for a file: {ask:?}");
+        }
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            win::com_init();
+            if let Some(p) = win::ask_file(owner, &ask) {
+                let _ = proxy.send_event(Event::Picked(ask, p));
+            }
+        });
+    }
     /// Full test only: loads icons, but looks at nothing on this PC.
     #[cfg(feature = "offscreen")]
     pub fn quiet(proxy: EventLoopProxy<Event>) -> Self {
         let (icons, rx) = channel();
         let p = proxy.clone();
-        std::thread::spawn(move || load_icons(p, rx));
+        lasting("icons", move || load_icons(p, rx));
         Self {
             proxy,
             icons,
             slots: Default::default(),
+            eyes: channel().0,
             quiet: true,
         }
     }
@@ -401,6 +462,11 @@ impl Worker {
     }
 }
 
+/// A thread that stays. Its name says in Windows' tools what it is that takes time.
+pub fn lasting(name: &str, work: impl FnOnce() + Send + 'static) {
+    let _ = std::thread::Builder::new().name(name.into()).spawn(work);
+}
+
 fn watch(proxy: EventLoopProxy<Event>, instance: isize) {
     win::com_init();
     let mut apps = win::installed_apps();
@@ -416,16 +482,16 @@ fn watch(proxy: EventLoopProxy<Event>, instance: isize) {
     // Sound, network and the recycle bin can take a while to answer, and windows can't wait for them.
     let status = Arc::new(Mutex::new(win::Status::default()));
     let to = status.clone();
-    std::thread::spawn(move || {
+    lasting("status", move || {
         win::com_init();
         loop {
             let s = win::status();
             *to.lock().unwrap() = s;
-            std::thread::sleep(Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(500));
         }
     });
     let (ring, rings) = std::sync::mpsc::sync_channel(1);
-    std::thread::spawn(move || win::window_changes(ring));
+    lasting("window news", move || win::window_changes(ring));
     let mut scan = Instant::now();
     let (mut dark, mut rare) = (false, None::<Instant>);
     // The window in front, and since when there has been none.
@@ -503,18 +569,21 @@ fn watch(proxy: EventLoopProxy<Event>, instance: isize) {
             || known.is_empty()
             || listed.is_none_or(|t: Instant| t.elapsed() > Duration::from_millis(90))
             || last.as_ref().is_none_or(|l| l.foreground != foreground);
-        let windows = match &last {
+        let (windows, pieces) = match &last {
             Some(l) if !all => {
                 let mut v = l.windows.clone();
                 // One that was gone comes back with more news than its place.
                 v.iter_mut()
                     .filter(|w| w.frame.is_some())
                     .for_each(|w| w.frame = win::frame(w.hwnd));
-                v
+                let mut p = l.pieces.clone();
+                p.iter_mut()
+                    .for_each(|p| p.frame = win::frame(p.hwnd).unwrap_or(p.frame));
+                (v, p)
             }
             _ => {
                 listed = Some(Instant::now());
-                win::list_windows(&apps, &mut known)
+                win::list_all(&apps, &mut known)
             }
         };
         // With several monitors a game may go on while something on another one is in front.
@@ -525,6 +594,7 @@ fn watch(proxy: EventLoopProxy<Event>, instance: isize) {
         };
         let snap = Snapshot {
             windows,
+            pieces,
             foreground,
             fullscreen: full.contains(&screen) || win::fullscreen(crate::search::in_front(foreground)),
             full,
@@ -545,26 +615,80 @@ fn watch(proxy: EventLoopProxy<Event>, instance: isize) {
     }
 }
 
+/// Loads icons, and once more whenever the program they are from was replaced.
 fn load_icons(proxy: EventLoopProxy<Event>, rx: Receiver<(String, Art)>) {
+    /// What is known about an icon that is in use.
+    struct Known {
+        arts: Vec<Art>,
+        /// None while it has none.
+        mark: Option<u64>,
+        stamp: Option<(std::path::PathBuf, std::time::SystemTime, u64)>,
+        tries: u32,
+    }
     win::com_init();
+    let mut known: HashMap<String, Known> = HashMap::new();
+    let mut looked = Instant::now();
+    let send = |id: &str, art: Art, raw: &Option<ColorImage>| {
+        let icon = raw.as_ref().map(|i| build_icon(i, art, id.starts_with("::")));
+        proxy.send_event(Event::Icon(id.into(), art, icon)).is_ok()
+    };
+    const OFTEN: Duration = Duration::from_secs(1);
     loop {
-        match rx.recv_timeout(Duration::from_secs(60)) {
+        match rx.recv_timeout(OFTEN.saturating_sub(looked.elapsed())) {
             Ok((id, art)) => {
-                let raw = match id.as_str() {
-                    TRASH => win::trash_icon(false),
-                    TRASH_FULL => win::trash_icon(true),
-                    _ => win::app_icon(&id),
+                let (raw, stamp) = match id.as_str() {
+                    TRASH => (win::trash_icon(false), None),
+                    TRASH_FULL => (win::trash_icon(true), None),
+                    _ => (win::app_icon(&id), win::icon_stamp(&id)),
                 };
-                let free = id.starts_with("::");
-                if proxy
-                    .send_event(Event::Icon(id, art, raw.map(|i| build_icon(&i, art, free))))
-                    .is_err()
-                {
+                if !send(&id, art, &raw) {
                     return;
                 }
+                let k = known.entry(id).or_insert_with(|| Known {
+                    arts: vec![],
+                    mark: None,
+                    stamp: None,
+                    tries: 0,
+                });
+                if !k.arts.contains(&art) {
+                    k.arts.push(art);
+                }
+                (k.mark, k.stamp) = (raw.as_ref().map(win::mark_of), stamp);
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(_) => return,
+        }
+        if looked.elapsed() < OFTEN {
+            continue;
+        }
+        looked = Instant::now();
+        for (id, k) in known.iter_mut().filter(|(id, _)| !id.starts_with("::")) {
+            let now = win::icon_stamp(id);
+            // While it is being replaced it may be gone, or only half there; and one that had none may get one.
+            let another = now.is_some() && now != k.stamp;
+            let again = k.mark.is_none() && k.tries < 5;
+            if !another && !again {
+                continue;
+            }
+            k.tries += again as u32;
+            let first = k.stamp.is_none();
+            let raw = if first {
+                win::app_icon(id)
+            } else {
+                win::new_app_icon(id, k.mark)
+            };
+            if raw.is_none() {
+                continue;
+            }
+            k.stamp = now;
+            let mark = raw.as_ref().map(win::mark_of);
+            if mark == k.mark {
+                continue;
+            }
+            k.mark = mark;
+            if !k.arts.iter().all(|a| send(id, *a, &raw)) {
+                return;
+            }
         }
     }
 }
@@ -841,6 +965,48 @@ fn over(dst: &mut RgbaImage, src: &RgbaImage, off: u32) {
 mod tests {
     use super::*;
     #[test]
+    fn glass_shows_every_window_there() {
+        let win = |hwnd, z, f| Win {
+            hwnd,
+            title: "".into(),
+            app: "".into(),
+            name: "".into(),
+            z,
+            frame: Some(f),
+        };
+        // A start page that is larger than the window it belongs to, as it lies over the dock.
+        let (main, page) = ((200, 150, 1600, 930), (0, 130, 1920, 1060));
+        let mut s = Snapshot {
+            windows: vec![win(1, 9, main), win(2, 12, (0, 0, 1920, 1080))],
+            pieces: vec![win::Piece {
+                hwnd: 3,
+                z: 5,
+                frame: page,
+            }],
+            ..Default::default()
+        };
+        let (dock, inside) = ((400, 1000, 1500, 1050), (300, 200, 600, 500));
+        assert_eq!(s.over_all(dock), [(3, page)]);
+        assert_eq!(s.over_all(inside), [(3, page)]);
+        // It hides no bar and no dock, and is behind what lies in front of it.
+        assert_eq!(s.over(dock), [(2, (0, 0, 1920, 1080))]);
+        s.pieces[0].z = 10;
+        assert_eq!(s.over_all(inside), [(1, main)]);
+        s.windows.pop();
+        assert!(!s.covers(dock));
+    }
+    #[test]
+    fn a_picture_is_known_by_the_windows_in_it() {
+        let (r, f) = ((0, 0, 100, 30), (0, 0, 1920, 1080));
+        let game = Live::Windows(r, vec![(5, f)]);
+        // It has moved since, which is no other picture yet.
+        assert!(game.alike(&Live::Windows(r, vec![(5, (3, 0, 1923, 1080))])));
+        assert!(Live::Wallpaper(r).alike(&Live::Glance(r)));
+        for o in [Live::Wallpaper(r), Live::Off, Live::Windows(r, vec![(5, f), (6, f)])] {
+            assert!(!game.alike(&o) && !o.alike(&game));
+        }
+    }
+    #[test]
     fn the_dark_top_lies_behind_every_window() {
         let (r, top) = ((5, 30, 950, 990), (9, (0, 0, 1920, 150)));
         assert_eq!(Live::Wallpaper(r).above_wallpaper(top), Live::Windows(r, vec![top]));
@@ -983,8 +1149,8 @@ mod tests {
             ),
             (
                 "plain text",
-                crate::gpu::plain_text(&px, w),
-                px.chunks(w * 4).flat_map(|r| crate::gpu::plain_text(r, w)).collect(),
+                crate::gpu::plain_copy(&px, w),
+                px.chunks(w * 4).flat_map(|r| crate::gpu::plain_copy(r, w)).collect(),
             ),
         ] {
             assert!(whole == each, "{n}");
@@ -1011,7 +1177,7 @@ mod tests {
             println!(
                 "COST {n}: readable {:.2} ms, plain_text {:.2} ms",
                 time(&|| readable(&px, true)),
-                time(&|| crate::gpu::plain_text(&px, w))
+                time(&|| crate::gpu::plain_copy(&px, w))
             );
         }
     }

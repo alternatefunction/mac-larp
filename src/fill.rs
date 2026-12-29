@@ -41,6 +41,13 @@ struct Known {
     since: Option<Instant>,
 }
 
+impl Known {
+    /// It was told a moment ago, or is about to be, and may not be there yet.
+    fn on_its_way(&self) -> bool {
+        self.told.is_some_and(|t| t.elapsed() < Duration::from_millis(400))
+    }
+}
+
 /// What becomes of a window that was just maximized.
 #[derive(PartialEq, Debug)]
 enum Turn {
@@ -74,7 +81,68 @@ pub fn filled(h: isize) -> bool {
 /// Which part of the free room it has because of us.
 pub fn spot(h: isize) -> Option<Spot> {
     let k = KNOWN.lock().unwrap().get(&h).copied()?;
-    near(k.filled?, area(h)).then_some(k.spot.unwrap_or(Spot::Fill))
+    (near(k.filled?, area(h)) || k.on_its_way()).then_some(k.spot.unwrap_or(Spot::Fill))
+}
+
+/// What a window that was given its place needs to get its own size back, also after we were started again.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Note {
+    window: isize,
+    program: String,
+    before: Area,
+    filled: Area,
+    spot: Spot,
+}
+fn notes() -> std::path::PathBuf {
+    crate::config::path().with_file_name("windows.json")
+}
+/// Writes it down a moment later, once for many changes.
+fn remember() {
+    static WAITS: AtomicBool = AtomicBool::new(false);
+    if win::AWAY != 0 || WAITS.swap(true, Relaxed) {
+        return;
+    }
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(1500));
+        WAITS.store(false, Relaxed);
+        let all: Vec<_> = KNOWN.lock().unwrap().iter().map(|(h, k)| (*h, *k)).collect();
+        let all: Vec<Note> = all
+            .into_iter()
+            .filter(|(h, _)| win::exists(*h))
+            .filter_map(|(h, k)| {
+                Some(Note {
+                    window: h,
+                    program: win::program_of(h),
+                    before: k.before?,
+                    filled: k.filled?,
+                    spot: k.spot.unwrap_or(Spot::Fill),
+                })
+            })
+            .collect();
+        if let Ok(b) = serde_json::to_vec(&all) {
+            let _ = std::fs::write(notes(), b);
+        }
+    });
+}
+/// Reads what the last run wrote down. A window's number may belong to another one by now, so its program counts too.
+pub fn recall() {
+    let old = std::fs::read(notes()).ok();
+    let old: Vec<Note> = old.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    for n in old {
+        if !win::exists(n.window) || win::program_of(n.window) != n.program {
+            continue;
+        }
+        KNOWN.lock().unwrap().entry(n.window).or_insert(Known {
+            before: Some(n.before),
+            filled: Some(n.filled),
+            spot: Some(n.spot),
+            ..Default::default()
+        });
+    }
+}
+/// Whether it can be pulled off its place: it was given one, or has all of the free room anyway.
+pub fn comes_off(h: isize) -> bool {
+    spot(h).is_some() || win::frame(h).is_some_and(|f| near(f, monitor(h).1))
 }
 
 /// The room between two windows side by side, in points: as much as at the sides.
@@ -198,8 +266,7 @@ pub fn way(h: isize, goal: Goal) -> Option<Way> {
 fn way_to(h: isize, goal: Goal) -> Option<Way> {
     let k = KNOWN.lock().unwrap().get(&h).copied().unwrap_or_default();
     let (now, seen) = (area(h), win::frame(h)?);
-    let there =
-        k.filled.is_some_and(|f| near(f, now)) || k.told.is_some_and(|t| t.elapsed() < Duration::from_millis(400));
+    let there = k.filled.is_some_and(|f| near(f, now)) || k.on_its_way();
     let had = k.filled.filter(|_| there).map(|_| k.spot.unwrap_or(Spot::Fill));
     let own = match (k.before, k.own) {
         (Some(b), _) if there => b,
@@ -214,18 +281,22 @@ fn way_to(h: isize, goal: Goal) -> Option<Way> {
     let spot = if let Goal::To(s) = goal { Some(s) } else { None };
     Some(Way { spot, had, own, ..way })
 }
+/// Notes where a window goes, so that the next key counts from there. It is told itself within this time.
+pub fn plan(h: isize, w: &Way, within: Duration) {
+    let mut all = KNOWN.lock().unwrap();
+    let k = all.entry(h).or_default();
+    (k.before, k.filled, k.spot) = if w.grow {
+        (Some(w.own), Some(w.set), w.spot)
+    } else {
+        (None, None, None)
+    };
+    (k.told, k.own) = (Some(Instant::now() + within), None);
+    drop(all);
+    remember();
+}
 /// Gives it the size at the end of its way. Doesn't wait for the program.
 pub fn arrive(h: isize, w: &Way) {
-    {
-        let mut all = KNOWN.lock().unwrap();
-        let k = all.entry(h).or_default();
-        (k.before, k.filled, k.spot) = if w.grow {
-            (Some(w.own), Some(w.set), w.spot)
-        } else {
-            (None, None, None)
-        };
-        (k.told, k.own) = (Some(Instant::now()), None);
-    }
+    plan(h, w, Duration::ZERO);
     let how = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS;
     let a = w.set;
     let _ = unsafe { SetWindowPos(win::hwnd(h), None, a.0, a.1, a.2 - a.0, a.3 - a.1, how) };
@@ -433,10 +504,15 @@ fn under_pointer(now: Area, (w, h): (i32, i32), at: (i32, i32)) -> Area {
 /// Gives a window that fills the screen its old size under the pointer. False if that can't be done; otherwise it
 /// has it when this returns, unless the program is slow.
 pub fn pull_off(h: isize, at: (i32, i32)) -> bool {
-    if spot(h).is_none() {
+    // Nobody may know its old size; then it gets a smaller one.
+    let goal = if spot(h).is_some() {
+        Goal::Back
+    } else if comes_off(h) {
+        Goal::Toggle
+    } else {
         return false;
-    }
-    let Some(way) = way(h, Goal::Back) else {
+    };
+    let Some(way) = way(h, goal) else {
         return false;
     };
     let size = (way.set.2 - way.set.0, way.set.3 - way.set.1);
@@ -524,6 +600,8 @@ pub fn heard(h: isize) {
             }
             None => k.fixed = win::exists(h),
         }
+        drop(all);
+        remember();
     });
 }
 
@@ -646,10 +724,9 @@ impl Sides {
         if win::AWAY != 0 {
             return;
         }
-        let gap = tiles.and_then(|t| t.gap).unwrap_or(room).to_bits();
+        let gap = room.to_bits();
         let other = ROOM.swap(gap, Relaxed) != gap && !self.now.is_empty();
         tile::set(tiles.filter(|_| on));
-        win::keep_snap_off(on && tiles.is_some());
         let want: Vec<(Area, i32)> = if on {
             on_these
                 .iter()

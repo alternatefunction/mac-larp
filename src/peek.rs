@@ -103,7 +103,7 @@ impl Peek {
         let s = win::screen();
         fit(
             n,
-            210.0 * sh.cfg.dock.peek_size,
+            210.0 * sh.cfg.previews,
             (s.right - s.left) as f32 / self.float.scale - 24.0,
         )
     }

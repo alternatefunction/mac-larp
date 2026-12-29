@@ -27,30 +27,22 @@ pub enum Act {
     /// Ends the programs, without asking them.
     Force(Vec<isize>),
     Minimize(Vec<isize>),
-    Zoom(isize),
     Keys(Vec<u16>),
     Pin(String, String),
     Unpin(String),
     EmptyTrash,
     Settings,
     Controls,
+    Search,
+    /// The Control Center; without it the Notification Center.
+    Center(bool),
     Lock,
     Sleep,
     Shutdown,
     Restart,
     Quit,
-    /// A message to a window that runs an entry of its own menu.
-    Command(isize, u32, usize, isize),
-    /// An entry of a menu the app draws itself, by its place.
-    Choose(isize, Vec<usize>),
     /// Puts a window there on the monitor at this point.
     Beside(isize, crate::tile::Spot, (i32, i32)),
-    /// An entry of a menu that was read off the screen, by the names on the way to it.
-    Read(isize, Vec<String>),
-    /// A button or page of an app, by its name.
-    Pick(isize, String),
-    /// A command of an Office program, and its shortcut.
-    Office(isize, crate::office::Kind, &'static str, &'static str),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -62,10 +54,10 @@ pub enum Entry {
         act: Option<Act>,
         check: bool,
     },
-    /// Opens to the side.
+    /// Opens beside this menu; what is in it is only made then.
     More {
         label: String,
-        items: Vec<Entry>,
+        rows: Vec<crate::own::Row>,
     },
 }
 
@@ -97,18 +89,11 @@ pub fn item(label: impl Into<String>, act: Act) -> Entry {
         check: false,
     }
 }
-pub fn keys(label: &str, hint: &'static str, k: &[u16]) -> Entry {
-    Entry::Item {
-        label: label.into(),
-        hint: hint.into(),
-        act: Some(Act::Keys(k.to_vec())),
-        check: false,
-    }
-}
-
 #[derive(Clone, PartialEq, Debug)]
 pub enum Owner {
     Bar(usize),
+    /// The menu beside another one, so many further in.
+    Side(usize),
     Dock,
     Control,
     /// The networks, opened from their own symbol.
@@ -117,14 +102,12 @@ pub enum Owner {
     Playing,
     Search,
     Notes,
-    /// Beside another menu, from this entry.
-    Side(usize),
 }
 
 pub enum Anchor {
     Below(i32, i32),
     Above(i32, i32),
-    /// Between these edges of the menu it belongs to, at this height.
+    /// Beside a menu with these edges, its first entry at this height.
     Beside(i32, i32, i32),
 }
 
@@ -151,11 +134,13 @@ pub struct Popup {
     /// Text size; rows grow with it.
     zoom: f32,
     hover: Option<usize>,
+    /// The entry whose menu is open beside this one.
+    mark: Option<usize>,
     /// Closed, but still fading out for so many seconds.
     fading: Option<f32>,
-    /// The entry whose menu is open beside this one.
-    pub mark: Option<usize>,
     since: Instant,
+    /// It was long enough on the entry it is on.
+    waited: bool,
     shift: bool,
     buttons: bool,
     dirty: bool,
@@ -189,9 +174,10 @@ impl Popup {
             scale: 1.0,
             zoom: 1.0,
             hover: None,
-            fading: None,
             mark: None,
+            fading: None,
             since: Instant::now(),
+            waited: false,
             shift: false,
             buttons: false,
             dirty: false,
@@ -212,21 +198,17 @@ impl Popup {
         let scr = win::screen();
         // Shrinks rather than running off the screen.
         let room = (scr.bottom - scr.top) as f32 / s - 24.0;
-        let z = sh.cfg.text.menus * (room / total(&entries, sh.cfg.text.menus)).min(1.0);
+        let z = sh.cfg.text.size * (room / total(&entries, sh.cfg.text.size)).min(1.0);
         self.zoom = z;
         let mut wide: f32 = 170.0 * z;
         for e in entries.iter().cloned().map(|e| e.with(true)) {
-            let e = if let Entry::More { label, .. } = e {
-                Entry::Item {
-                    label,
-                    hint: ">".into(),
-                    act: None,
-                    check: false,
-                }
-            } else {
-                e
+            // An arrow takes the room of a letter or two.
+            let words = match &e {
+                Entry::Item { label, hint, .. } => Some((label, hint.as_ref())),
+                Entry::More { label, .. } => Some((label, ">")),
+                Entry::Line => None,
             };
-            if let Entry::Item { label, hint, .. } = &e {
+            if let Some((label, hint)) = words {
                 let w = self.ctx.fonts_mut(|f| {
                     f.layout_no_wrap(label.clone(), gpu::font(13.5 * z), Color32::WHITE)
                         .size()
@@ -309,6 +291,12 @@ impl Popup {
             }
         }
     }
+    /// Closed for this long, it needs no memory for pictures.
+    pub fn rest(&mut self, gpu: &Gpu, after: std::time::Duration) {
+        if !win::is_shown(self.hwnd) {
+            self.surface.rest(gpu, &self.ctx, self.scale, after);
+        }
+    }
     pub fn fading(&self) -> bool {
         self.fading.is_some()
     }
@@ -363,41 +351,68 @@ impl Popup {
     }
 
     pub fn click(&mut self, c: (i32, i32)) -> Option<Act> {
-        let Some(Entry::Item { act, .. }) = self.row(c).map(|i| self.entries[i].clone().with(win::shift_down())) else {
+        let i = self.row(c)?;
+        if matches!(self.entries[i], Entry::More { .. }) {
+            // A click doesn't wait for it to open.
+            (self.hover, self.waited) = (Some(i), true);
+            return None;
+        }
+        let Entry::Item { act, .. } = self.entries[i].clone().with(win::shift_down()) else {
             return None;
         };
         self.close();
         act
     }
 
-    /// What should be open beside this menu: Some(None) means nothing.
+    /// What is to be open beside this menu from now on, and from which entry; Some(None) is nothing.
     pub fn beside(&self) -> Option<Option<(usize, Anchor, Vec<Entry>)>> {
-        // A moment, so that the way there may lead across other entries.
-        let i = self.hover?;
-        if self.mark == Some(i) || self.since.elapsed().as_millis() < 120 {
+        let i = self.hover.filter(|i| self.mark != Some(*i))?;
+        // The way to a menu that is open may lead across other entries.
+        let wait = if self.mark.is_some() { 220 } else { 110 };
+        if !self.waited && self.since.elapsed().as_millis() < wait {
             return None;
         }
-        let Entry::More { items, .. } = &self.entries[i] else {
+        let Entry::More { rows, .. } = &self.entries[i] else {
             return self.mark.is_some().then_some(None);
         };
         let y = MARGIN + PAD + self.entries[..i].iter().map(|e| height(e, self.zoom)).sum::<f32>();
-        let f = |v: f32| (v * self.scale) as i32;
+        let px = |v: f32| (v * self.scale) as i32;
         Some(Some((
             i,
             Anchor::Beside(
-                self.rect.0 + f(MARGIN + 3.0),
-                self.rect.0 + self.rect.2 - f(MARGIN + 3.0),
-                self.rect.1 + f(y),
+                self.rect.0 + px(MARGIN + 3.0),
+                self.rect.0 + self.rect.2 - px(MARGIN + 3.0),
+                self.rect.1 + px(y),
             ),
-            items.clone(),
+            crate::own::entries(rows),
         )))
+    }
+    /// The middle of an entry, on the screen.
+    #[cfg(feature = "offscreen")]
+    pub fn spot(&self, name: &str) -> Option<(i32, i32)> {
+        let i = self
+            .entries
+            .iter()
+            .position(|e| matches!(e, Entry::Item { label, .. } | Entry::More { label, .. } if label == name))?;
+        let y: f32 = self.entries[..i].iter().map(|e| height(e, self.zoom)).sum();
+        let (x, y) = (
+            MARGIN + 40.0,
+            MARGIN + PAD + y + height(&self.entries[i], self.zoom) / 2.0,
+        );
+        Some((
+            self.rect.0 + (x * self.scale) as i32,
+            self.rect.1 + (y * self.scale) as i32,
+        ))
+    }
+    pub fn mark(&self) -> Option<usize> {
+        self.mark
     }
     pub fn set_mark(&mut self, m: Option<usize>) {
         self.dirty |= self.mark != m;
         self.mark = m;
     }
 
-    /// `other` is whether the pointer is on the menu that belongs to this one.
+    /// `other` is whether the pointer is on another menu that belongs with this one.
     pub fn tick(&mut self, gpu: &Gpu, sh: &Shared, dt: f32, c: (i32, i32), other: bool) -> bool {
         if let Some(t) = &mut self.fading {
             *t += dt;
@@ -422,7 +437,7 @@ impl Popup {
         self.buttons = down;
         let hover = if other { None } else { self.row(c) };
         if hover != self.hover {
-            self.since = Instant::now();
+            (self.since, self.waited) = (Instant::now(), false);
         }
         self.dirty |= hover != self.hover;
         self.hover = hover;

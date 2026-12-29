@@ -237,7 +237,7 @@ fn ask(h: isize, at: At, off: (f32, f32)) {
     let to = TO.get_or_init(|| {
         let (to, all) = std::sync::mpsc::sync_channel::<Question>(1);
         std::thread::spawn(move || {
-            let ui = crate::uimenu::Asks::new();
+            let ui = crate::asks::Asks::new();
             let (mut last, mut seen) = (None, None::<(isize, Instant)>);
             while let Ok((h, at, off)) = all.recv() {
                 let same = |l: &(isize, (f32, f32))| l.0 == h && (l.1.0 - off.0).abs() + (l.1.1 - off.1).abs() < 6.0;
@@ -446,7 +446,7 @@ fn look(at: At) -> Option<Spot> {
         kind,
         at,
         off: (right, down),
-        full: kind == Kind::Title && fill::spot(h).is_some(),
+        full: kind == Kind::Title && fill::comes_off(h),
     })
 }
 
@@ -521,6 +521,7 @@ pub fn start() {
         if let Some(v) = std::fs::read(file()).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
             *LEARNED.lock().unwrap() = v;
         }
+        fill::recall();
         let _ = std::thread::Builder::new().name("zoom".into()).spawn(run);
     });
 }

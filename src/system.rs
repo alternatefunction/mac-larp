@@ -5,11 +5,13 @@ use crate::bright::Screen;
 use crate::win;
 use crate::worker::Event;
 use egui::ColorImage;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
+use windows::Devices::Enumeration::{DeviceInformation, DeviceInformationKind, DeviceInformationUpdate, DeviceWatcher};
 use windows::Devices::Radios::{Radio, RadioKind, RadioState};
 use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::{
@@ -26,7 +28,8 @@ use windows::Win32::System::Com::*;
 use windows::Win32::System::Power::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{GUID, HRESULT, IUnknown, Interface, PCWSTR, PWSTR, Result, w};
+use windows::core::{GUID, HRESULT, HSTRING, IUnknown, Interface, PCWSTR, PWSTR, Ref, Result, h, w};
+use windows_collections::IIterable;
 use winit::event_loop::EventLoopProxy;
 
 /// Something that plays sound.
@@ -51,6 +54,15 @@ pub struct State {
     pub others: HashMap<String, f32>,
     /// What the sound can come out of.
     pub outputs: Vec<Output>,
+    /// The microphones.
+    pub inputs: Vec<Output>,
+    /// Which of the ways to use the displays is on, as they are in `win::Project`, and how many displays there are.
+    pub project: Option<win::Project>,
+    pub screens: usize,
+    /// Wireless displays, those in use first.
+    pub casts: Vec<Output>,
+    /// Windows' power profiles.
+    pub power: Vec<Output>,
     /// The brightness from before the display was dimmed.
     pub dim: Option<f32>,
     pub volume: Option<(f32, bool)>,
@@ -158,6 +170,20 @@ pub enum Cmd {
     Outputs,
     /// It is to come out of this one.
     Output(String),
+    /// What microphones are there?
+    Inputs,
+    /// This one is to be used.
+    Input(String),
+    /// How are the displays used?
+    Screens,
+    /// They are to be used like this.
+    Project(win::Project),
+    /// Which wireless displays are around? Looks for them until it is told false.
+    Casts(bool),
+    /// What power profiles are there?
+    Powers,
+    /// This one is to be used.
+    Power(String),
     Mic(bool),
     Awake(bool),
     Dark(bool),
@@ -182,10 +208,14 @@ impl Cmd {
     }
 }
 
+/// A test says itself what there is, so what this PC has isn't told.
+#[cfg(feature = "offscreen")]
+pub static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn start(proxy: EventLoopProxy<Event>) -> Sender<Cmd> {
     let (tx, rx) = channel();
     let me = tx.clone();
-    std::thread::spawn(move || run(proxy, rx, me));
+    crate::worker::lasting("system", move || run(proxy, rx, me));
     tx
 }
 
@@ -346,6 +376,10 @@ fn run(proxy: EventLoopProxy<Event>, rx: Receiver<Cmd>, me: Sender<Cmd>) {
         if quiet || (only_front && !watching && !follows) {
             continue;
         }
+        #[cfg(feature = "offscreen")]
+        if TOLD.load(std::sync::atomic::Ordering::Relaxed) {
+            continue;
+        }
         if proxy.send_event(Event::Controls(Box::new(s.clone()))).is_err() {
             return;
         }
@@ -471,6 +505,9 @@ pub fn pretend(s: &mut State, c: &Cmd) {
         }
         Cmd::Volume(v) => s.volume = Some((v, false)),
         Cmd::Output(ref id) => s.outputs.iter_mut().for_each(|o| o.on = o.id == *id),
+        Cmd::Input(ref id) => s.inputs.iter_mut().for_each(|o| o.on = o.id == *id),
+        Cmd::Project(p) => s.project = Some(p),
+        Cmd::Power(ref id) => s.power.iter_mut().for_each(|o| o.on = o.id == *id),
         Cmd::Mute(on) => s.volume = s.volume.map(|v| (v.0, on)),
         Cmd::Mic(on) => s.mic = Some(on),
         Cmd::Awake(on) => s.awake = on,
@@ -588,12 +625,35 @@ fn apply(c: &Cmd, s: &mut State, fade: &mut Option<Fade>) -> Result<()> {
             }
         },
         Cmd::Mute(on) => unsafe { endpoint(eRender)?.SetMute(on, std::ptr::null())? },
-        Cmd::Outputs => s.outputs = outputs()?,
+        Cmd::Outputs => s.outputs = devices(eRender)?,
+        Cmd::Inputs => s.inputs = devices(eCapture)?,
+        Cmd::Input(ref id) => {
+            if win::AWAY == 0 {
+                hear(id)?;
+            }
+            s.inputs = devices(eCapture)?;
+        }
+        Cmd::Screens => (s.project, s.screens) = win::project(),
+        Cmd::Project(p) => {
+            let done = win::set_project(p);
+            (s.project, s.screens) = win::project();
+            done?;
+        }
+        Cmd::Powers => s.power = crate::power::all(),
+        Cmd::Power(ref id) => {
+            let done = crate::power::set(id);
+            s.power = crate::power::all();
+            done?;
+        }
+        Cmd::Casts(on) => {
+            let around = around(on)?;
+            s.casts = if on { casts(win::wireless(), around) } else { vec![] };
+        }
         Cmd::Output(ref id) => {
             if win::AWAY == 0 {
                 hear(id)?;
             }
-            s.outputs = outputs()?;
+            s.outputs = devices(eRender)?;
         }
         Cmd::Mic(on) => unsafe { endpoint(eCapture)?.SetMute(on, std::ptr::null())? },
         // Lasts as long as this thread, which is as long as mac larp.
@@ -678,8 +738,79 @@ pub fn mic() -> Option<bool> {
         .and_then(|v| unsafe { Ok(v.GetMute()?.as_bool()) })
         .ok()
 }
-/// Everything that is plugged in and plays sound, by name.
-fn outputs() -> Result<Vec<Output>> {
+/// Wireless displays that are around, by what Windows knows them by. It looks for them as long as this is kept.
+struct Finder {
+    found: Arc<Mutex<HashMap<String, String>>>,
+    watcher: DeviceWatcher,
+}
+impl Finder {
+    fn new() -> Result<Self> {
+        // What Windows' own list of displays to project to asks for, without those on a cable.
+        let ask = h!(
+            "System.Devices.DevObjectType:=5 AND System.Devices.Aep.ProtocolId:=\"{0407d24e-53de-4c9a-9ba1-9ced54641188}\" AND System.Devices.WiFiDirect.Services:~=\"Miracast\""
+        );
+        let none: IIterable<HSTRING> = Vec::<HSTRING>::new().into();
+        let watcher = DeviceInformation::CreateWatcherWithKindAqsFilterAndAdditionalProperties(
+            ask,
+            &none,
+            DeviceInformationKind::AssociationEndpoint,
+        )?;
+        let found: Arc<Mutex<HashMap<String, String>>> = Arc::default();
+        let (a, b) = (found.clone(), found.clone());
+        watcher.Added(&TypedEventHandler::new(move |_, d: Ref<DeviceInformation>| {
+            let d = d.ok()?;
+            a.lock().unwrap().insert(d.Id()?.to_string(), d.Name()?.to_string());
+            Ok(())
+        }))?;
+        // It only goes on looking while somebody listens to this, too.
+        watcher.Updated(&TypedEventHandler::new(|_, _: Ref<DeviceInformationUpdate>| Ok(())))?;
+        watcher.Removed(&TypedEventHandler::new(move |_, d: Ref<DeviceInformationUpdate>| {
+            b.lock().unwrap().remove(&d.ok()?.Id()?.to_string());
+            Ok(())
+        }))?;
+        watcher.Start()?;
+        Ok(Self { found, watcher })
+    }
+}
+impl Drop for Finder {
+    fn drop(&mut self) {
+        let _ = self.watcher.Stop();
+    }
+}
+thread_local! { static FINDER: RefCell<Option<Finder>> = const { RefCell::new(None) }; }
+/// Starts looking for wireless displays and gives those found up to now, or stops.
+fn around(on: bool) -> Result<Vec<(String, String)>> {
+    FINDER.with_borrow_mut(|f| {
+        if !on {
+            *f = None;
+            return Ok(vec![]);
+        }
+        if f.is_none() {
+            *f = Some(Finder::new()?);
+        }
+        let all = f.as_ref().unwrap().found.lock().unwrap();
+        Ok(all.iter().map(|(id, name)| (id.clone(), name.clone())).collect())
+    })
+}
+/// Those in use, and then the others around; one that is in use is no longer offered.
+fn casts(used: Vec<String>, around: Vec<(String, String)>) -> Vec<Output> {
+    let one = |id: String, name: String, on| Output {
+        id,
+        name,
+        glyph: "\u{EC15}",
+        on,
+    };
+    let mut rest: Vec<_> = around
+        .into_iter()
+        .filter(|(_, n)| !n.trim().is_empty() && !used.contains(n))
+        .collect();
+    rest.sort_by_cached_key(|(id, n)| (n.to_lowercase(), id.clone()));
+    let used = used.into_iter().map(|n| one(n.clone(), n, true));
+    used.chain(rest.into_iter().map(|(id, n)| one(id, n, false))).collect()
+}
+
+/// Everything that is plugged in and plays sound, or hears it, by name.
+fn devices(flow: EDataFlow) -> Result<Vec<Output>> {
     use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
     let id = |d: &IMMDevice| unsafe {
         let p = d.GetId()?;
@@ -690,10 +821,10 @@ fn outputs() -> Result<Vec<Output>> {
     unsafe {
         let all: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let now = all
-            .GetDefaultAudioEndpoint(eRender, eMultimedia)
+            .GetDefaultAudioEndpoint(flow, eMultimedia)
             .and_then(|d| id(&d))
             .unwrap_or_default();
-        let found = all.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+        let found = all.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)?;
         let mut v = vec![];
         for i in 0..found.GetCount()? {
             let d = found.Item(i)?;
@@ -707,6 +838,7 @@ fn outputs() -> Result<Vec<Output>> {
                 {
                     Ok(3) => "\u{E7F6}",
                     Ok(5) => "\u{E95B}",
+                    _ if flow == eCapture => "\u{E720}",
                     Ok(8 | 9) => "\u{E7F4}",
                     _ => "\u{E7F5}",
                 },
@@ -717,7 +849,7 @@ fn outputs() -> Result<Vec<Output>> {
         Ok(v)
     }
 }
-/// Has the sound come out of that device. Windows has no official way; this is what its own settings use.
+/// Has the sound come out of that device, or in, if it is a microphone. Windows has no official way; this is what its own settings use.
 fn hear(id: &str) -> Result<()> {
     const CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
     const POLICY: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
@@ -1126,7 +1258,7 @@ mod tests {
     #[ignore]
     fn windows_lets_us_choose_the_output() {
         win::com_init();
-        let all = outputs().unwrap();
+        let all = devices(eRender).unwrap();
         println!("OUTPUTS {all:?}");
         let role = |r| unsafe {
             let e: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
@@ -1138,8 +1270,35 @@ mod tests {
             return println!("OUTPUTS calls go to another device: left alone");
         }
         hear(&now).unwrap();
-        assert!(outputs().unwrap() == all);
+        assert!(devices(eRender).unwrap() == all);
         println!("OUTPUTS chosen");
+    }
+    /// Only reads and looks around; nothing is chosen.
+    #[test]
+    #[ignore]
+    fn windows_tells_of_microphones_and_displays() {
+        win::com_init();
+        let mics = devices(eCapture).unwrap();
+        println!("INPUTS {}, {} in use", mics.len(), mics.iter().filter(|m| m.on).count());
+        assert!(mics.is_empty() || mics.iter().filter(|m| m.on).count() == 1);
+        let (how, n) = win::project();
+        println!("SCREENS {n}, {how:?}, {} wireless", win::wireless().len());
+        assert!(n > 0);
+        for p in win::Project::ALL {
+            println!("SCREENS {p:?} possible: {}", win::can_project(p));
+        }
+        around(true).unwrap();
+        std::thread::sleep(Duration::from_secs(12));
+        println!("CASTS {}", around(true).unwrap().len());
+        assert!(around(false).unwrap().is_empty());
+    }
+    #[test]
+    fn a_wireless_display_in_use_is_listed_once_and_first() {
+        let around = [("2", "TV"), ("1", "bedroom"), ("3", " "), ("4", "Projector")];
+        let around = around.map(|(a, b)| (a.to_string(), b.to_string())).to_vec();
+        let v = casts(vec!["TV".into()], around);
+        let v: Vec<_> = v.iter().map(|o| (o.name.as_str(), o.on)).collect();
+        assert_eq!(v, [("TV", true), ("bedroom", false), ("Projector", false)]);
     }
     #[test]
     fn nothing_flickers_between_two_songs() {

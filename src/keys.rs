@@ -1,10 +1,11 @@
 // Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! The Windows key and Alt + Tab, caught before Windows sees them, for our own Start menu and window switcher.
+use crate::control::Page;
 use crate::win;
 use crate::worker::Event;
 use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
@@ -39,8 +40,8 @@ enum Out {
     Notes,
     /// Win + A, Windows' quick settings.
     Control,
-    /// Ctrl + Win + V, the sound in them.
-    Sound,
+    /// Ctrl + Win + V, Win + P or Win + K, a page of them.
+    Page(Page),
     /// Win + S or Win + Q, Windows' search: nothing happens.
     Search,
     Switch(Switch),
@@ -91,8 +92,21 @@ impl Keys {
         !std::mem::replace(&mut self.switching, true)
     }
     fn look(&mut self, k: u16, down: bool, w: With) -> Out {
-        if !down && let Some(i) = self.eaten.iter().position(|e| *e == k) {
-            self.eaten.swap_remove(i);
+        let out = self.decide(k, down, w);
+        // Seen going down it has to be seen going up as well, or it would stay down for every program: the last time it
+        // was let go may never have been heard of, such as on the lock screen.
+        if down && out == Out::Pass {
+            self.eaten.retain(|e| *e != k);
+        }
+        out
+    }
+    /// A key is let go. Whether Windows must not hear of it, because it never saw it go down.
+    fn let_go(&mut self, k: u16) -> bool {
+        let at = self.eaten.iter().position(|e| *e == k);
+        at.map(|i| self.eaten.swap_remove(i)).is_some()
+    }
+    fn decide(&mut self, k: u16, down: bool, w: With) -> Out {
+        if !down && self.let_go(k) {
             return Out::Swallow;
         }
         // Alt may be let go where we can't see it, such as on the lock screen.
@@ -153,10 +167,12 @@ impl Keys {
             return Out::CtrlEsc;
         }
         let instead = match VIRTUAL_KEY(k) {
-            VK_V if w.control && w.ctrl => Some(Out::Sound),
+            VK_V if w.control && w.ctrl => Some(Out::Page(Page::Sound)),
             _ if w.ctrl => None,
             VK_N if w.notes => Some(Out::Notes),
             VK_A if w.control => Some(Out::Control),
+            VK_P if w.control => Some(Out::Page(Page::Project)),
+            VK_K if w.control => Some(Out::Page(Page::Cast)),
             VK_S | VK_Q if w.search => Some(Out::Search),
             _ => None,
         };
@@ -243,14 +259,99 @@ static START: AtomicBool = AtomicBool::new(false);
 static SWITCH: AtomicBool = AtomicBool::new(false);
 static NOTES: AtomicBool = AtomicBool::new(false);
 static CONTROL: AtomicBool = AtomicBool::new(false);
-// When Windows' quick settings were hidden last: one opening is heard of more than once.
-thread_local! { static QUICK_AT: Cell<Option<Instant>> = const { Cell::new(None) }; }
+thread_local! {
+    // When Windows' quick settings and its notifications were hidden last: one opening is heard of more than once.
+    static QUICK_AT: Cell<Option<Instant>> = const { Cell::new(None) };
+    static CENTER_AT: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+/// Whether this is a new opening, and not the last one heard of again.
+fn opened_anew(last: &Cell<Option<Instant>>, now: Instant) -> bool {
+    let new = last
+        .get()
+        .is_none_or(|t| now.saturating_duration_since(t).as_millis() > 600);
+    if new {
+        last.set(Some(now));
+    }
+    new
+}
+/// The next Win + K is for Windows: only its own panel can connect to a wireless display.
+static THEIRS: AtomicBool = AtomicBool::new(false);
+pub fn let_cast() {
+    THEIRS.store(true, Relaxed);
+}
+/// The page of the Control Center that the keys held down ask for.
+fn page_held() -> Option<Page> {
+    if held(VK_CONTROL) {
+        return held(VK_V).then_some(Page::Sound);
+    }
+    [(VK_P, Page::Project), (VK_K, Page::Cast)]
+        .into_iter()
+        .find(|k| held(k.0))
+        .map(|k| k.1)
+}
 static VOLUME: AtomicBool = AtomicBool::new(false);
 static CHOOSE: AtomicBool = AtomicBool::new(false);
 /// The arrows, Enter and Esc go to the windows that are offered for a free place.
 pub fn choosing(on: bool) {
     CHOOSE.store(on, Relaxed);
 }
+/// Until when the next shortcut is only written down, in ms since `begin`; 0 is not at all. It always ends by itself, or
+/// nobody could type any more.
+static RECORD: AtomicU64 = AtomicU64::new(0);
+pub const RECORDS: Duration = Duration::from_secs(8);
+fn since_begin() -> u64 {
+    static BEGIN: OnceLock<Instant> = OnceLock::new();
+    BEGIN.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+/// Takes the next shortcut, whatever it does otherwise: it is told as an event, and nothing else hears of it.
+pub fn record(proxy: &EventLoopProxy<Event>) {
+    if win::AWAY != 0 {
+        return println!("would listen for a shortcut");
+    }
+    RECORD.store(since_begin() + RECORDS.as_millis() as u64, Relaxed);
+    begin(proxy);
+}
+pub fn stop_recording() {
+    RECORD.store(0, Relaxed);
+}
+/// The shortcut that is being recorded.
+#[derive(Default)]
+struct Recorder {
+    /// Which recording this is, by when it ends.
+    until: u64,
+    with: Vec<u16>,
+}
+impl Recorder {
+    fn begin(&mut self, until: u64) {
+        if self.until != until {
+            (self.until, self.with) = (until, vec![]);
+        }
+    }
+    /// Something is told once a key other than Ctrl, Shift, Alt and the Windows key is down.
+    fn look(&mut self, k: u16, down: bool) -> Option<Option<Vec<u16>>> {
+        use crate::own::{ALT, CTRL, SHIFT, WIN, held_with};
+        if let Some(m) = held_with(k) {
+            self.with.retain(|w| *w != m);
+            if down {
+                self.with.push(m);
+            }
+            return None;
+        }
+        if !down {
+            return None;
+        }
+        if k == VK_ESCAPE.0 && self.with.is_empty() {
+            return Some(None);
+        }
+        let mut v: Vec<u16> = [CTRL, WIN, ALT, SHIFT]
+            .into_iter()
+            .filter(|m| self.with.contains(m))
+            .collect();
+        v.push(k);
+        Some(Some(v))
+    }
+}
+thread_local! { static RECORDER: RefCell<Recorder> = RefCell::default(); }
 static PROXY: OnceLock<EventLoopProxy<Event>> = OnceLock::new();
 /// A key no keyboard has. Win + this is a shortcut of ours, because a real shortcut may bring its window to the
 /// front; it also keeps Windows' Start menu closed.
@@ -277,6 +378,36 @@ unsafe extern "system" fn on_key(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         if code == HC_ACTION as i32 {
             let k = (*(l.0 as *const KBDLLHOOKSTRUCT)).vkCode as u16;
+            let down = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+            let until = RECORD.load(Relaxed);
+            if until > 0 && since_begin() < until {
+                // What was held the last time has long been let go.
+                RECORDER.with_borrow_mut(|r| r.begin(until));
+                if !down {
+                    RECORDER.with_borrow_mut(|r| r.look(k, false));
+                    // Held since before, Windows knows it is down.
+                    return if KEYS.with_borrow_mut(|s| s.let_go(k)) {
+                        LRESULT(1)
+                    } else {
+                        CallNextHookEx(None, code, w, l)
+                    };
+                }
+                if let Some(keys) = RECORDER.with_borrow_mut(|r| r.look(k, true)) {
+                    RECORD.store(0, Relaxed);
+                    RECORDER.take();
+                    tell(Event::Recorded(keys));
+                }
+                KEYS.with_borrow_mut(|s| {
+                    if !s.eaten.contains(&k) {
+                        s.eaten.push(k);
+                    }
+                });
+                return LRESULT(1);
+            }
+            let theirs = down && k == VK_K.0 && THEIRS.swap(false, Relaxed);
+            if theirs {
+                win::let_quick();
+            }
             let with = With {
                 alt: held(VK_MENU),
                 ctrl: held(VK_CONTROL),
@@ -287,15 +418,11 @@ unsafe extern "system" fn on_key(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 start: START.load(Relaxed),
                 switch: SWITCH.load(Relaxed),
                 notes: NOTES.load(Relaxed),
-                control: CONTROL.load(Relaxed),
+                control: CONTROL.load(Relaxed) && !theirs,
                 volume: VOLUME.load(Relaxed),
                 search: win::replaces_search(),
                 choose: CHOOSE.load(Relaxed),
             };
-            let down = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-            if down && with.win && [VK_K.0, VK_P.0].contains(&k) {
-                win::let_quick();
-            }
             // Never borrowed while keys are sent: those come through here as well.
             let (out, first) = KEYS.with_borrow_mut(|s| {
                 let before = s.switching;
@@ -330,12 +457,13 @@ unsafe extern "system" fn on_key(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     tell(Event::Start);
                     return LRESULT(1);
                 }
-                Out::Notes | Out::Control | Out::Sound | Out::Search => {
+                Out::Notes | Out::Control | Out::Page(_) | Out::Search => {
                     // Windows never sees the letter, so it must not take the Windows key for a tap.
                     win::press(&[(BETWEEN, true), (BETWEEN, false)]);
                     match out {
                         Out::Notes => tell(Event::Center),
-                        Out::Control | Out::Sound => tell(Event::Control(out == Out::Sound)),
+                        Out::Control => tell(Event::Control(None)),
+                        Out::Page(p) => tell(Event::Control(Some(p))),
                         _ => {}
                     }
                     return LRESULT(1);
@@ -401,10 +529,9 @@ unsafe extern "system" fn on_front(_: HWINEVENTHOOK, event: u32, h: HWND, object
     }
     // Opened by something else than the keys, or by keys that a program run as administrator kept from us.
     if class == win::QUICK && CONTROL.load(Relaxed) {
-        if win::hide_quick() && QUICK_AT.get().is_none_or(|t| t.elapsed().as_millis() > 600) {
-            QUICK_AT.set(Some(Instant::now()));
+        if win::hide_quick() && QUICK_AT.with(|t| opened_anew(t, Instant::now())) {
             crate::config::detail(|| "Windows' quick settings came up and were hidden".into());
-            tell(Event::Control(held(VK_CONTROL) && held(VK_V)));
+            tell(Event::Control(page_held()));
         }
         return;
     }
@@ -416,9 +543,12 @@ unsafe extern "system" fn on_front(_: HWINEVENTHOOK, event: u32, h: HWND, object
     }
     win::hide_search();
     if event == EVENT_SYSTEM_FOREGROUND && NOTES.load(Relaxed) && win::is_center(h) {
-        crate::config::detail(|| "Windows' notification center came up and was hidden".into());
         win::unsee(h.0 as isize, true);
-        tell(Event::Center);
+        // Told again and again, ours would open and close by turns.
+        if CENTER_AT.with(|t| opened_anew(t, Instant::now())) {
+            crate::config::detail(|| "Windows' notification center came up and was hidden".into());
+            tell(Event::Center);
+        }
         return;
     }
     if START.load(Relaxed) && win::is_start(h) {
@@ -446,8 +576,13 @@ pub fn set(proxy: &EventLoopProxy<Event>, start: bool, switch: bool, notes: bool
     }
     VOLUME.store(volume, Relaxed);
     crate::level::set(proxy, volume);
-    // Test builds must not take the user's keys.
-    if win::AWAY != 0 || !(start || switch || notes || control || volume) || PROXY.get().is_some() {
+    if start || switch || notes || control || volume {
+        begin(proxy);
+    }
+}
+/// Listens to the keyboard from now on. Test builds must not take the user's keys.
+fn begin(proxy: &EventLoopProxy<Event>) {
+    if win::AWAY != 0 || PROXY.get().is_some() {
         return;
     }
     let _ = PROXY.set(proxy.clone());
@@ -507,6 +642,20 @@ mod tests {
         search: true,
         choose: false,
     };
+    #[test]
+    fn a_shortcut_is_written_down_as_it_is_pressed() {
+        let mut r = Recorder::default();
+        assert_eq!(r.look(VK_LSHIFT.0, true), None);
+        assert_eq!(r.look(VK_RCONTROL.0, true), None);
+        // Held down it repeats.
+        assert_eq!(r.look(VK_RCONTROL.0, true), None);
+        assert_eq!(r.look(VK_T.0, true), Some(Some(vec![VK_CONTROL.0, VK_SHIFT.0, VK_T.0])));
+        let mut r = Recorder::default();
+        r.look(VK_LWIN.0, true);
+        r.look(VK_LWIN.0, false);
+        assert_eq!(r.look(VK_F5.0, true), Some(Some(vec![VK_F5.0])));
+        assert_eq!(Recorder::default().look(VK_ESCAPE.0, true), Some(None), "given up");
+    }
     #[test]
     fn arrows_choose_only_while_windows_are_offered() {
         let (mut k, on) = (Keys::default(), With { choose: true, ..ON });
@@ -632,7 +781,7 @@ mod tests {
         k.look(win, true, With { ctrl: true, ..ON });
         assert_eq!(
             (k.look(v, true, held), k.look(v, true, held)),
-            (Out::Sound, Out::Swallow)
+            (Out::Page(Page::Sound), Out::Swallow)
         );
         assert_eq!(
             (k.look(v, false, held), k.look(win, false, ON)),
@@ -647,6 +796,62 @@ mod tests {
         ] {
             assert_eq!(k.look(v, true, w), Out::Pass);
         }
+    }
+
+    #[test]
+    fn no_key_stays_down() {
+        let (win, held) = (VK_LWIN.0, With { win: true, ..ON });
+        // The A of Win + A is let go where nobody hears of it. Typed later, it goes down and up.
+        let mut k = Keys::default();
+        k.look(win, true, ON);
+        assert_eq!(k.look(VK_A.0, true, held), Out::Control);
+        assert_eq!(
+            (k.look(VK_A.0, true, ON), k.look(VK_A.0, false, ON)),
+            (Out::Pass, Out::Pass)
+        );
+        // Ctrl alone while a shortcut is recorded, and then nothing.
+        k.eaten.push(VK_LCONTROL.0);
+        assert!(k.let_go(VK_LCONTROL.0) && !k.let_go(VK_LCONTROL.0));
+        let mut r = Recorder::default();
+        r.begin(1);
+        r.look(VK_LCONTROL.0, true);
+        r.begin(1);
+        assert_eq!(r.with, [VK_CONTROL.0]);
+        r.begin(2);
+        assert_eq!(r.look(VK_T.0, true), Some(Some(vec![VK_T.0])));
+    }
+    #[test]
+    fn windows_and_p_or_k_opens_a_page() {
+        let (win, held) = (VK_LWIN.0, With { win: true, ..ON });
+        for (key, page) in [(VK_P.0, Page::Project), (VK_K.0, Page::Cast)] {
+            let mut k = Keys::default();
+            k.look(win, true, ON);
+            assert_eq!(
+                (k.look(key, true, held), k.look(key, true, held)),
+                (Out::Page(page), Out::Swallow)
+            );
+            assert_eq!(
+                (k.look(key, false, held), k.look(win, false, ON)),
+                (Out::Swallow, Out::Pass)
+            );
+            // Typing, printing, other shortcuts, and the one time it is meant for Windows.
+            for w in [
+                ON,
+                With { ctrl: true, ..ON },
+                With { ctrl: true, ..held },
+                With { shift: true, ..held },
+                With { control: false, ..held },
+            ] {
+                assert_eq!((k.look(key, true, w), k.look(key, false, w)), (Out::Pass, Out::Pass));
+            }
+        }
+    }
+    #[test]
+    fn a_panel_of_windows_counts_once_each_time_it_opens() {
+        let (last, start) = (Cell::new(None), Instant::now());
+        let at = |ms| opened_anew(&last, start + Duration::from_millis(ms));
+        assert_eq!((at(0), at(30), at(500)), (true, false, false));
+        assert_eq!((at(900), at(1000)), (true, false));
     }
 
     #[test]

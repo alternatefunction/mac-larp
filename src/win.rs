@@ -1,8 +1,9 @@
 // Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! Everything that talks to Windows: windows, apps, icons, app bars, status, input.
 use egui::ColorImage;
+use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -35,6 +36,14 @@ pub struct App {
     pub target: String,
 }
 
+/// A window that belongs to an app without being one of its own: see `is_piece`.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Piece {
+    pub hwnd: isize,
+    /// Its place from the front, counted together with those of the apps.
+    pub z: usize,
+    pub frame: (i32, i32, i32, i32),
+}
 #[derive(Clone, Debug, PartialEq)]
 pub struct Win {
     pub hwnd: isize,
@@ -128,6 +137,7 @@ pub fn installed_apps() -> Vec<App> {
             if only_read(&id, page) || only_read(&target, page) || name.to_lowercase().contains("uninstall") {
                 continue;
             }
+            program_is(&id, &target, false);
             out.push(App { id, name, target });
         }
     }
@@ -153,7 +163,19 @@ fn only_says(what: std::fmt::Arguments) -> bool {
 }
 
 pub fn launch(id: &str) {
+    // Started like any other app, File Explorer would first come up a second time, only to have the first one open the
+    // window. Its shortcut asks that one right away.
+    if AWAY == 0 && id == EXPLORER && explorer_key() && !above_us(foreground()) {
+        return send_keys(&[0x5B, 0x45]);
+    }
     open(&shell_path(id));
+}
+/// Whether Win + E still opens File Explorer; it can be turned off.
+fn explorer_key() -> bool {
+    let off = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced");
+    let gone = reg_string(off, w!("DisabledHotkeys")).is_some_and(|s| s.to_uppercase().contains('E'));
+    let all = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer");
+    !gone && !reg_on(all, w!("NoWinKeys"))
 }
 
 /// Opens a file, folder or URI without blocking the UI.
@@ -210,7 +232,7 @@ pub fn verb(target: &str, verb: &'static str) {
         // Whatever opens may come to the front, also if another program does the opening.
         let _ = AllowSetForegroundWindow(ASFW_ANY);
         let (file, name) = (HSTRING::from(target.as_str()), HSTRING::from(verb));
-        if verb == "openas" {
+        if verb == "openas" && !is_admin() {
             let ask = OPENASINFO {
                 pcszFile: PCWSTR(file.as_ptr()),
                 pcszClass: PCWSTR::null(),
@@ -220,6 +242,13 @@ pub fn verb(target: &str, verb: &'static str) {
             return;
         }
         let properties = verb == "properties";
+        // What is opened from here gets no more rights than it would have in Explorer.
+        if is_admin() && !properties && verb != "runas" {
+            if let Err(e) = open_as_user(&target, "", verb) {
+                crate::config::log(&format!("could not open {target} without administrator rights: {e}"));
+            }
+            return;
+        }
         let mut info = SHELLEXECUTEINFOW {
             cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
             fMask: SEE_MASK_NOASYNC
@@ -420,7 +449,89 @@ fn bitmap_info(w: i32, h: i32) -> BITMAPINFO {
 }
 
 /// 256 px icon, premultiplied.
+/// The program that each app runs as, for those whose name doesn't say it.
+static PROGRAMS: std::sync::Mutex<BTreeMap<String, String>> = std::sync::Mutex::new(BTreeMap::new());
+/// Takes note of the program of an app.
+fn program_is(id: &str, exe: &str, runs: bool) {
+    if id == EXPLORER || Path::new(id).is_absolute() || !Path::new(exe).is_absolute() {
+        return;
+    }
+    let mut all = PROGRAMS.lock().unwrap();
+    // What it really runs as counts for more than what starts it.
+    if runs || !all.contains_key(id) {
+        all.insert(id.into(), exe.into());
+    }
+}
+fn icon_program(id: &str) -> Option<PathBuf> {
+    if Path::new(id).is_absolute() {
+        return Some(id.into());
+    }
+    PROGRAMS.lock().unwrap().get(id).map(PathBuf::from)
+}
+/// The icon in its file. Apps out of the Store have pictures instead.
+fn own_icon(id: &str, side: i32) -> Option<ColorImage> {
+    icon_program(id)
+        .filter(|_| !id.contains('!') || Path::new(id).is_absolute())
+        .and_then(|p| file_icon(&p, side))
+}
+/// Is another one once the program of an app was replaced or moved.
+pub fn icon_stamp(id: &str) -> Option<(PathBuf, std::time::SystemTime, u64)> {
+    let p = icon_program(id)?;
+    let m = std::fs::metadata(&p).ok()?;
+    Some((p, m.modified().ok()?, m.len()))
+}
+/// The icon in a program's own file. Windows goes on handing out the old one after an update, even when told.
+fn file_icon(exe: &Path, side: i32) -> Option<ColorImage> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut name = [0u16; 260];
+    let path: Vec<u16> = exe.as_os_str().encode_wide().collect();
+    name.get_mut(..path.len())
+        .filter(|n| n.len() < 260)?
+        .copy_from_slice(&path);
+    unsafe {
+        let mut icon = [HICON::default()];
+        PrivateExtractIconsW(&name, 0, side, side, Some(&mut icon), None, 0);
+        if icon[0].is_invalid() {
+            return None;
+        }
+        let mut ii = ICONINFO::default();
+        let ok = GetIconInfo(icon[0], &mut ii);
+        let _ = DestroyIcon(icon[0]);
+        ok.ok()?;
+        let r = bitmap_pixels(ii.hbmColor);
+        let _ = DeleteObject(ii.hbmColor.into());
+        let _ = DeleteObject(ii.hbmMask.into());
+        let (w, h, px) = r?;
+        Some(ColorImage::from_rgba_unmultiplied([w, h], &px))
+    }
+}
+/// An app's icon as it is now. A shortcut may have one of its own, so for those Windows is asked; if that says the same
+/// as before although the program is another one, `new_app_icon` knows better.
 pub fn app_icon(id: &str) -> Option<ColorImage> {
+    let shell = shell_icon(id);
+    let side = shell.as_ref().map_or(256, |i| i.width() as i32);
+    if shell.is_some() && !Path::new(id).is_absolute() {
+        return shell;
+    }
+    own_icon(id, side).or(shell)
+}
+/// Tells one icon from another without keeping it: a large one takes a quarter of a megabyte.
+pub fn mark_of(i: &ColorImage) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    (i.width(), i.as_raw()).hash(&mut h);
+    h.finish()
+}
+/// The same for a program that was just replaced; `old` is the mark of how it looked.
+pub fn new_app_icon(id: &str, old: Option<u64>) -> Option<ColorImage> {
+    let now = app_icon(id);
+    if now.is_none() || now.as_ref().map(mark_of) != old {
+        return now;
+    }
+    let side = now.as_ref().map_or(256, |i| i.width() as i32);
+    own_icon(id, side).or(now)
+}
+fn shell_icon(id: &str) -> Option<ColorImage> {
     unsafe {
         let f: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(shell_path(id)), None).ok()?;
         let get = |s: i32| {
@@ -647,7 +758,67 @@ fn under_desktop(all: &[isize], desktop: impl Fn(isize) -> bool) -> Vec<isize> {
     at.map_or(vec![], |i| all[i + 1..].to_vec())
 }
 
+/// Whether glass shows a window that is no app's own: some build what they show from several, such as a start page that
+/// lies over the main one. Not what anything can be seen through, or what is on top of everything.
+pub fn is_piece(h: HWND) -> bool {
+    unsafe {
+        if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+            return false;
+        }
+        let ex = WINDOW_EX_STYLE(GetWindowLongW(h, GWL_EXSTYLE) as u32);
+        if [WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_EX_NOREDIRECTIONBITMAP]
+            .iter()
+            .any(|f| ex.contains(*f))
+        {
+            return false;
+        }
+        if ex.contains(WS_EX_LAYERED) {
+            let (mut alpha, mut how) = (0, LAYERED_WINDOW_ATTRIBUTES_FLAGS::default());
+            let known = GetLayeredWindowAttributes(h, None, Some(&mut alpha), Some(&mut how)).is_ok();
+            if !known || how.contains(LWA_COLORKEY) || how.contains(LWA_ALPHA) && alpha < 255 {
+                return false;
+            }
+        }
+        let mut cloaked = 0u32;
+        let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut _ as _, 4);
+        // Hints and the like aren't worth a picture of their own.
+        cloaked == 0
+            && frame(h.0 as isize).is_some_and(|f| f.2 - f.0 >= 100 && f.3 - f.1 >= 100)
+            && !is_shell(h)
+            && !matches!(class(h).as_str(), "Progman" | "WorkerW")
+    }
+}
+/// Hides every window of ours at once.
+pub fn hide_ours() {
+    unsafe extern "system" fn each(h: HWND, _: LPARAM) -> BOOL {
+        unsafe {
+            let mut pid = 0;
+            let its = GetWindowThreadProcessId(h, Some(&mut pid));
+            if pid != std::process::id() || !IsWindowVisible(h).as_bool() {
+                return true.into();
+            }
+            // Those of other threads must not keep us waiting, and nobody would do it later for those of this one.
+            let _ = if its == thread() {
+                ShowWindow(h, SW_HIDE)
+            } else {
+                ShowWindowAsync(h, SW_HIDE)
+            };
+        }
+        true.into()
+    }
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(0));
+    }
+    next_picture();
+}
+
+/// The windows of apps.
+#[cfg(test)]
 pub fn list_windows(apps: &[App], known: &mut std::collections::HashMap<isize, App>) -> Vec<Win> {
+    list_all(apps, known).0
+}
+/// The windows of apps, and what else is behind glass.
+pub fn list_all(apps: &[App], known: &mut std::collections::HashMap<isize, App>) -> (Vec<Win>, Vec<Piece>) {
     unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
         unsafe { (*(l.0 as *mut Vec<isize>)).push(h.0 as isize) };
         true.into()
@@ -662,21 +833,35 @@ pub fn list_windows(apps: &[App], known: &mut std::collections::HashMap<isize, A
     } else {
         vec![]
     };
-    let mut out: Vec<Win> = all
+    let foreign = |h: isize| {
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(hwnd(h), Some(&mut pid)) };
+        pid != me
+    };
+    let (apps_own, rest): (Vec<_>, Vec<_>) = all
         .into_iter()
-        .filter(|&h| is_app_window(hwnd(h)))
-        .filter(|&h| {
-            let mut pid = 0;
-            unsafe {
-                GetWindowThreadProcessId(hwnd(h), Some(&mut pid));
-            }
-            pid != me
-        })
         .enumerate()
+        .filter(|w| unsafe { IsWindowVisible(hwnd(w.1)) }.as_bool() && foreign(w.1))
+        .partition(|w| is_app_window(hwnd(w.1)));
+    let pieces = rest
+        .into_iter()
+        .filter(|w| !under.contains(&w.1) && is_piece(hwnd(w.1)))
+        .filter_map(|(z, h)| {
+            Some(Piece {
+                hwnd: h,
+                z,
+                frame: frame(h)?,
+            })
+        })
+        .collect();
+    let mut out: Vec<Win> = apps_own
+        .into_iter()
         .map(|(z, h)| {
             let app = known.entry(h).or_insert_with(|| {
                 let (id, exe) = window_ids(hwnd(h));
-                resolve(id.as_deref(), &exe, apps)
+                let app = resolve(id.as_deref(), &exe, apps);
+                program_is(&app.id, &exe, true);
+                app
             });
             Win {
                 hwnd: h,
@@ -691,7 +876,7 @@ pub fn list_windows(apps: &[App], known: &mut std::collections::HashMap<isize, A
     known.retain(|h, _| out.iter().any(|w| w.hwnd == *h));
     // EnumWindows is in z-order, which changes with every click; the dock wants a stable order.
     out.sort_by_key(|w| w.hwnd);
-    out
+    (out, pieces)
 }
 
 /// Something other than places has changed since this was last taken back.
@@ -1213,21 +1398,6 @@ pub fn force_quit(windows: &[isize]) {
     }
 }
 
-/// Runs an entry of a window's own menu.
-pub fn command(h: isize, msg: u32, w: usize, l: isize) {
-    if only_says(format_args!("run entry {w} of a menu")) {
-        return;
-    }
-    unsafe {
-        let _ = PostMessageW(
-            Some(hwnd(h)),
-            msg,
-            windows::Win32::Foundation::WPARAM(w),
-            windows::Win32::Foundation::LPARAM(l),
-        );
-    }
-}
-
 /// Presses a shortcut in whatever app has the keyboard.
 pub fn send_keys(keys: &[u16]) {
     if only_says(format_args!("press {keys:X?}")) {
@@ -1415,6 +1585,117 @@ fn monitor_names() -> std::collections::HashMap<String, (String, String)> {
         }
     }
     out
+}
+/// The ways to use several displays, as Win + P has them.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Project {
+    First,
+    Same,
+    Extend,
+    Second,
+}
+impl Project {
+    pub const ALL: [Self; 4] = [Self::First, Self::Same, Self::Extend, Self::Second];
+    fn flag(self) -> windows::Win32::Devices::Display::SET_DISPLAY_CONFIG_FLAGS {
+        use windows::Win32::Devices::Display::*;
+        match self {
+            Self::First => SDC_TOPOLOGY_INTERNAL,
+            Self::Same => SDC_TOPOLOGY_CLONE,
+            Self::Extend => SDC_TOPOLOGY_EXTEND,
+            Self::Second => SDC_TOPOLOGY_EXTERNAL,
+        }
+    }
+}
+/// Every way from the graphics card to a display, and how they are used if Windows was asked for that.
+fn paths(
+    which: windows::Win32::Devices::Display::QUERY_DISPLAY_CONFIG_FLAGS,
+) -> Option<(
+    Vec<windows::Win32::Devices::Display::DISPLAYCONFIG_PATH_INFO>,
+    Option<Project>,
+)> {
+    use windows::Win32::Devices::Display::*;
+    let mut how = DISPLAYCONFIG_TOPOLOGY_ID::default();
+    let asks = which == QDC_DATABASE_CURRENT;
+    // A display may come between asking how many there are and asking for them.
+    for _ in 0..3 {
+        let (mut p, mut m) = (0, 0);
+        unsafe { GetDisplayConfigBufferSizes(which, &mut p, &mut m) }
+            .ok()
+            .ok()?;
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); p as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); m as usize];
+        let to = asks.then_some(&mut how as *mut _);
+        let e = unsafe { QueryDisplayConfig(which, &mut p, paths.as_mut_ptr(), &mut m, modes.as_mut_ptr(), to) };
+        if e == ERROR_INSUFFICIENT_BUFFER {
+            continue;
+        }
+        e.ok().ok()?;
+        paths.truncate(p as usize);
+        let how = match how {
+            DISPLAYCONFIG_TOPOLOGY_INTERNAL => Some(Project::First),
+            DISPLAYCONFIG_TOPOLOGY_CLONE => Some(Project::Same),
+            DISPLAYCONFIG_TOPOLOGY_EXTEND => Some(Project::Extend),
+            DISPLAYCONFIG_TOPOLOGY_EXTERNAL => Some(Project::Second),
+            _ => None,
+        };
+        return Some((paths, how));
+    }
+    None
+}
+/// How the displays are used, and how many are connected, whether they are used or not.
+pub fn project() -> (Option<Project>, usize) {
+    use windows::Win32::Devices::Display::*;
+    let how = paths(QDC_DATABASE_CURRENT).and_then(|p| p.1);
+    let there: std::collections::HashSet<_> = paths(QDC_ALL_PATHS)
+        .map_or(vec![], |p| p.0)
+        .iter()
+        .map(|p| p.targetInfo)
+        .filter(|t| t.targetAvailable.as_bool())
+        .map(|t| (t.adapterId.HighPart, t.adapterId.LowPart, t.id))
+        .collect();
+    (how, there.len())
+}
+/// Uses the displays like this from now on. Windows remembers how they were arranged that way before.
+pub fn set_project(p: Project) -> windows::core::Result<()> {
+    use windows::Win32::Devices::Display::*;
+    if AWAY != 0 {
+        println!("would use the displays like this: {p:?}");
+        return Ok(());
+    }
+    WIN32_ERROR(unsafe { SetDisplayConfig(None, None, SDC_APPLY | p.flag()) } as u32).ok()
+}
+/// Whether Windows could; changes nothing.
+#[cfg(test)]
+pub fn can_project(p: Project) -> bool {
+    use windows::Win32::Devices::Display::*;
+    unsafe { SetDisplayConfig(None, None, SDC_VALIDATE | p.flag()) == 0 }
+}
+/// The names of the wireless displays in use.
+pub fn wireless() -> Vec<String> {
+    use windows::Win32::Devices::Display::*;
+    let all = paths(QDC_ONLY_ACTIVE_PATHS).map_or(vec![], |p| p.0);
+    let names = all.iter().filter_map(|x| {
+        let mut t = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+        t.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+            size: size_of_val(&t) as u32,
+            adapterId: x.targetInfo.adapterId,
+            id: x.targetInfo.id,
+        };
+        if unsafe { DisplayConfigGetDeviceInfo(&mut t.header) } != 0
+            || t.outputTechnology != DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST
+        {
+            return None;
+        }
+        let n = &t.monitorFriendlyDeviceName;
+        let n = String::from_utf16_lossy(&n[..n.iter().position(|&c| c == 0).unwrap_or(n.len())]);
+        Some(if n.trim().is_empty() {
+            "Wireless Display".into()
+        } else {
+            n
+        })
+    });
+    names.collect()
 }
 /// Every monitor, the main one first and the others from left to right. `old` spares asking for their names again.
 pub fn displays(old: &[Display]) -> Vec<Display> {
@@ -1797,8 +2078,16 @@ pub fn stay_on_top(h: isize) {
         }
     }
 }
+/// Waits until Windows has put together what the screen shows next.
+pub fn next_picture() {
+    if AWAY == 0 {
+        let _ = unsafe { windows::Win32::Graphics::Dwm::DwmFlush() };
+    }
+}
 /// Gives the keyboard to one of our own windows.
 pub fn take_keyboard(h: isize) {
+    // A window that was still on its way to the front must not take it back.
+    CALLS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     // Without a key in between, letting go of Alt would open the menu of the app in front.
     send_keys(&[0xFF]);
     unsafe {
@@ -2240,7 +2529,52 @@ pub fn set_chrome(h: isize, through: bool) {
         if through {
             ex |= WS_EX_TRANSPARENT | WS_EX_LAYERED;
         }
-        SetWindowLongPtrW(hwnd(h), GWL_EXSTYLE, ex.0 as isize);
+        // What takes files goes on doing so.
+        let old = GetWindowLongPtrW(hwnd(h), GWL_EXSTYLE) & WS_EX_ACCEPTFILES.0 as isize;
+        SetWindowLongPtrW(hwnd(h), GWL_EXSTYLE, ex.0 as isize | old);
+    }
+}
+/// Takes files that are dropped onto a window. With administrator rights the usual way is closed to programs without
+/// them, such as Explorer, but this older one can be opened: https://learn.microsoft.com/windows/win32/shell/wm-dropfiles
+pub fn take_drops(h: isize, tell: impl Fn(PathBuf) + 'static) {
+    type Tell = Box<dyn Fn(PathBuf)>;
+    unsafe extern "system" fn hear(h: HWND, m: u32, a: WPARAM, b: LPARAM, _: usize, tell: usize) -> LRESULT {
+        unsafe {
+            match m {
+                WM_DROPFILES => {
+                    let drop = HDROP(a.0 as _);
+                    let files: Vec<PathBuf> = (0..DragQueryFileW(drop, u32::MAX, None))
+                        .map(|i| {
+                            let mut name = vec![0u16; DragQueryFileW(drop, i, None) as usize + 1];
+                            let n = DragQueryFileW(drop, i, Some(&mut name)) as usize;
+                            String::from_utf16_lossy(&name[..n]).into()
+                        })
+                        .collect();
+                    DragFinish(drop);
+                    files.into_iter().for_each(&*(tell as *const Tell));
+                    return LRESULT(0);
+                }
+                WM_NCDESTROY => {
+                    let _ = RemoveWindowSubclass(h, Some(hear), 1);
+                    drop(Box::from_raw(tell as *mut Tell));
+                }
+                _ => {}
+            }
+            DefSubclassProc(h, m, a, b)
+        }
+    }
+    // Windows sends the names along with this one, which has no name in its documentation.
+    const WM_COPYGLOBALDATA: u32 = 0x49;
+    unsafe {
+        let tell: Box<Tell> = Box::new(Box::new(tell));
+        let tell = Box::into_raw(tell);
+        if !SetWindowSubclass(hwnd(h), Some(hear), 1, tell as usize).as_bool() {
+            return drop(Box::from_raw(tell));
+        }
+        for m in [WM_DROPFILES, WM_COPYDATA, WM_COPYGLOBALDATA] {
+            let _ = ChangeWindowMessageFilterEx(hwnd(h), m, MSGFLT_ALLOW, None);
+        }
+        DragAcceptFiles(hwnd(h), true);
     }
 }
 /// Makes a window part of the desktop: behind all others, and clicks pass through it.
@@ -2435,10 +2769,22 @@ pub fn strip() -> Option<isize> {
 }
 /// Reserves `size` px at an edge so maximized windows stay clear; returns the strip.
 pub fn reserve(h: isize, edge: Edge, size: i32, registered: &mut bool) -> RECT {
+    /// What was asked for, on which screen, and what else was free there after that; and what came of it.
+    type Asked = ((Edge, i32, RECT, RECT), RECT);
+    static ASKED: std::sync::Mutex<BTreeMap<isize, Asked>> = std::sync::Mutex::new(BTreeMap::new());
     if AWAY != 0 {
         return edge.strip(screen(), size);
     }
-    unsafe {
+    // Explorer takes up to a tenth of a second for it and has every program look at the screen anew, so it is only
+    // asked for what is new.
+    let ask = || (edge, size, screen(), free());
+    if *registered
+        && let Some(a) = ASKED.lock().unwrap().get(&h)
+        && a.0 == ask()
+    {
+        return a.1;
+    }
+    let got = unsafe {
         let mut d = bar_data(h);
         if !*registered {
             *registered = SHAppBarMessage(ABM_NEW, &mut d) != 0;
@@ -2454,7 +2800,21 @@ pub fn reserve(h: isize, edge: Edge, size: i32, registered: &mut bool) -> RECT {
         d.rc = edge.strip(d.rc, size);
         SHAppBarMessage(ABM_SETPOS, &mut d);
         d.rc
+    };
+    ASKED.lock().unwrap().insert(h, (ask(), got));
+    got
+}
+/// What programs may use of the screen, as Windows sees it.
+fn free() -> RECT {
+    let mut i = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let s = screen();
+    unsafe {
+        let _ = GetMonitorInfoW(MonitorFromRect(&s, MONITOR_DEFAULTTONEAREST), &mut i);
     }
+    i.rcWork
 }
 pub fn unreserve(h: isize, registered: &mut bool) {
     if std::mem::take(registered) {
@@ -2567,12 +2927,31 @@ fn taskbar_state(auto: bool) {
         SHAppBarMessage(ABM_SETSTATE, &mut d);
     }
 }
+/// The program of one of Windows' own windows, in small letters. They stay for as long as Windows runs and are looked
+/// through a few times a second, and it takes longest to ask for that.
+fn core_program(h: HWND) -> String {
+    static KNOWN: std::sync::Mutex<BTreeMap<isize, (u32, String)>> = std::sync::Mutex::new(BTreeMap::new());
+    let (id, mut pid) = (h.0 as isize, 0);
+    unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+    if let Some(k) = KNOWN.lock().unwrap().get(&id)
+        && k.0 == pid
+    {
+        return k.1.clone();
+    }
+    let p = program_of(id).to_lowercase();
+    let mut known = KNOWN.lock().unwrap();
+    // Those that are gone don't pile up.
+    if known.len() > 200 {
+        known.clear();
+    }
+    if !p.is_empty() {
+        known.insert(id, (pid, p.clone()));
+    }
+    p
+}
 /// Whether this is the window of Windows' own Start menu.
 pub fn is_start(h: HWND) -> bool {
-    class(h) == "Windows.UI.Core.CoreWindow"
-        && program_of(h.0 as isize)
-            .to_lowercase()
-            .ends_with("\\startmenuexperiencehost.exe")
+    class(h) == "Windows.UI.Core.CoreWindow" && core_program(h).ends_with("\\startmenuexperiencehost.exe")
 }
 /// Windows' Start menu or taskbar, or the search that takes the keyboard whenever the Start menu opens.
 pub fn is_shell(h: HWND) -> bool {
@@ -2580,7 +2959,7 @@ pub fn is_shell(h: HWND) -> bool {
     c == "Shell_TrayWnd"
         || c == SWITCHER
         || c == "ForegroundStaging"
-        || c == "Windows.UI.Core.CoreWindow" && opens_with_start(&program_of(h.0 as isize))
+        || c == "Windows.UI.Core.CoreWindow" && opens_with_start(&core_program(h))
 }
 /// The class of the window that Windows' own Alt + Tab is in, and its Win + Tab.
 pub const SWITCHER: &str = "XamlExplorerHostIslandWindow";
@@ -2633,6 +3012,7 @@ pub fn replace_search(on: bool) {
 pub fn give_search_back() {
     if AWAY == 0 {
         SEARCH.store(false, std::sync::atomic::Ordering::Relaxed);
+        crate::guard::settle();
         each_core(|h| {
             if is_search(h) && !unsafe { IsWindowVisible(h) }.as_bool() {
                 let _ = unsafe { ShowWindowAsync(h, SW_SHOWNOACTIVATE) };
@@ -2677,9 +3057,10 @@ pub fn hide_quick() -> bool {
     }
     there
 }
-/// Casting and choosing the screens are in there, too.
+/// Connecting to a wireless display is in there, too. Windows only makes their window when it is wanted, so it
+/// needn't be there yet.
 pub fn let_quick() {
-    if quick().is_some() {
+    if AWAY == 0 {
         *QUICK_OK.lock().unwrap() = Some(std::time::Instant::now());
         give_quick_back();
     }
@@ -2693,9 +3074,7 @@ pub fn give_quick_back() {
 pub fn is_center(h: HWND) -> bool {
     !shows_notices(h)
         && class(h) == "Windows.UI.Core.CoreWindow"
-        && program_of(h.0 as isize)
-            .to_lowercase()
-            .ends_with("\\shellexperiencehost.exe")
+        && core_program(h).ends_with("\\shellexperiencehost.exe")
 }
 /// Makes it invisible in advance, because ours takes its place, or gives it back.
 pub fn hide_center(hide: bool) {
@@ -2708,7 +3087,7 @@ pub fn hide_center(hide: bool) {
     }
 }
 pub fn is_search(h: HWND) -> bool {
-    class(h) == "Windows.UI.Core.CoreWindow" && opens_with_start(&program_of(h.0 as isize)) && !is_start(h)
+    class(h) == "Windows.UI.Core.CoreWindow" && opens_with_start(&core_program(h)) && !is_start(h)
 }
 /// Every window of the kind that the parts of Windows itself have.
 fn each_core(mut f: impl FnMut(HWND)) {
@@ -2814,6 +3193,43 @@ pub fn hide_taskbar(first: bool) {
         }
     }
 }
+/// Where it is written down whether the taskbar hid by itself before us. Windows saves that setting, so when the PC is
+/// switched off while we run, ours would be taken for the user's own the next time.
+fn taskbar_note() -> PathBuf {
+    crate::config::path().with_file_name("taskbar.txt")
+}
+fn was_theirs(now: bool, note: Option<&str>) -> bool {
+    // If it is off by now, the user or we have put it back since.
+    now && note.map(str::trim) != Some("0")
+}
+/// Whether the taskbar hides by itself because the user wants it to.
+pub fn users_autohide() -> bool {
+    let note = std::fs::read_to_string(taskbar_note()).ok();
+    was_theirs(taskbar_autohide(), note.as_deref())
+}
+pub fn note_autohide(auto: bool) {
+    if AWAY == 0 {
+        let _ = std::fs::write(taskbar_note(), if auto { "1" } else { "0" });
+    }
+}
+#[cfg(test)]
+#[test]
+fn our_hidden_taskbar_is_not_taken_for_the_users() {
+    assert!(was_theirs(true, None) && was_theirs(true, Some("1")));
+    assert!(!was_theirs(true, Some("0\n")) && !was_theirs(false, Some("1")) && !was_theirs(false, None));
+}
+/// Calls this when the user signs out or the PC is switched off, as programs just end then.
+pub fn at_sign_out(h: isize, f: fn()) {
+    unsafe extern "system" fn hear(h: HWND, m: u32, a: WPARAM, b: LPARAM, _: usize, f: usize) -> LRESULT {
+        unsafe {
+            if m == WM_ENDSESSION && a.0 != 0 {
+                std::mem::transmute::<usize, fn()>(f)();
+            }
+            DefSubclassProc(h, m, a, b)
+        }
+    }
+    let _ = unsafe { SetWindowSubclass(hwnd(h), Some(hear), 2, f as usize) };
+}
 pub fn restore_taskbar(was_auto: bool) {
     for h in taskbars() {
         unsafe {
@@ -2821,6 +3237,7 @@ pub fn restore_taskbar(was_auto: bool) {
         }
     }
     taskbar_state(was_auto);
+    let _ = std::fs::remove_file(taskbar_note());
 }
 
 /// Waits for a program to end, however it ends; gives its exit code.
@@ -3003,43 +3420,49 @@ pub fn checks(x: i32, y: i32, w: i32, h: i32) -> Vec<u8> {
         .collect()
 }
 
-/// Draws a window into `out`, a picture of the screen from `x`, `y`, whatever else covers it.
-pub fn paint_window(window: isize, out: &mut [u8], (x, y, w, h): (i32, i32, i32, i32)) -> bool {
+/// The part of a window that is in `area` of the screen (left, top, width and height), whatever else covers it, and
+/// where that is: left, top, right and bottom.
+pub fn window_part(window: isize, (x, y, w, h): (i32, i32, i32, i32)) -> Option<((i32, i32, i32, i32), Vec<u8>)> {
     let win = hwnd(window);
     let mut r = RECT::default();
-    if unsafe { GetWindowRect(win, &mut r) }.is_err() {
-        return false;
-    }
+    unsafe { GetWindowRect(win, &mut r) }.ok()?;
     (r.left, r.right) = (r.left - AWAY, r.right - AWAY);
     let seen = frame(window).unwrap_or((r.left, r.top, r.right, r.bottom));
     let (l, t, right, b) = (seen.0.max(x), seen.1.max(y), seen.2.min(x + w), seen.3.min(y + h));
     if l >= right || t >= b {
-        return false;
+        return None;
     }
     // 2: as composed by Windows, which also works for programs that draw with the GPU.
     let wide = r.right - r.left;
-    let Some(px) = picture(wide, r.bottom - r.top, |dc| unsafe {
+    let px = picture(wide, r.bottom - r.top, |dc| unsafe {
         PrintWindow(win, dc, PRINT_WINDOW_FLAGS(2)).as_bool()
-    }) else {
-        return false;
-    };
+    })?;
     let n = (right - l) as usize * 4;
-    let rows = || {
-        (t..b).map(|j| {
-            (
-                (((j - r.top) * wide + l - r.left) * 4) as usize,
-                (((j - y) * w + l - x) * 4) as usize,
-            )
-        })
-    };
+    let part: Vec<u8> = (t..b)
+        .flat_map(|j| &px[(((j - r.top) * wide + l - r.left) * 4) as usize..][..n])
+        .copied()
+        .collect();
     // Windows that refuse to be copied come out black.
-    if rows().all(|(from, _)| px[from..from + n].iter().all(|&c| c == 0)) {
-        return false;
+    part.iter().any(|&c| c != 0).then_some(((l, t, right, b), part))
+}
+/// Lays such a part over `out`, a picture of `area`, as far as it is in it.
+pub fn lay_part(out: &mut [u8], area: (i32, i32, i32, i32), at: (i32, i32, i32, i32), part: &[u8]) {
+    let (l, r) = (at.0.max(area.0), at.2.min(area.0 + area.2));
+    if l >= r {
+        return;
     }
-    for (from, to) in rows() {
-        out[to..to + n].copy_from_slice(&px[from..from + n]);
+    let n = (r - l) as usize * 4;
+    for y in at.1.max(area.1)..at.3.min(area.1 + area.3) {
+        let from = (((y - at.1) * (at.2 - at.0) + l - at.0) * 4) as usize;
+        let to = (((y - area.1) * area.2 + l - area.0) * 4) as usize;
+        out[to..to + n].copy_from_slice(&part[from..from + n]);
     }
-    true
+}
+/// Draws a window into `out`, a picture of `area`, whatever else covers it.
+pub fn paint_window(window: isize, out: &mut [u8], area: (i32, i32, i32, i32)) -> bool {
+    window_part(window, area)
+        .map(|(at, px)| lay_part(out, area, at, &px))
+        .is_some()
 }
 
 /// Whether the desktop has no icons, by its own menu. Something solid may lie over the wallpaper then.
@@ -3157,6 +3580,22 @@ pub fn wallpaper_path() -> String {
     }
     String::from_utf16_lossy(&b[..b.iter().position(|&c| c == 0).unwrap_or(0)])
 }
+/// Whether a number in the settings of this user is there and isn't 0.
+fn reg_on(key: PCWSTR, name: PCWSTR) -> bool {
+    let (mut v, mut n) = (0u32, 4u32);
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key,
+            name,
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut v as *mut _ as _),
+            Some(&mut n),
+        )
+    };
+    read.is_ok() && v != 0
+}
 
 // ------------------------------------------------------------------ registry and status
 
@@ -3238,6 +3677,107 @@ pub fn run_as_admin(args: &str) {
         }
     }
 }
+/// Starts another copy of this program with administrator rights, if the user allows it.
+pub fn start_as_admin(args: &str) -> bool {
+    com_init();
+    let exe = HSTRING::from(std::env::current_exe().unwrap_or_default().as_path());
+    let args = HSTRING::from(args);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC,
+        hwnd: unsafe { GetForegroundWindow() },
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(exe.as_ptr()),
+        lpParameters: PCWSTR(args.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut info) }.is_ok()
+}
+/// Something about the rights this program runs with.
+fn rights<T: Default>(what: windows::Win32::Security::TOKEN_INFORMATION_CLASS) -> Option<T> {
+    use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY};
+    let (mut t, mut v, mut n) = (HANDLE::default(), T::default(), 0);
+    unsafe {
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut t).ok()?;
+        let r = GetTokenInformation(t, what, Some(&mut v as *mut _ as _), size_of::<T>() as u32, &mut n);
+        let _ = CloseHandle(t);
+        r.ok().map(|_| v)
+    }
+}
+/// Whether this program has administrator rights.
+pub fn is_admin() -> bool {
+    use windows::Win32::Security::{TOKEN_ELEVATION, TokenElevation};
+    static IS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IS.get_or_init(|| rights::<TOKEN_ELEVATION>(TokenElevation).is_some_and(|e| e.TokenIsElevated != 0))
+}
+/// Whether the program of a window has administrator rights and we don't.
+pub fn above_us(h: isize) -> bool {
+    use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+    if is_admin() {
+        return false;
+    }
+    let (mut t, mut e, mut n) = (HANDLE::default(), TOKEN_ELEVATION::default(), 0);
+    unsafe {
+        let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, owner(h)) else {
+            return false;
+        };
+        let token = OpenProcessToken(p, TOKEN_QUERY, &mut t);
+        let _ = CloseHandle(p);
+        if let Err(e) = token {
+            // Windows doesn't even let us ask.
+            return e.code() == ERROR_ACCESS_DENIED.to_hresult();
+        }
+        let size = size_of::<TOKEN_ELEVATION>() as u32;
+        let r = GetTokenInformation(t, TokenElevation, Some(&mut e as *mut _ as _), size, &mut n);
+        let _ = CloseHandle(t);
+        r.is_ok() && e.TokenIsElevated != 0
+    }
+}
+/// Whether this very user can have them. Anybody else's would come with the settings and the folders of somebody else.
+pub fn can_be_admin() -> bool {
+    use windows::Win32::Security::{TOKEN_ELEVATION_TYPE, TokenElevationType, TokenElevationTypeLimited};
+    static CAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CAN.get_or_init(|| {
+        is_admin() || rights::<TOKEN_ELEVATION_TYPE>(TokenElevationType).is_some_and(|t| t == TokenElevationTypeLimited)
+    })
+}
+/// Has Explorer open something, which has no administrator rights, so that it gets none from us.
+pub fn open_as_user(file: &str, args: &str, verb: &str) -> windows::core::Result<()> {
+    use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, IDispatch, IServiceProvider};
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::core::BSTR;
+    com_init();
+    let text = |s: &str| VARIANT::from(BSTR::from(s));
+    unsafe {
+        let all: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
+        let (none, mut h) = (VARIANT::default(), 0);
+        let desktop = all.FindWindowSW(&none, &none, SWC_DESKTOP, &mut h, SWFO_NEEDDISPATCH)?;
+        let browser: IShellBrowser = desktop
+            .cast::<IServiceProvider>()?
+            .QueryService(&SID_STopLevelBrowser)?;
+        let view: IDispatch = browser.QueryActiveShellView()?.GetItemObject(SVGIO_BACKGROUND)?;
+        let shell: IShellDispatch2 = view.cast::<IShellFolderViewDual>()?.Application()?.cast()?;
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        shell.ShellExecute(
+            &BSTR::from(file),
+            &text(args),
+            &none,
+            &text(verb),
+            &VARIANT::from(SW_SHOWNORMAL.0),
+        )
+    }
+}
+/// With administrator rights Windows keeps from us what ordinary programs send. These do no harm: that Explorer has
+/// started anew, and the installer's request to quit.
+pub fn hear_everybody() {
+    if is_admin() {
+        unsafe {
+            let _ = ChangeWindowMessageFilter(WM_CLOSE, MSGFLT_ADD);
+            let _ = ChangeWindowMessageFilter(RegisterWindowMessageW(w!("TaskbarCreated")), MSGFLT_ADD);
+        }
+    }
+}
 /// Back to usual, after a start with more priority.
 pub fn usual_priority() {
     unsafe {
@@ -3316,6 +3856,20 @@ pub fn status() -> Status {
     }
 }
 
+/// A file as Windows has it in its memory, for as long as this program runs.
+pub fn whole_file(path: &Path) -> Option<&'static [u8]> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY};
+    let file = std::fs::File::open(path).ok()?;
+    let long = file.metadata().ok()?.len() as usize;
+    unsafe {
+        let map = CreateFileMappingW(HANDLE(file.as_raw_handle()), None, PAGE_READONLY, 0, 0, None).ok()?;
+        let at = MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0);
+        // What is mapped stays without it.
+        let _ = CloseHandle(map);
+        (!at.Value.is_null()).then(|| std::slice::from_raw_parts(at.Value as *const u8, long))
+    }
+}
 /// How much memory this process has for itself, in KB; for tests that look for leaks.
 #[cfg(test)]
 pub fn memory() -> usize {
@@ -3341,13 +3895,59 @@ pub fn pick_picture(owner: isize) -> Option<String> {
         d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok().map(take)
     }
 }
+/// What the settings ask a file for.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Ask {
+    File,
+    Folder,
+    /// Menus from somebody else.
+    Import,
+    /// Where to put a preset, under this name.
+    Export(String),
+}
+/// Asks for a file or a folder with the usual Windows dialog; waits for the answer.
+pub fn ask_file(owner: isize, ask: &Ask) -> Option<String> {
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    let kind = [COMDLG_FILTERSPEC {
+        pszName: w!("mac larp menus"),
+        pszSpec: w!("*.json"),
+    }];
+    unsafe {
+        let d: IFileDialog = if let Ask::Export(name) = ask {
+            let d: IFileDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL).ok()?;
+            let name: String = name
+                .chars()
+                .map(|c| {
+                    if c.is_control() || "\\/:*?\"<>|".contains(c) {
+                        '-'
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            d.SetFileName(&HSTRING::from(name.trim())).ok()?;
+            d.SetDefaultExtension(w!("json")).ok()?;
+            d
+        } else {
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?
+        };
+        match ask {
+            // A shortcut stands for itself, with all that is set in it.
+            Ask::File => d.SetOptions(d.GetOptions().ok()? | FOS_NODEREFERENCELINKS).ok()?,
+            Ask::Folder => d.SetOptions(d.GetOptions().ok()? | FOS_PICKFOLDERS).ok()?,
+            Ask::Import | Ask::Export(_) => d.SetFileTypes(&kind).ok()?,
+        }
+        d.Show(Some(hwnd(owner))).ok()?;
+        d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok().map(take)
+    }
+}
 pub fn complain(owner: isize, text: &str) {
     unsafe {
         MessageBoxW(Some(hwnd(owner)), &HSTRING::from(text), w!("mac larp"), MB_ICONWARNING);
     }
 }
 
-/// Windows shows its own "are you sure" for both of these.
+/// Windows shows its own "are you sure" for this.
 pub fn empty_trash() {
     if only_says(format_args!("empty the bin")) {
         return;
@@ -3357,38 +3957,25 @@ pub fn empty_trash() {
         let _ = SHEmptyRecycleBinW(None, None, 0);
     });
 }
-pub fn shutdown_dialog() {
-    if only_says(format_args!("shut down")) {
+/// The user has agreed already. Without a delay Windows doesn't force anything, so programs with unsaved work can still
+/// stop it.
+pub fn power_off(restart: bool) {
+    if only_says(format_args!("{}", if restart { "restart" } else { "shut down" })) {
         return;
     }
-    std::thread::spawn(|| unsafe {
-        com_init();
-        if let Ok(s) = CoCreateInstance::<_, IShellDispatch>(&Shell, None, CLSCTX_ALL) {
-            let _ = s.ShutdownWindows();
-        }
-    });
-}
-/// Asks first. Programs with unsaved work can still stop it.
-pub fn restart() {
-    if only_says(format_args!("restart")) {
-        return;
+    use std::os::windows::process::CommandExt;
+    let root = std::env::var("SystemRoot").unwrap_or("C:\\Windows".into());
+    // Ready for a fast start, as with Windows' own Shut Down.
+    let how: &[&str] = if restart { &["/r"] } else { &["/s", "/hybrid"] };
+    let r = std::process::Command::new(format!("{root}\\System32\\shutdown.exe"))
+        .args(how)
+        .args(["/t", "0"])
+        // Without a console window.
+        .creation_flags(0x0800_0000)
+        .spawn();
+    if let Err(e) = r {
+        crate::config::log(&format!("shut down or restart: {e}"));
     }
-    std::thread::spawn(|| unsafe {
-        let text = w!("Do you want to restart your computer now?");
-        let how = MB_OKCANCEL | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND;
-        if MessageBoxW(None, text, w!("Restart"), how) == IDOK {
-            use std::os::windows::process::CommandExt;
-            let root = std::env::var("SystemRoot").unwrap_or("C:\\Windows".into());
-            let r = std::process::Command::new(format!("{root}\\System32\\shutdown.exe"))
-                .args(["/r", "/t", "0"])
-                // Without a console window.
-                .creation_flags(0x0800_0000)
-                .spawn();
-            if let Err(e) = r {
-                crate::config::log(&format!("restart: {e}"));
-            }
-        }
-    });
 }
 pub fn sleep() {
     if only_says(format_args!("sleep")) {
@@ -3407,15 +3994,37 @@ pub fn lock() {
     }
 }
 
+const INSTANCE: PCWSTR = if AWAY == 0 {
+    w!("Local\\maclarp.OpenSettings")
+} else {
+    w!("Local\\maclarp.Test")
+};
+/// Whether another copy runs, with whatever rights.
+pub fn runs_already() -> bool {
+    unsafe {
+        match OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, INSTANCE) {
+            Ok(e) => {
+                let _ = CloseHandle(e);
+                true
+            }
+            Err(e) => e.code() == ERROR_ACCESS_DENIED.to_hresult(),
+        }
+    }
+}
 /// First instance gets a handle that fires when someone starts the app again.
 pub fn single_instance() -> Option<isize> {
+    use windows::Win32::Security::{Authorization::*, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
     unsafe {
-        let name = if AWAY == 0 {
-            w!("Local\\maclarp.OpenSettings")
-        } else {
-            w!("Local\\maclarp.Test")
+        // One started without administrator rights can still tell one that has them.
+        let mut who = PSECURITY_DESCRIPTOR::default();
+        let all = w!("D:(A;;GA;;;AU)(A;;GA;;;BA)S:(ML;;NW;;;ME)");
+        let _ = ConvertStringSecurityDescriptorToSecurityDescriptorW(all, SDDL_REVISION_1, &mut who, None);
+        let may = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: who.0,
+            bInheritHandle: false.into(),
         };
-        let e = CreateEventW(None, false, false, name).ok()?;
+        let e = CreateEventW(is_admin().then_some(&may as *const _), false, false, INSTANCE).ok()?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let _ = SetEvent(e);
             return None;
@@ -3430,12 +4039,103 @@ pub fn signalled(event: isize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// Starts Character Map and ends it again; only that one.
+    #[test]
+    fn a_program_that_was_replaced_has_its_new_icon() {
+        com_init();
+        let dir = std::env::temp_dir().join(format!("maclarp-icon-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let to = dir.join("a program.exe");
+        let id = to.to_string_lossy().into_owned();
+        let root = std::env::var("SystemRoot").unwrap();
+        let [one, two] = [format!("{root}\\System32\\charmap.exe"), format!("{root}\\regedit.exe")];
+        std::fs::copy(&one, &to).unwrap();
+        let (first, was) = (app_icon(&id).unwrap(), icon_stamp(&id));
+        std::fs::copy(&two, &to).unwrap();
+        let (then, now) = (app_icon(&id).unwrap(), icon_stamp(&id));
+        let should = app_icon(&two).unwrap();
+        let told = new_app_icon(&id, Some(mark_of(&first))).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(mark_of(&first) != mark_of(&then) && mark_of(&told) == mark_of(&should));
+        assert!(was.is_some() && was != now);
+        assert!(first.as_raw() != then.as_raw() && then.as_raw() == should.as_raw());
+    }
     #[test]
     fn the_search_belongs_to_the_start_menu() {
         let at = |n: &str| opens_with_start(&format!(r"C:\Windows\SystemApps\Some_cw5n1h2txyewy\{n}"));
         assert!(at("SearchHost.exe") && at("StartMenuExperienceHost.exe"));
         assert!(!at("ShellExperienceHost.exe") && !at("MySearchHost.exe") && !opens_with_start(""));
+    }
+    #[test]
+    fn a_whole_file_is_what_it_says() {
+        let me = std::env::current_exe().unwrap();
+        assert!(whole_file(&me).unwrap() == std::fs::read(&me).unwrap());
+        assert!(whole_file(Path::new(r"C:\no\such file")).is_none());
+    }
+    #[test]
+    fn dropped_files_are_told() {
+        use std::{cell::RefCell, rc::Rc};
+        use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+        let got = Rc::new(RefCell::new(vec![]));
+        let names = [r"C:\a b\é.lnk", r"D:\c.exe"];
+        unsafe {
+            let h = CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                9,
+                9,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let to = got.clone();
+            take_drops(h.0 as isize, move |p| to.borrow_mut().push(p));
+            set_chrome(h.0 as isize, false);
+            assert!(GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_ACCEPTFILES.0 as isize != 0);
+            // The way Explorer packs them: where the names start, and that they are wide.
+            let mut data = vec![20u32, 0, 0, 0, 1];
+            let mut text: Vec<u16> = names
+                .iter()
+                .flat_map(|n| n.encode_utf16().chain([0]))
+                .chain([0])
+                .collect();
+            text.resize(text.len().next_multiple_of(2), 0);
+            data.extend(text.chunks(2).map(|c| c[0] as u32 | (c[1] as u32) << 16));
+            let m = GlobalAlloc(GMEM_MOVEABLE, data.len() * 4).unwrap();
+            std::ptr::copy_nonoverlapping(data.as_ptr(), GlobalLock(m) as *mut u32, data.len());
+            let _ = GlobalUnlock(m);
+            SendMessageW(h, WM_DROPFILES, Some(WPARAM(m.0 as usize)), None);
+            DestroyWindow(h).unwrap();
+        }
+        assert_eq!(*got.borrow(), names.map(PathBuf::from));
+        // The window let go of its side.
+        assert_eq!(Rc::strong_count(&got), 1);
+    }
+    /// Explorer writes a file for us, by a program without a window.
+    #[test]
+    #[ignore]
+    fn explorer_opens_things_for_us() {
+        println!("ADMIN is {}, can be {}", is_admin(), can_be_admin());
+        let to = std::env::temp_dir().join(format!("maclarp-asked-{}.txt", std::process::id()));
+        let script = format!("//B //E:JScript \"{}\"", to.with_extension("js").display());
+        let write = format!(
+            "new ActiveXObject('Scripting.FileSystemObject').CreateTextFile({:?}).Close()",
+            to.to_string_lossy()
+        );
+        std::fs::write(to.with_extension("js"), write).unwrap();
+        open_as_user("wscript.exe", &script, "").unwrap();
+        let there = (0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            to.exists()
+        });
+        let _ = (std::fs::remove_file(&to), std::fs::remove_file(to.with_extension("js")));
+        assert!(there);
+        println!("ADMIN opened by Explorer");
     }
     #[test]
     fn what_the_desktop_covers_is_gone() {

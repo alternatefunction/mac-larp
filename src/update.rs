@@ -138,15 +138,20 @@ pub fn install(proxy: &EventLoopProxy<Event>, r: Release) {
             if data.len() != r.size || sha256(&data)? != r.sha256 {
                 return Err("The download is damaged, so it wasn't opened".into());
             }
-            let dir = std::env::temp_dir().join(format!("mac-larp-update-{}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("{FOLDER}{}", std::process::id()));
             std::fs::create_dir_all(&dir).map_err(|_| "It can't be saved")?;
             let file = dir.join(format!("mac-larp-setup-{}.exe", r.version));
             std::fs::write(&file, data).map_err(|_| "It can't be saved")?;
             set(&proxy, State::Starting);
-            std::process::Command::new(&file)
-                .arg("--quiet")
-                .spawn()
-                .map_err(|_| "Windows didn't let the installer open")?;
+            // The installer never needs administrator rights, and mustn't get them from us.
+            let opened = if win::is_admin() {
+                win::open_as_user(&file.to_string_lossy(), "--quiet", "").is_ok()
+            } else {
+                std::process::Command::new(&file).arg("--quiet").spawn().is_ok()
+            };
+            if !opened {
+                return Err("Windows didn't let the installer open".into());
+            }
             Ok(())
         };
         if let Err(e) = run() {
@@ -154,6 +159,20 @@ pub fn install(proxy: &EventLoopProxy<Event>, r: Release) {
             set(&proxy, State::Failed(e));
         }
     });
+}
+
+/// Where an installer is put, with a number after it.
+const FOLDER: &str = "mac-larp-update-";
+/// Takes away the installers of earlier updates. One that still runs stays until the next start.
+pub fn tidy() {
+    for f in std::fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten() {
+        if is_ours(&f.file_name().to_string_lossy()) {
+            let _ = std::fs::remove_dir_all(f.path());
+        }
+    }
+}
+fn is_ours(folder: &str) -> bool {
+    folder.strip_prefix(FOLDER).is_some_and(|n| n.parse::<u32>().is_ok())
 }
 
 fn number(v: &str) -> Option<[u32; 3]> {
@@ -306,6 +325,20 @@ mod tests {
         })
         .to_string()
         .into_bytes()
+    }
+    #[test]
+    fn only_folders_of_updates_are_taken_away() {
+        assert!(is_ours(&format!("{FOLDER}{}", std::process::id())));
+        for other in [
+            "",
+            "mac-larp",
+            FOLDER,
+            "mac-larp-update-notes",
+            "my-mac-larp-update-1",
+            "mac-larp-update-1.txt",
+        ] {
+            assert!(!is_ours(other), "{other}");
+        }
     }
     #[test]
     fn only_a_newer_release_of_ours_counts() {

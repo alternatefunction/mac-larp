@@ -22,7 +22,7 @@ struct Lens {
 impl Lens {
     fn new(c: &Config, d: &Display, full: &[(i32, i32, i32, i32)]) -> Self {
         let (m, mut bar, mut dock) = (&c.monitors, c.bar.clone(), c.dock.clone());
-        (bar.enabled, bar.hide, bar.hide_speed) = (m.bar, m.bar_hide, m.bar_hide_speed);
+        (bar.enabled, bar.hide) = (m.bar, m.bar_hide);
         for (icon, own) in [
             (&mut bar.search, m.search),
             (&mut bar.tray, m.tray),
@@ -34,7 +34,7 @@ impl Lens {
         ] {
             *icon = own.unwrap_or(*icon);
         }
-        (dock.enabled, dock.hide, dock.hide_speed) = (m.dock, m.dock_hide, m.dock_hide_speed);
+        (dock.enabled, dock.hide) = (m.dock, m.dock_hide);
         Self {
             bar,
             dock,
@@ -94,6 +94,12 @@ pub fn wanted(c: &Config, all: &[Display]) -> Vec<Display> {
         .filter(|d| !d.main && !c.monitors.off.contains(&d.id))
         .cloned()
         .collect()
+}
+
+/// The monitor chosen for the user's own menus. None is the main one, also while the chosen one has no menu bar.
+pub fn for_menus(c: &Config, all: &[Display]) -> Option<Display> {
+    let id = c.own.monitor.as_ref().filter(|_| c.monitors.bar)?;
+    wanted(c, all).into_iter().find(|d| d.id == *id)
 }
 
 impl Extra {
@@ -223,6 +229,25 @@ mod tests {
         c.monitors = Default::default();
         c.monitors.enabled = false;
         assert!(ids(&c).is_empty());
+    }
+    #[test]
+    fn menus_go_to_the_main_one_without_theirs() {
+        let mut all = vec![display("a", true), display("b", false), display("c", false)];
+        let at = |c: &Config, all: &[Display]| for_menus(c, all).map(|d| d.id);
+        let mut c = Config::default();
+        assert_eq!(at(&c, &all), None);
+        c.own.monitor = Some("c".into());
+        assert_eq!(at(&c, &all).as_deref(), Some("c"));
+        c.monitors.bar = false;
+        assert_eq!(at(&c, &all), None);
+        c.monitors.bar = true;
+        c.monitors.off = vec!["c".into()];
+        assert_eq!(at(&c, &all), None);
+        c.monitors.off.clear();
+        // Unplugged, or the main one by now.
+        assert_eq!(at(&c, &all[..2]), None);
+        (all[0].main, all[2].main) = (false, true);
+        assert_eq!(at(&c, &all), None);
     }
     #[test]
     fn hiding_and_icons_are_its_own() {

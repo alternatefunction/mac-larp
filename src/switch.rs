@@ -1,6 +1,6 @@
 // Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! The window switcher that Alt + Tab opens: a preview of every window, or a large icon of every app.
-use crate::config::{SwitchCfg, SwitchLook};
+use crate::config::SwitchLook;
 use crate::dock::Shared;
 use crate::float::Float;
 use crate::gpu::{self, Gpu};
@@ -246,7 +246,7 @@ impl Switcher {
         };
         (self.float.scale, self.ground) = (s, on);
         let (w, h) = ((on.2 - on.0) as f32 / s, (on.3 - on.1) as f32 / s);
-        let SwitchCfg { size, .. } = sh.cfg.switch;
+        let size = sh.cfg.previews;
         let icons = self.look == SwitchLook::Icons;
         let tile = if icons {
             vec2(92.0, 92.0) * size

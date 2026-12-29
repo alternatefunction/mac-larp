@@ -8,7 +8,7 @@ use crate::links::{Ask, Kind, Links};
 use crate::menu::{Act, Owner};
 use crate::nearby::{self, Do, List, ease};
 use crate::skin::Skin;
-use crate::system::{Cmd, Media, Repeat, State, faded, pretend};
+use crate::system::{Cmd, Media, Output, Repeat, State, faded, pretend};
 use crate::win;
 use egui::{Align2, Color32, FontId, Painter, TextureHandle, pos2, vec2};
 use liquid_rust::{Glass, GlassId, Material, Rect, Scene, Shape};
@@ -26,7 +26,7 @@ pub const WIDE: f32 = COLUMNS as f32 * (CELL + GAP) - GAP;
 const WIN: u16 = 0x5B;
 
 impl Control {
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 28] = [
         Self::Wifi,
         Self::Bluetooth,
         Self::Nearby,
@@ -53,6 +53,7 @@ impl Control {
         Self::Desktop,
         Self::TaskManager,
         Self::Clipboard,
+        Self::Power,
         Self::Settings,
     ];
     /// Name, symbol, and how many columns and rows it takes.
@@ -84,6 +85,7 @@ impl Control {
             Self::Desktop => ("Show Desktop", "\u{E7F4}", (1, 1)),
             Self::TaskManager => ("Task Manager", "\u{E9D9}", (1, 1)),
             Self::Clipboard => ("Clipboard History", "\u{E77F}", (1, 1)),
+            Self::Power => ("Power Mode", "\u{EC49}", (1, 1)),
             Self::Settings => ("Windows Settings", "\u{E713}", (1, 1)),
             Self::App(p) => (&p.name, "", (1, 1)),
         }
@@ -99,10 +101,11 @@ impl Control {
             Self::NightLight => open("ms-settings:nightlight"),
             Self::Hotspot => open("ms-settings:network-mobilehotspot"),
             Self::Airplane => open("ms-settings:network-airplanemode"),
+            Self::Power => open("ms-settings:powersleep"),
             Self::Settings => open("ms-settings:"),
             Self::TaskView => keys(&[WIN, 0x09]),
             Self::Cast => keys(&[WIN, 0x4B]),
-            Self::Project => keys(&[WIN, 0x50]),
+            Self::Project => open("ms-settings:display"),
             Self::Output => open("ms-settings:sound"),
             Self::Desktop => keys(&[WIN, 0x44]),
             Self::Clipboard => keys(&[WIN, 0x56]),
@@ -381,6 +384,95 @@ pub enum Show {
     List(Kind),
     Player,
 }
+/// A list of things to choose one of, in place of the tiles.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Page {
+    /// What the sound comes out of, with the volume above it.
+    Sound,
+    /// The microphones.
+    Mic,
+    /// How several displays are used.
+    Project,
+    /// Wireless displays.
+    Cast,
+    /// Power profiles.
+    Power,
+}
+impl Page {
+    /// Its title, and what is at its bottom.
+    fn words(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Sound => ("Sound", "Sound Settings"),
+            Self::Mic => ("Microphone", "Sound Settings"),
+            Self::Project => ("Project", "Display Settings"),
+            Self::Cast => ("Cast", "Open Windows' Cast Panel"),
+            Self::Power => ("Power Mode", "Power Settings"),
+        }
+    }
+    /// Where the bottom leads.
+    fn settings(self) -> Option<Act> {
+        match self {
+            Self::Sound | Self::Mic => Control::Output.opens(),
+            Self::Project => Control::Project.opens(),
+            Self::Cast => Control::Cast.opens(),
+            Self::Power => Control::Power.opens(),
+        }
+    }
+    /// Asks for what it lists.
+    fn asks(self) -> Cmd {
+        match self {
+            Self::Sound => Cmd::Outputs,
+            Self::Mic => Cmd::Inputs,
+            Self::Project => Cmd::Screens,
+            Self::Cast => Cmd::Casts(true),
+            Self::Power => Cmd::Powers,
+        }
+    }
+    fn rows(self, s: &State) -> Vec<Output> {
+        match self {
+            Self::Sound => s.outputs.clone(),
+            Self::Mic => s.inputs.clone(),
+            Self::Cast => s.casts.clone(),
+            Self::Power => s.power.clone(),
+            Self::Project => win::Project::ALL
+                .iter()
+                .map(|p| {
+                    let (name, glyph) = match p {
+                        win::Project::First => ("PC Screen Only", "\u{E977}"),
+                        win::Project::Same => ("Duplicate", "\u{E8C8}"),
+                        win::Project::Extend => ("Extend", "\u{E89A}"),
+                        win::Project::Second => ("Second Screen Only", "\u{E7F4}"),
+                    };
+                    Output {
+                        id: name.into(),
+                        name: name.into(),
+                        glyph,
+                        on: s.project == Some(*p),
+                    }
+                })
+                .collect(),
+        }
+    }
+    /// A line under the rows, where there is something to say.
+    fn note(self, s: &State) -> Option<&'static str> {
+        match self {
+            Self::Sound if s.outputs.is_empty() => Some("Nothing here plays sound."),
+            Self::Mic if s.inputs.is_empty() => Some("No microphone found."),
+            Self::Project if s.screens < 2 => Some("Connect another display to choose."),
+            Self::Power if s.power.is_empty() => Some("Windows has no power modes here."),
+            Self::Cast if !s.casts.iter().any(|c| !c.on) => Some("Looking for wireless displays"),
+            _ => None,
+        }
+    }
+    /// Whether its rows can be chosen now.
+    fn free(self, s: &State) -> bool {
+        self != Self::Project || s.screens > 1
+    }
+    /// How many rows there is room for, with that line.
+    fn lines(self, s: &State) -> usize {
+        self.rows(s).len() + self.note(s).is_some() as usize
+    }
+}
 fn clock(d: Duration) -> String {
     let s = d.as_secs();
     if s >= 3600 {
@@ -429,8 +521,8 @@ pub struct Panel {
     /// The brightness of every display shows instead of the tiles.
     bright: bool,
     lamps: Vec<Lamp>,
-    /// The volume and what the sound can come out of show instead, and when that was last asked for.
-    pub sound: bool,
+    /// One of these shows instead, and when what it lists was last asked for.
+    pub page: Option<Page>,
     asked: Instant,
     /// Glass of the page, and whether the panel has the keyboard for a password.
     card: egui::Rect,
@@ -529,17 +621,18 @@ fn lamp(card: egui::Rect, i: usize, n: usize) -> egui::Rect {
         vec2(card.width(), high),
     )
 }
-/// How high the page of the sound is with `n` devices: the volume, and a row for each.
-fn sounds(n: usize) -> f32 {
-    page(1) + n.max(1) as f32 * ROW + 4.0
+/// How high a page to choose from is with `n` rows; that of the sound has the volume above them.
+fn choices(what: Page, n: usize) -> f32 {
+    page((what == Page::Sound) as usize) + n.max(1) as f32 * ROW + 4.0
 }
 const ROW: f32 = 42.0;
-/// Where the volume and the device `i` of `n` are on it.
+/// Where the volume and the row `i` of `n` are on it.
 fn loud(card: egui::Rect) -> egui::Rect {
     egui::Rect::from_min_size(pos2(card.left(), card.top() + nearby::HEAD), vec2(card.width(), LAMP))
 }
-fn device(card: egui::Rect, i: usize, n: usize) -> egui::Rect {
-    let top = loud(card).bottom() + 2.0;
+fn choice(what: Page, card: egui::Rect, i: usize, n: usize) -> egui::Rect {
+    let r = loud(card);
+    let top = 2.0 + if what == Page::Sound { r.bottom() } else { r.top() };
     let high = ((nearby::foot(card).top() - 6.0 - top) / n.max(1) as f32).min(ROW);
     egui::Rect::from_min_size(
         pos2(card.left() + 8.0, top + i as f32 * high),
@@ -590,7 +683,7 @@ impl Panel {
             player: false,
             list: None,
             bright: false,
-            sound: false,
+            page: None,
             asked: Instant::now(),
             lamps: lamps(&[]),
             card: egui::Rect::NOTHING,
@@ -606,6 +699,11 @@ impl Panel {
     }
     pub fn forget_icons(&mut self) {
         self.icons.clear();
+        self.dirty = true;
+    }
+    /// An app has another icon than before.
+    pub fn new_icon(&mut self, id: &str) {
+        self.icons.remove(id);
         self.dirty = true;
     }
     pub fn mark(&mut self) {
@@ -678,12 +776,13 @@ impl Panel {
         } else {
             high
         };
-        let high = if !alone && (has(&Control::Volume) || has(&Control::Output)) {
-            high.max(sounds(self.state.outputs.len().max(6)) + GAP + EDIT)
+        // The keys for the pages open them without any tile.
+        let high = if !alone {
+            high.max(choices(Page::Sound, self.state.outputs.len().max(6)) + GAP + EDIT)
         } else {
             high
         };
-        let s = dpi * sh.cfg.control.size.min(room / high);
+        let s = dpi * sh.cfg.popups.min(room / high);
         self.scale = s;
         let at = |p: &(usize, usize), (w, h): (usize, usize)| {
             egui::Rect::from_min_size(
@@ -723,7 +822,7 @@ impl Panel {
         self.scene.appearance.transparency = self.skin.transparency(&sh.cfg.glass);
         self.scene.appearance.reduce_motion = sh.cfg.reduce_motion;
         self.scene.set_light_angle(sh.cfg.glass.light_angle);
-        (self.list, self.bright, self.sound, self.opened) = (None, false, false, Instant::now());
+        (self.list, self.bright, self.page, self.opened) = (None, false, None, Instant::now());
         self.direct = alone;
         if let Show::List(k) = show {
             self.show_list(sh, k);
@@ -734,6 +833,9 @@ impl Panel {
         (self.open, self.hover, self.drag, self.buttons) = (true, None, None, win::mouse_down());
         let _ = sh.system.send(Cmd::Watch(true));
         let _ = sh.system.send(Cmd::Outputs);
+        if has(&Control::Power) {
+            let _ = sh.system.send(Cmd::Powers);
+        }
         self.draw(gpu, sh);
         win::place(self.hwnd, x, self.rect.1, w, h);
         win::set_visible(self.hwnd, true);
@@ -799,7 +901,7 @@ impl Panel {
 
     /// A list or the displays show, with a way back to the tiles.
     fn paged(&self) -> bool {
-        self.list.is_some() || self.bright || self.sound
+        self.list.is_some() || self.bright || self.page.is_some()
     }
     /// How high the glass of that page is meant to be.
     fn tall(&self) -> Option<f32> {
@@ -807,8 +909,10 @@ impl Panel {
         let high = match &self.list {
             Some(l) => l.high(self.radio(l.kind)),
             None if self.bright => page(self.lamps.len()),
-            None if self.sound => sounds(self.state.outputs.len()),
-            None => return None,
+            None => {
+                let what = self.page?;
+                choices(what, what.lines(&self.state))
+            }
         };
         Some(high.clamp(150.0, most))
     }
@@ -826,15 +930,46 @@ impl Panel {
         self.fill(sh, false);
     }
 
-    pub fn show_sound(&mut self, sh: &Shared) {
-        (self.sound, self.direct, self.asked) = (true, false, Instant::now());
-        let _ = sh.system.send(Cmd::Outputs);
+    pub fn show_page(&mut self, sh: &Shared, what: Page) {
+        self.leave(sh);
+        (self.page, self.direct, self.asked) = (Some(what), false, Instant::now());
+        let _ = sh.system.send(what.asks());
         self.fill(sh, false);
     }
-    /// The device on the page of the sound that is there.
-    fn output(&self, p: egui::Pos2) -> Option<usize> {
-        let n = self.state.outputs.len();
-        (0..n).find(|&i| self.sound && device(self.card, i, n).contains(p))
+    /// Nobody looks for wireless displays any more.
+    fn leave(&self, sh: &Shared) {
+        if self.page == Some(Page::Cast) {
+            let _ = sh.system.send(Cmd::Casts(false));
+        }
+    }
+    /// The row of a page that is there.
+    fn row(&self, p: egui::Pos2) -> Option<usize> {
+        let what = self.page.filter(|w| w.free(&self.state))?;
+        let n = what.lines(&self.state);
+        (0..what.rows(&self.state).len()).find(|&i| choice(what, self.card, i, n).contains(p))
+    }
+    /// Uses what is in a row of a page.
+    fn choose(&mut self, sh: &Shared, what: Page, i: usize) -> Option<Act> {
+        let o = what.rows(&self.state).into_iter().nth(i)?;
+        let c = match what {
+            // Only Windows itself can connect to one, or end it.
+            Page::Cast => return self.leads(sh, what),
+            _ if o.on => return None,
+            Page::Sound => Cmd::Output(o.id),
+            Page::Mic => Cmd::Input(o.id),
+            Page::Project => Cmd::Project(*win::Project::ALL.get(i)?),
+            Page::Power => Cmd::Power(o.id),
+        };
+        self.ask(sh, c);
+        None
+    }
+    /// Goes where the bottom of a page leads.
+    fn leads(&mut self, sh: &Shared, what: Page) -> Option<Act> {
+        let act = self.finish(sh, what.settings());
+        if act.is_some() && what == Page::Cast {
+            crate::keys::let_cast();
+        }
+        act
     }
 
     /// Which symbol in the menu bar it belongs to while it is open.
@@ -854,17 +989,24 @@ impl Panel {
         if self.list.is_some() {
             let _ = sh.links.send(Ask::Look(None));
         }
+        self.leave(sh);
         self.keyboard();
         let _ = sh.system.send(Cmd::Watch(false));
         (self.hover, self.over, self.pressed, self.pull) = (None, None, None, None);
         if self.scene.appearance.reduce_motion {
-            (self.list, self.bright, self.sound) = (None, false, false);
+            (self.list, self.bright, self.page) = (None, false, None);
             return win::set_visible(self.hwnd, false);
         }
         self.fading = Some(0.0);
         win::fades(self.hwnd);
         for g in self.glass.drain(..) {
             self.scene.remove(g);
+        }
+    }
+    /// Closed for this long, it needs no memory for pictures.
+    pub fn rest(&mut self, gpu: &Gpu, after: std::time::Duration) {
+        if !win::is_shown(self.hwnd) {
+            self.surface.rest(gpu, &self.ctx, self.scale, after);
         }
     }
     pub fn fading(&self) -> bool {
@@ -1032,7 +1174,7 @@ impl Panel {
         if self.bright {
             return self.slide_lamp(sh, i, x);
         }
-        let (volume, r) = if self.sound {
+        let (volume, r) = if self.page.is_some() {
             (true, track(loud(self.card)))
         } else {
             (self.tiles[i].what == Control::Volume, track(self.tiles[i].rect))
@@ -1174,9 +1316,12 @@ impl Panel {
             });
             return self.slide(sh, p.x);
         }
-        if self.sound {
+        if let Some(what) = self.page {
             let r = loud(self.card);
-            let on = r.contains(p) && track(r).expand(8.0).contains(p.x) && self.state.volume.is_some();
+            let on = what == Page::Sound
+                && r.contains(p)
+                && track(r).expand(8.0).contains(p.x)
+                && self.state.volume.is_some();
             self.drag = on.then_some(0);
             return self.slide(sh, p.x);
         }
@@ -1213,20 +1358,16 @@ impl Panel {
             }
             return None;
         }
-        if self.sound {
+        if let Some(what) = self.page {
             if self.back().contains(p) {
-                self.sound = false;
+                self.leave(sh);
+                self.page = None;
                 self.fill(sh, false);
             } else if nearby::foot(self.card).contains(p) {
-                return self.finish(sh, Control::Output.opens());
-            } else if let Some(o) = self.output(p).map(|i| &self.state.outputs[i]) {
-                if !o.on {
-                    let c = Cmd::Output(o.id.clone());
-                    pretend(&mut self.state, &c);
-                    let _ = sh.system.send(c);
-                    self.dirty = true;
-                }
-            } else if loud(self.card).contains(p) && p.x < track(loud(self.card)).min {
+                return self.leads(sh, what);
+            } else if let Some(i) = self.row(p) {
+                return self.choose(sh, what, i);
+            } else if what == Page::Sound && loud(self.card).contains(p) && p.x < track(loud(self.card)).min {
                 let c = Cmd::Mute(!self.state.volume?.1);
                 self.ask(sh, c);
             }
@@ -1274,12 +1415,19 @@ impl Panel {
             }
             Control::Volume if p.x < track(r).min => self.state.volume.map(|v| Cmd::Mute(!v.1)),
             Control::Volume if p.x > track(r).max + 8.0 => {
-                self.show_sound(sh);
+                self.show_page(sh, Page::Sound);
                 return None;
             }
             Control::Volume => return None,
-            Control::Output => {
-                self.show_sound(sh);
+            // The next one; its symbol and its name change with it.
+            Control::Power if !self.state.power.is_empty() => crate::power::next(&self.state.power).map(Cmd::Power),
+            Control::Output | Control::Project | Control::Cast => {
+                let page = match what {
+                    Control::Output => Page::Sound,
+                    Control::Project => Page::Project,
+                    _ => Page::Cast,
+                };
+                self.show_page(sh, page);
                 return None;
             }
             Control::Brightness => {
@@ -1319,7 +1467,8 @@ impl Panel {
         }
         self.finish(sh, what.opens())
     }
-    /// A right click on Bluetooth lists the devices.
+    /// A right click on Bluetooth lists the devices, one on the microphone all there are, and one on the power mode
+    /// all of those.
     pub fn right(&mut self, sh: &Shared, c: (i32, i32)) -> Option<Act> {
         if self.player || self.paged() || !self.open {
             return None;
@@ -1327,6 +1476,15 @@ impl Panel {
         let what = self.tiles.get(self.hit(self.at(c))?)?.what.clone();
         if what == Control::Bluetooth && self.state.bluetooth.is_some() {
             self.show_list(sh, Kind::Bluetooth);
+            return None;
+        }
+        let list = match what {
+            Control::Mic => Some(Page::Mic),
+            Control::Power => Some(Page::Power),
+            _ => None,
+        };
+        if let Some(p) = list {
+            self.show_page(sh, p);
             return None;
         }
         let page = match what {
@@ -1351,7 +1509,7 @@ impl Panel {
         if let Some(t) = &mut self.fading {
             *t += dt;
             if *t >= out() {
-                (self.fading, self.list, self.bright, self.sound) = (None, None, false, false);
+                (self.fading, self.list, self.bright, self.page) = (None, None, false, None);
                 win::set_visible(self.hwnd, false);
                 win::let_through(self.hwnd, false);
                 return false;
@@ -1411,9 +1569,11 @@ impl Panel {
             }
         }
         // Something may be plugged in meanwhile.
-        if self.sound && self.asked.elapsed() > Duration::from_secs(1) {
+        if let Some(what) = self.page
+            && self.asked.elapsed() > Duration::from_secs(1)
+        {
             self.asked = Instant::now();
-            let _ = sh.system.send(Cmd::Outputs);
+            let _ = sh.system.send(what.asks());
         }
         if let Some(high) = self.tall() {
             // Grows and shrinks with what it lists. The same glass stays: new glass would appear all over again.
@@ -1431,9 +1591,9 @@ impl Panel {
             self.keyboard();
         }
         let hover = if self.paged() {
-            let foot = (self.bright || self.sound) && nearby::foot(self.card).contains(p);
+            let foot = (self.bright || self.page.is_some()) && nearby::foot(self.card).contains(p);
             let back = self.back().contains(p).then_some(BACK);
-            back.or(foot.then_some(FOOT)).or(self.output(p))
+            back.or(foot.then_some(FOOT)).or(self.row(p))
         } else {
             self.hit(p).filter(|_| !self.player)
         };
@@ -1540,22 +1700,26 @@ impl Panel {
                 }
                 return back(p, self.back(), self.hover == Some(BACK), ink);
             }
-            if self.sound {
-                nearby::frame(p, self.card, "Sound", "Sound Settings", self.hover == Some(FOOT), ink);
-                let (v, muted) = s.volume.unwrap_or_default();
-                let much = s.volume.map(|_| {
-                    if muted {
-                        "Muted".into()
-                    } else {
-                        format!("{:.0}%", v * 100.0)
-                    }
-                });
-                let ends = [(crate::bar::speaker(v, muted), 14.0), ("\u{E995}", 16.0)];
-                let v = s.volume.map(|_| if muted { 0.0 } else { v });
-                level(p, loud(self.card), ("Volume", much), ends, v, (ink, faint), fade);
-                let n = s.outputs.len();
-                for (i, o) in s.outputs.iter().enumerate() {
-                    let r = device(self.card, i, n);
+            if let Some(what) = self.page {
+                let (title, below) = what.words();
+                nearby::frame(p, self.card, title, below, self.hover == Some(FOOT), ink);
+                if what == Page::Sound {
+                    let (v, muted) = s.volume.unwrap_or_default();
+                    let much = s.volume.map(|_| {
+                        if muted {
+                            "Muted".into()
+                        } else {
+                            format!("{:.0}%", v * 100.0)
+                        }
+                    });
+                    let ends = [(crate::bar::speaker(v, muted), 14.0), ("\u{E995}", 16.0)];
+                    let v = s.volume.map(|_| if muted { 0.0 } else { v });
+                    level(p, loud(self.card), ("Volume", much), ends, v, (ink, faint), fade);
+                }
+                let (rows, n) = (what.rows(s), what.lines(s));
+                let shade = if what.free(s) { ink } else { ink.gamma_multiply(0.4) };
+                for (i, o) in rows.iter().enumerate() {
+                    let r = choice(what, self.card, i, n);
                     if self.hover == Some(i) {
                         p.rect_filled(r, 9.0, ink.gamma_multiply(0.1));
                     }
@@ -1563,13 +1727,18 @@ impl Panel {
                     let (under, over) = if o.on {
                         (accent.gamma_multiply(fade), Color32::WHITE.gamma_multiply(fade))
                     } else {
-                        (ink.gamma_multiply(0.14), ink)
+                        (shade.gamma_multiply(0.14), shade)
                     };
                     p.circle_filled(at, size, under);
                     p.text(at, Align2::CENTER_CENTER, o.glyph, gpu::icons(size), over);
                     let font = if o.on { gpu::bold(12.5) } else { gpu::font(12.5) };
                     let x = r.left() + 46.0;
-                    text(p, pos2(x, r.center().y), &o.name, font, ink, r.right() - x - 10.0);
+                    text(p, pos2(x, r.center().y), &o.name, font, shade, r.right() - x - 10.0);
+                }
+                if let Some(note) = what.note(s) {
+                    let r = choice(what, self.card, rows.len(), n);
+                    let at = pos2(r.left() + 10.0, r.center().y);
+                    text(p, at, note, gpu::font(12.5), faint, r.width() - 20.0);
                 }
                 return back(p, self.back(), self.hover == Some(BACK), ink);
             }
@@ -1588,6 +1757,8 @@ impl Panel {
             }
             for (i, t) in self.tiles.iter().enumerate() {
                 let (r, (name, glyph, size)) = (t.rect, t.what.info());
+                let power = s.power.iter().find(|o| o.on && t.what == Control::Power);
+                let glyph = power.map_or(glyph, |o| o.glyph);
                 let m = r.center();
                 let on = t.what.on(s, system_dark);
                 let hot = self.hover == Some(i);
@@ -1766,8 +1937,9 @@ impl Panel {
             if let Some(t) = self.hover.and_then(|i| self.tiles.get(i))
                 && t.what.info().2 == (1, 1)
             {
+                let power = s.power.iter().find(|o| o.on && t.what == Control::Power);
                 let g = p.layout_no_wrap(
-                    t.what.info().0.into(),
+                    power.map_or(t.what.info().0, |o| &o.name).into(),
                     gpu::font(11.5),
                     if dark { Color32::WHITE } else { Color32::from_gray(20) },
                 );
@@ -2085,19 +2257,33 @@ impl Panel {
             self.on_screen(self.back().center()),
         )
     }
-    /// The symbol that opens the page of the sound, the middle of its volume and of each device on it, and its way back.
-    pub fn sounds(&self) -> (Option<(i32, i32)>, Vec<(i32, i32)>, (i32, i32)) {
-        let tile = self.tiles.iter().find(|t| t.what == Control::Volume);
-        let (n, r) = (self.state.outputs.len(), loud(self.card));
-        let mut all = vec![];
-        if self.sound {
-            all.push(self.on_screen(pos2(track(r).center(), r.center().y + 11.0)));
-            all.extend((0..n).map(|i| self.on_screen(device(self.card, i, n).center())));
-        }
+    /// What opens a page, the middle of each row on it, the middle of its volume and of its bottom, and its way back.
+    pub fn choices(&self, what: Page) -> ((i32, i32), Vec<(i32, i32)>, [(i32, i32); 3]) {
+        let tile = |c| self.tiles.iter().find(|t| t.what == c).expect("its tile").rect;
+        let from = match what {
+            Page::Sound => tile(Control::Volume).max - vec2(23.0, 19.0),
+            Page::Mic => tile(Control::Mic).center(),
+            Page::Project => tile(Control::Project).center(),
+            Page::Cast => tile(Control::Cast).center(),
+            Page::Power => tile(Control::Power).center(),
+        };
+        let (n, r) = (what.lines(&self.state), loud(self.card));
+        let rows = if self.page == Some(what) {
+            what.rows(&self.state).len()
+        } else {
+            0
+        };
         (
-            tile.map(|t| self.on_screen(pos2(t.rect.right() - 23.0, t.rect.bottom() - 19.0))),
-            all,
-            self.on_screen(self.back().center()),
+            self.on_screen(from),
+            (0..rows)
+                .map(|i| self.on_screen(choice(what, self.card, i, n).center()))
+                .collect(),
+            [
+                pos2(track(r).center(), r.center().y + 11.0),
+                nearby::foot(self.card).center(),
+                self.back().center(),
+            ]
+            .map(|p| self.on_screen(p)),
         )
     }
     pub fn window_id(&self) -> isize {
@@ -2260,6 +2446,45 @@ mod tests {
                 );
                 assert!(i == 0 || r.top() >= lamp(card, i - 1, n).bottom() - 0.01);
             }
+        }
+    }
+    #[test]
+    fn the_rows_of_a_page_stay_between_its_top_and_its_bottom() {
+        for what in [Page::Sound, Page::Mic, Page::Project, Page::Cast, Page::Power] {
+            for (n, high) in [(1, 150.0), (4, choices(what, 4)), (12, 300.0)] {
+                let card = egui::Rect::from_min_size(pos2(LEFT, MARGIN), vec2(WIDE, high.max(choices(what, 1))));
+                let top = if what == Page::Sound {
+                    loud(card).bottom()
+                } else {
+                    loud(card).top()
+                };
+                for i in 0..n {
+                    let r = choice(what, card, i, n);
+                    assert!(
+                        r.top() >= top && r.bottom() <= nearby::foot(card).top(),
+                        "{what:?} {i} of {n}"
+                    );
+                    assert!(i == 0 || r.top() >= choice(what, card, i - 1, n).bottom() - 0.01);
+                }
+            }
+        }
+    }
+    #[test]
+    fn displays_can_only_be_chosen_when_there_are_several() {
+        let mut s = State {
+            project: Some(win::Project::First),
+            screens: 1,
+            ..Default::default()
+        };
+        assert!(!Page::Project.free(&s) && Page::Project.note(&s).is_some());
+        s.screens = 2;
+        assert!(Page::Project.free(&s) && Page::Project.note(&s).is_none());
+        pretend(&mut s, &Cmd::Project(win::Project::Extend));
+        let on: Vec<_> = Page::Project.rows(&s).iter().map(|o| o.on).collect();
+        assert_eq!(on, [false, false, true, false]);
+        // Whoever has none is told so; the others can always be chosen.
+        for p in [Page::Sound, Page::Mic, Page::Cast, Page::Power] {
+            assert!(p.free(&s) && p.note(&s).is_some() && p.lines(&s) == 1);
         }
     }
     #[test]

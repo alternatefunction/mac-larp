@@ -277,10 +277,10 @@ impl Popup {
             return;
         }
         let (w, scr) = (win::scale(&self.float.window) as f32, win::screen());
-        self.float.scale = w * c.size;
+        self.float.scale = w * sh.cfg.popups / 0.9;
         self.float.pace = 2.0;
         let s = self.float.scale;
-        let bar = if sh.cfg.bar.enabled && !sh.full() {
+        let bar = if sh.cfg.bar.enabled && !sh.cleared() {
             sh.cfg.bar.height * w
         } else {
             0.0

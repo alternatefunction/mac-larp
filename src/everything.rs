@@ -3,6 +3,7 @@
 //! `tools/full-test.sh`
 use super::*;
 use crate::config::*;
+use crate::control::Page;
 use crate::win::{App, DISPLAY, POINTER, Status, Win};
 use crate::worker::{Glass, Live, Snapshot};
 use image::RgbaImage;
@@ -65,6 +66,7 @@ impl Rig {
         ];
         let snap = Snapshot {
             windows,
+            pieces: vec![],
             foreground: 900_001,
             fullscreen: false,
             full: vec![],
@@ -95,6 +97,7 @@ impl Rig {
                 song: None,
                 pinned: false,
                 leaves: None,
+                parting: None,
                 quiet: false,
                 bars: vec![],
             },
@@ -161,6 +164,9 @@ impl Rig {
         r
     }
     fn send(&self, e: Event) {
+        if matches!(e, Event::Controls(_)) {
+            system::TOLD.store(true, Relaxed);
+        }
         let _ = self.app.shared.worker.proxy().send_event(e);
     }
     fn wallpaper(&self) {
@@ -210,13 +216,14 @@ impl Rig {
     }
     fn reset(&mut self) {
         *POINTER.lock().unwrap() = (-9000, -9000);
+        system::TOLD.store(false, Relaxed);
         let (u, sh) = self.ui();
         u.popup.close();
-        u.side.close();
         u.control.close(sh);
         u.notes.close();
         u.popups.close();
         u.level.float.close();
+        u.sure.float.close();
         u.tile.float.close();
         u.peek.close();
         u.search.close();
@@ -501,6 +508,903 @@ fn memory() {
         );
     });
 }
+/// Graphics memory this process uses right now, in MB.
+fn on_the_card() -> i64 {
+    use windows::{Win32::Graphics::Dxgi::*, core::Interface};
+    let mut all = 0;
+    unsafe {
+        let Ok(f) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+            return 0;
+        };
+        for i in 0.. {
+            let Ok(a) = f.EnumAdapters1(i) else { break };
+            let mut now = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            if let Ok(a) = a.cast::<IDXGIAdapter3>()
+                && a.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut now)
+                    .is_ok()
+            {
+                all += now.CurrentUsage as i64;
+            }
+        }
+    }
+    all >> 20
+}
+/// Whatever is opened gives its memory back once it is closed, also after many times, and comes up as quickly after a
+/// long rest.
+fn closed(name: &str, panels: &[On]) {
+    part(name, |r| {
+        r.run(1000);
+        gpu::shots::ON.store(false, std::sync::atomic::Ordering::Relaxed);
+        println!(
+            "     CLOSED start: {} MB, card {} MB",
+            win::memory() / 1024,
+            on_the_card()
+        );
+        for &on in panels {
+            let mut sizes = vec![];
+            for _ in 0..4 {
+                for _ in 0..6 {
+                    r.show(on);
+                    r.run(30);
+                    r.reset();
+                    r.run(30);
+                }
+                r.run(300);
+                sizes.push((win::memory() as i64 / 1024, on_the_card()));
+            }
+            println!("     CLOSED {on:?}: (memory, card) {sizes:?} MB");
+            r.check(
+                sizes[3].0 - sizes[1].0 < 6 && sizes[3].1 - sizes[1].1 < 6,
+                format!("{on:?} keeps memory each time it is closed: {sizes:?} MB"),
+            );
+            // How long it takes to come up, usually and after it gave everything back.
+            let mut took = [vec![], vec![]];
+            for i in 0..10 {
+                if i % 2 == 1 {
+                    r.ui().0.rest(Duration::ZERO);
+                    r.run(60);
+                }
+                let t = Instant::now();
+                r.show(on);
+                took[i % 2].push(t.elapsed().as_secs_f32() * 1000.0);
+                r.reset();
+                r.run(200);
+            }
+            let [usual, rested] = took.map(|mut v| {
+                v.sort_by(f32::total_cmp);
+                v[2]
+            });
+            let before = on_the_card();
+            r.ui().0.rest(Duration::ZERO);
+            r.run(400);
+            let after = on_the_card();
+            println!(
+                "     CLOSED {on:?}: up in {usual:.1} ms, rested {rested:.1} ms; at rest {} MB, card {before} -> {after} MB",
+                win::memory() / 1024
+            );
+            r.check(
+                after <= before,
+                format!("{on:?} rests with more than before: {before} -> {after} MB"),
+            );
+        }
+    });
+}
+#[test]
+#[ignore]
+fn closed_menu_and_control() {
+    closed("closed menu, control", &[On::Menu, On::Control]);
+}
+#[test]
+#[ignore]
+fn closed_notes() {
+    closed("closed notes", &[On::Center, On::Popups]);
+}
+#[test]
+#[ignore]
+fn closed_search() {
+    closed("closed search", &[On::Search, On::Start]);
+}
+#[test]
+#[ignore]
+fn closed_windows() {
+    closed("closed windows", &[On::Switch, On::Peek]);
+}
+/// Menus as somebody might make them, four deep and with more of them than a small bar has room for.
+fn made(menus: usize) -> own::OwnCfg {
+    use own::{Deed, Doing, Kind, Row, Set};
+    let menu = |l, n: &str| Row::new(l, n, Kind::Menu);
+    let go = |l, n: &str, d| Row::new(l, n, Kind::Item(d));
+    let mut rows = vec![
+        menu(0, "Work"),
+        go(
+            1,
+            "Notes",
+            Deed::App(Pin {
+                id: PAD.into(),
+                name: "Notepad".into(),
+            }),
+        ),
+        go(1, "Reopen tab", Deed::Keys(vec![own::CTRL, own::SHIFT, 0x54])),
+        Row::new(1, "", Kind::Line),
+        menu(1, "Further"),
+        go(2, "Site", Deed::Site("example.com".into())),
+        menu(2, "And further"),
+        menu(3, "The last"),
+        go(4, "Settings", Deed::Do(Doing::Settings)),
+        menu(1, "Nothing here"),
+        go(1, "Unfinished", Deed::Open(String::new())),
+    ];
+    for i in 1..menus {
+        rows.push(menu(0, &format!("Menu number {i}")));
+        rows.push(go(1, "Lock", Deed::Do(Doing::Lock)));
+    }
+    own::OwnCfg {
+        sets: vec![Set {
+            name: "Mine".into(),
+            rows,
+        }],
+        ..Default::default()
+    }
+}
+impl Rig {
+    fn point(&mut self, at: (i32, i32), ms: u64) {
+        *POINTER.lock().unwrap() = at;
+        self.run(ms);
+    }
+    /// The middle of an entry of the open menu, or of the one so many further in.
+    fn row_of(&self, depth: usize, label: &str) -> (i32, i32) {
+        let u = self.look();
+        let m = if depth == 0 { &u.popup } else { &u.sides[depth - 1] };
+        m.spot(label).unwrap_or_else(|| panic!("no {label} in {:?}", m.entries))
+    }
+    fn deep(&self) -> usize {
+        self.look().sides.iter().filter(|s| s.owner.is_some()).count()
+    }
+}
+/// Numbers that look random but are the same every time, so that what goes wrong can be seen again.
+struct Dice(u64);
+impl Dice {
+    fn roll(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) as usize % n.max(1)
+    }
+    fn one<T: Clone>(&mut self, of: &[T]) -> T {
+        of[self.roll(of.len())].clone()
+    }
+    fn seed() -> u64 {
+        std::env::var("SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(7)
+    }
+}
+/// Somebody who clicks, drags and types all over the settings without looking.
+#[test]
+#[ignore]
+fn careless_in_the_settings() {
+    use egui::{Event as E, Key, Modifiers, PointerButton, pos2, vec2};
+    part("careless in the settings", |r| {
+        r.send(Event::OpenSettings);
+        r.run(500);
+        let mut s = r.ui().0.settings.take().expect("the settings open");
+        let mut dice = Dice(Dice::seed());
+        let pages = settings::Settings::pages();
+        let own = pages.iter().position(|p| *p == "My menus").unwrap();
+        let (mut time, mut bad) = (0.0, vec![]);
+        let words = [
+            "a",
+            "Menu",
+            "https://example.com",
+            "\u{202E}abc",
+            "\u{1F600}",
+            "%SystemRoot%",
+            "\n",
+            &"long ".repeat(300),
+        ];
+        let keys = [
+            Key::Tab,
+            Key::Enter,
+            Key::Escape,
+            Key::Delete,
+            Key::Backspace,
+            Key::ArrowDown,
+            Key::ArrowUp,
+            Key::Space,
+            Key::Z,
+            Key::A,
+        ];
+        for round in 0..60 {
+            let sh = &mut r.app.shared;
+            sh.cfg = r.base.clone();
+            sh.cfg.own = if round % 3 == 0 {
+                Default::default()
+            } else {
+                made(1 + dice.roll(8))
+            };
+            let page = if round % 2 == 0 { own } else { dice.roll(pages.len()) };
+            s.turn(page);
+            let size = dice.one(&[vec2(1000.0, 700.0), vec2(720.0, 420.0), vec2(1000.0, 1500.0)]);
+            let mut at = pos2(0.0, 0.0);
+            let mut all = vec![];
+            println!("round {round}: {} in {size:?}", pages[page]);
+            for _ in 0..120 {
+                time += 0.05;
+                let press = |pressed, pos| E::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                let key = |key, pressed, modifiers| E::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                };
+                // Rarely somewhere, mostly on something.
+                let aim = |dice: &mut Dice, all: &[(egui::Rect, egui::Id, egui::Sense, bool, String)]| {
+                    if all.is_empty() || dice.roll(5) == 0 {
+                        pos2(
+                            dice.roll(size.x as usize + 40) as f32 - 20.0,
+                            dice.roll(size.y as usize + 40) as f32 - 20.0,
+                        )
+                    } else {
+                        all[dice.roll(all.len())].0.center()
+                    }
+                };
+                let what = dice.roll(12);
+                let events: Vec<Vec<E>> = match what {
+                    0..=5 => {
+                        at = aim(&mut dice, &all);
+                        vec![vec![E::PointerMoved(at)], vec![press(true, at)], vec![press(false, at)]]
+                    }
+                    6 | 7 => {
+                        let to = aim(&mut dice, &all);
+                        let mut v = vec![vec![E::PointerMoved(at)], vec![press(true, at)]];
+                        v.extend((1..=4).map(|k| vec![E::PointerMoved(at + (to - at) * k as f32 / 4.0)]));
+                        // Some let go outside, or not at all.
+                        v.push(if dice.roll(6) == 0 {
+                            vec![E::PointerGone]
+                        } else {
+                            vec![press(false, to)]
+                        });
+                        at = to;
+                        v
+                    }
+                    8 | 9 => vec![vec![E::Text(dice.one(&words).to_string())]],
+                    10 => {
+                        let k = dice.one(&keys);
+                        let m = if k == Key::Z || k == Key::A {
+                            Modifiers::COMMAND
+                        } else {
+                            Modifiers::NONE
+                        };
+                        vec![vec![key(k, true, m)], vec![key(k, false, m)]]
+                    }
+                    _ => match dice.roll(4) {
+                        0 => {
+                            s.recorded(sh, Some(vec![own::CTRL, 0x41 + dice.roll(26) as u16]));
+                            vec![]
+                        }
+                        1 => {
+                            s.picked(sh, dice.one(&[win::Ask::File, win::Ask::Folder]), r"C:\Windows".into());
+                            vec![]
+                        }
+                        2 => {
+                            s.picked(sh, win::Ask::Import, r"C:\Windows\win.ini".into());
+                            vec![]
+                        }
+                        _ => vec![vec![E::PointerGone]],
+                    },
+                };
+                for e in events.into_iter().chain([vec![]]) {
+                    time += 0.02;
+                    all = s.try_out(sh, size, time, e);
+                }
+                // However it got there, it can be saved and is the same afterwards.
+                let text = serde_json::to_string(&sh.cfg).unwrap();
+                let back: Config = serde_json::from_str(&text).unwrap();
+                let sane = back.clone().sane();
+                let (a, b) = (
+                    serde_json::to_string(&back).unwrap(),
+                    serde_json::to_string(&sane).unwrap(),
+                );
+                if a != b {
+                    let i = a.bytes().zip(b.bytes()).position(|(x, y)| x != y).unwrap_or(0);
+                    let part = |t: &str| t.chars().skip(i.saturating_sub(60)).take(120).collect::<String>();
+                    bad.push(format!(
+                        "round {round}, {}: {} becomes {}",
+                        pages[page],
+                        part(&a),
+                        part(&b)
+                    ));
+                    break;
+                }
+                for set in &sh.cfg.own.sets {
+                    for (i, row) in set.rows.iter().enumerate() {
+                        let most = i
+                            .checked_sub(1)
+                            .map_or(0, |b| set.rows[b].level + usize::from(set.rows[b].is_menu()));
+                        if row.level > most || row.level == 0 && !row.is_menu() {
+                            bad.push(format!(
+                                "round {round}: row {i} at level {} of {:?}",
+                                row.level, set.rows
+                            ));
+                        }
+                    }
+                }
+                if !bad.is_empty() {
+                    break;
+                }
+            }
+        }
+        r.checks += 60;
+        r.bad.extend(bad);
+        r.app.ui.as_mut().unwrap().settings = None;
+        drop(s);
+    });
+}
+/// Somebody who clicks everywhere while windows come, go and move all the time.
+#[test]
+#[ignore]
+fn careless_on_the_desktop() {
+    part("careless on the desktop", |r| {
+        let mut dice = Dice(Dice::seed());
+        r.base.own = made(6);
+        r.reset();
+        r.run(300);
+        let rounds = std::env::var("ROUNDS").ok().and_then(|s| s.parse().ok()).unwrap_or(14);
+        for round in 0..rounds {
+            println!(
+                "round {round}: {} MB, {} MB on the card",
+                win::memory() >> 10,
+                on_the_card()
+            );
+            let c = &mut r.app.shared.cfg;
+            c.theme = dice.one(&[Theme::Dark, Theme::Light]);
+            c.reduce_motion = dice.roll(4) == 0;
+            c.dock.hide = dice.one(&[Hide::Never, Hide::Covered, Hide::Always]);
+            c.bar.hide = dice.one(&[Hide::Never, Hide::Covered, Hide::Always]);
+            c.dock.magnify = dice.roll(2) == 0;
+            for _ in 0..40 {
+                match dice.roll(14) {
+                    0..=2 => {
+                        let mut s = r.snap.clone();
+                        for w in &mut s.windows {
+                            let (x, y) = (dice.roll(2400) as i32 - 300, dice.roll(1300) as i32 - 100);
+                            w.frame = (dice.roll(4) > 0)
+                                .then(|| (x, y, x + 1 + dice.roll(1900) as i32, y + 1 + dice.roll(1000) as i32));
+                            w.z = dice.roll(9);
+                        }
+                        if dice.roll(3) == 0 {
+                            s.windows.truncate(dice.roll(3));
+                        }
+                        s.foreground = dice.one(&[0, 5, 900_001, 900_002, 900_003]);
+                        s.fullscreen = dice.roll(5) == 0;
+                        s.dark = dice.roll(5) > 0;
+                        s.status.trash_full = dice.roll(2) == 0;
+                        s.status.volume = dice.one(&[None, Some((0.0, true)), Some((1.0, false))]);
+                        s.status.network = dice.one(&[None, Some(false), Some(true)]);
+                        println!("windows, {} in front, full screen {}", s.foreground, s.fullscreen);
+                        r.send(Event::Snapshot(s));
+                    }
+                    3 => r.send(Event::Start),
+                    4 => r.send(Event::Search),
+                    5 => r.send(Event::Center),
+                    6 => r.send(Event::Control(dice.one(&[None, Some(Page::Power), Some(Page::Sound)]))),
+                    7 => {
+                        let c = dice.roll(256) as u8;
+                        let art = [64, 128, 256]
+                            .map(|s| Arc::new(egui::ColorImage::filled([s, s], egui::Color32::from_gray(c))));
+                        let a = r.app.shared.cfg.dock.art();
+                        r.send(Event::Icon(
+                            PAD.into(),
+                            a,
+                            Some(worker::Icon { art, glass: None }).filter(|_| c > 40),
+                        ));
+                    }
+                    8 => r.app.shared.cfg.own = dice.one(&[made(1), made(30), Default::default()]),
+                    _ => {
+                        let u = r.look();
+                        let mut v = vec![On::Dock, On::Bar]
+                            .into_iter()
+                            .map(|o| r.window(o))
+                            .collect::<Vec<_>>();
+                        let mut places = vec![u.dock.rect, u.bar.rect];
+                        if u.popup.owner.is_some() {
+                            v.push(u.popup.hwnd);
+                            places.push(u.popup.place());
+                        }
+                        for s in u.sides.iter().filter(|s| s.owner.is_some()) {
+                            v.push(s.hwnd);
+                            places.push(s.place());
+                        }
+                        if u.control.open {
+                            v.push(u.control.window_id());
+                            places.push(u.control.place());
+                        }
+                        // The one that opened last is the most likely.
+                        let i = if dice.roll(2) == 0 {
+                            v.len() - 1
+                        } else {
+                            dice.roll(v.len())
+                        };
+                        let (h, p) = (v[i], places[i]);
+                        let mut at = || {
+                            (
+                                p.0 + dice.roll(p.2.max(1) as usize) as i32,
+                                p.1 + dice.roll(p.3.max(1) as usize) as i32,
+                            )
+                        };
+                        let (a, b) = (at(), at());
+                        match dice.roll(8) {
+                            0 => r.right_click(h, a),
+                            1 => r.drag(h, a, b),
+                            2 | 3 => r.point(a, 250),
+                            _ => r.click(h, a),
+                        }
+                    }
+                }
+                r.run(dice.one(&[0, 10, 40, 200]) as u64);
+            }
+            r.reset();
+            r.send(Event::Snapshot(r.snap.clone()));
+            r.run(900);
+            let u = r.look();
+            let open = [
+                u.popup.owner.is_some(),
+                r.deep() > 0,
+                u.control.open,
+                u.notes.float.open,
+                u.search.open,
+                u.switch.float.open,
+            ];
+            let (dock, bar) = (u.dock.rect, u.bar.rect);
+            r.check(open == [false; 6], format!("round {round}: still open: {open:?}"));
+            r.check(
+                dock.2 > 50 && dock.3 > 20 && bar.2 == 1920,
+                format!("round {round}: dock {dock:?}, bar {bar:?}"),
+            );
+            let shown = [On::Dock, On::Bar].map(|o| win::is_shown(r.window(o)));
+            r.check(
+                shown == [true; 2],
+                format!("round {round}: dock and bar shown: {shown:?}"),
+            );
+        }
+        r.base.own = Default::default();
+        r.reset();
+    });
+}
+/// What is new is seen at once: an app's icon, and the bar after a full-screen app.
+#[test]
+#[ignore]
+fn updates() {
+    part("updates", |r| {
+        let icon = |c: egui::Color32| {
+            let art = [64, 128, 256].map(|s| Arc::new(egui::ColorImage::filled([s, s], c)));
+            Some(worker::Icon { art, glass: None })
+        };
+        let art = r.app.shared.cfg.dock.art();
+        let count = |r: &Rig, c: [u8; 3]| {
+            let near = |p: &&image::Rgba<u8>| (0..3).all(|i| p.0[i].abs_diff(c[i]) < 30);
+            r.shot(r.look().dock.hwnd).pixels().filter(near).count()
+        };
+        for (c, other) in [([255, 0, 255], [0, 255, 255]), ([0, 255, 255], [255, 0, 255])] {
+            let color = egui::Color32::from_rgb(c[0], c[1], c[2]);
+            r.send(Event::Icon(PAD.into(), art, icon(color)));
+            r.run(200);
+            let (new, old) = (count(r, c), count(r, other));
+            r.check(
+                new > 300 && old == 0,
+                format!("a new icon: {new} px of it, {old} of the one before"),
+            );
+        }
+        // From one app to a full-screen one, and from there to another.
+        let mut full = r.snap.clone();
+        full.fullscreen = true;
+        full.foreground = 900_002;
+        r.send(Event::Snapshot(full));
+        r.run(500);
+        let h = r.look().bar.hwnd;
+        r.check(!win::is_shown(h), "the bar is gone over a full-screen app");
+        let before = r.shot(h);
+        let mut then = r.snap.clone();
+        then.foreground = 900_003;
+        r.send(Event::Snapshot(then));
+        let came = r.until(1.0, move |_| win::is_shown(h));
+        r.check(came.is_some_and(|t| t < 0.1), format!("it is back after {came:?} s"));
+        // It slides in from nothing. Whatever is to be seen of it on the way has the new name.
+        let name = |r: &Rig| r.look().bar.titles().first().cloned().unwrap_or_default();
+        let mut way = vec![];
+        for _ in 0..60 {
+            way.push((r.shot(h), name(r)));
+            r.run(5);
+        }
+        r.run(400);
+        let (last, new) = (r.shot(h), name(r));
+        let title = |i: &RgbaImage| image::imageops::crop_imm(i, 40, 0, 200, i.height()).to_image();
+        let seen = |i: &RgbaImage| title(i).pixels().any(|p| p.0[3] > 0);
+        r.check(!seen(&way[0].0), "it doesn't start from nothing");
+        let old = way
+            .iter()
+            .filter(|w| seen(&w.0) && (w.1 != new || differ(&title(&w.0), &title(&before)) == 0))
+            .count();
+        let b = differ(&title(&before), &title(&last));
+        r.check(
+            old == 0 && b > 40 && way.iter().any(|w| seen(&w.0)),
+            format!("{old} pictures on the way have the old name; it is {b} px off"),
+        );
+    });
+}
+#[test]
+#[ignore]
+fn own_menus() {
+    part("own menus", |r| {
+        let bar = |r: &Rig| -> Vec<(String, i32, i32)> { r.look().bar.menus_there() };
+        r.check(bar(r).is_empty(), "nobody has menus before making them");
+        r.app.shared.cfg.own = made(3);
+        r.run(300);
+        let there = bar(r);
+        r.check(
+            there
+                .iter()
+                .map(|m| m.0.as_str())
+                .eq(["Work", "Menu number 1", "Menu number 2"]),
+            format!("the bar has {there:?}"),
+        );
+        let h = r.look().bar.hwnd;
+        let at = (there[0].1, there[0].2);
+        r.click(h, at);
+        r.check(
+            r.look().popup.owner == Some(Owner::Bar(2)) && r.deep() == 0,
+            "a click opens it",
+        );
+        // Over an entry on the way nothing opens at once.
+        r.point(r.row_of(0, "Further"), 40);
+        r.check(r.deep() == 0, "a submenu waits a moment");
+        r.run(300);
+        r.check(r.deep() == 1, "pointing at a submenu opens it");
+        r.point(r.row_of(1, "And further"), 350);
+        r.point(r.row_of(2, "The last"), 350);
+        r.check(r.deep() == 3, format!("{} deep instead of 3", r.deep()));
+        let marks: Vec<_> = std::iter::once(&r.look().popup)
+            .chain(&r.look().sides)
+            .map(|p| p.mark().is_some())
+            .collect();
+        r.check(
+            marks == [true, true, true, false],
+            format!("the way there stays marked: {marks:?}"),
+        );
+        let places: Vec<_> = std::iter::once(&r.look().popup)
+            .chain(&r.look().sides)
+            .map(|p| p.place())
+            .collect();
+        r.check(
+            places.windows(2).all(|p| p[1].0 > p[0].0),
+            format!("each to the right of the last: {places:?}"),
+        );
+        for (n, i) in std::iter::once(&r.look().popup)
+            .chain(&r.look().sides)
+            .map(|p| p.hwnd)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .enumerate()
+        {
+            let _ = r.shot(i).save(r.out.join(format!("deep {n}.png")));
+        }
+        // Back to the first one, over another entry.
+        r.point(r.row_of(0, "Notes"), 500);
+        r.check(
+            r.deep() == 0 && r.look().popup.owner.is_some(),
+            "pointing elsewhere closes them",
+        );
+        r.point(r.row_of(0, "Nothing here"), 350);
+        r.check(
+            matches!(&r.look().sides[0].entries[..], [Entry::Item { act: None, label, .. }] if label == "Empty"),
+            "an empty one says so",
+        );
+        r.check(
+            r.look().popup.spot("Unfinished").is_some(),
+            "what has nothing to do is there",
+        );
+        // A click opens at once, and what is clicked in the last one happens.
+        let p = r.look().popup.hwnd;
+        r.click(p, r.row_of(0, "Further"));
+        r.check(r.deep() == 1, "a click opens a submenu");
+        r.point(r.row_of(1, "And further"), 350);
+        r.point(r.row_of(2, "The last"), 350);
+        let (last, spot) = (r.look().sides[2].hwnd, r.row_of(3, "Settings"));
+        r.click(last, spot);
+        r.run(400);
+        r.check(r.look().settings.is_some(), "the entry does what it says");
+        r.check(r.look().popup.owner.is_none() && r.deep() == 0, "and all of them close");
+        r.ui().0.settings = None;
+        // Another preset, or none.
+        r.app.shared.cfg.own.shown = false;
+        r.run(200);
+        r.check(bar(r).is_empty(), "they can be turned off");
+
+        // More than there is room for.
+        r.app.shared.cfg.own = made(30);
+        r.run(300);
+        let there = bar(r);
+        let last = there.last().unwrap().clone();
+        r.check(
+            last.0 == "\u{BB}" && last.1 < 1920 * 62 / 100,
+            format!("the rest is in one more: {there:?}"),
+        );
+        r.click(h, (last.1, last.2));
+        let n = r.look().popup.entries.len();
+        r.check(
+            n + there.len() - 1 == 30,
+            format!("{n} there and {} in the bar", there.len() - 1),
+        );
+        let first = format!("Menu number {}", there.len() - 1);
+        r.point(r.row_of(0, &first), 350);
+        r.check(r.deep() == 1, "and opens from there");
+        r.reset();
+        r.run(400);
+        r.check(r.deep() == 0, "nothing stays open");
+
+        // At the right edge there only is room on the left.
+        let (u, sh) = r.ui();
+        let v = vec![Entry::More {
+            label: "Side".into(),
+            rows: made(1).sets.remove(0).rows,
+        }];
+        u.popup.open(&u.gpu, sh, Owner::Dock, Anchor::Below(1880, 300), v);
+        r.point(r.row_of(0, "Side"), 350);
+        let (a, b) = (r.look().popup.place(), r.look().sides[0].place());
+        r.check(b.0 < a.0 && b.0 >= -30, format!("it opens to the left: {a:?} {b:?}"));
+        r.reset();
+
+        // They are on the main monitor until another one is chosen.
+        let all = [
+            display("main", (0, 0, 1920, 1080), true, 1.0, 60.0),
+            display("other", (1920, 0, 3840, 1080), false, 1.0, 60.0),
+        ];
+        r.plug(&all, all[1].rect);
+        r.app.shared.cfg.own = made(3);
+        r.run(300);
+        let (main, others) = (
+            bar(r).len(),
+            r.look()
+                .extras
+                .iter()
+                .map(|e| e.bar.menus_there().len())
+                .collect::<Vec<_>>(),
+        );
+        r.check(
+            main == 3 && others == [0],
+            format!("{main} menus on the main monitor and {others:?} on the other"),
+        );
+        r.app.shared.cfg.own.monitor = Some("other".into());
+        r.run(300);
+        let there = r.look().extras[0].bar.menus_there();
+        r.check(
+            bar(r).is_empty() && there.len() == 3,
+            format!("moved to the other monitor: {} left, {there:?} there", bar(r).len()),
+        );
+        let h = r.look().extras[0].bar.hwnd;
+        r.click(h, (there[0].1, there[0].2));
+        let p = r.look().popup.place();
+        r.check(
+            r.look().popup.owner == Some(Owner::Bar(2)) && p.0 >= 1890,
+            format!("they open there: {p:?}"),
+        );
+        r.reset();
+        r.app.shared.cfg.own = made(3);
+        r.app.shared.cfg.own.monitor = Some("other".into());
+        r.plug(&all[..1], all[0].rect);
+        r.run(300);
+        r.check(bar(r).len() == 3, "with that monitor unplugged they are back");
+        r.reset();
+    });
+}
+#[test]
+#[ignore]
+fn own_settings() {
+    use egui::{Event as E, Modifiers, PointerButton, pos2, vec2};
+    part("own settings", |r| {
+        r.reset();
+        r.send(Event::OpenSettings);
+        r.run(500);
+        let page = settings::Settings::pages()
+            .iter()
+            .position(|p| *p == "My menus")
+            .unwrap();
+        // First as people see it.
+        for (dark, name) in [(true, "dark"), (false, "light")] {
+            r.app.shared.cfg.theme = if dark { Theme::Dark } else { Theme::Light };
+            for (own, what) in [(Default::default(), "empty"), (made(3), "full")] {
+                r.app.shared.cfg.own = own;
+                let s = r.ui().0.settings.as_mut().unwrap();
+                s.turn_to(page);
+                r.run(400);
+                let s = r.ui().0.settings.as_mut().unwrap();
+                s.choose(if what == "full" { Some(2) } else { None });
+                s.again();
+                r.run(400);
+                let h = handle(&r.look().settings.as_ref().unwrap().window);
+                let _ = r.shot(h).save(r.out.join(format!("{what} {name}.png")));
+            }
+        }
+        r.reset();
+        let mut s = r.ui().0.settings.take().expect("the settings open");
+        let mut bad = vec![];
+        let mut checks = 0;
+        let sh = &mut r.app.shared;
+        sh.cfg.own = Default::default();
+        s.turn(page);
+        let mut time = 0.0;
+        let mut frame = |s: &mut settings::Settings, sh: &mut Shared, e: Vec<E>| {
+            time += 0.1;
+            s.try_out(sh, vec2(1000.0, 1400.0), time, e)
+        };
+        let press = |pressed, pos| E::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let tree = |v: &[own::Row]| {
+            v.iter()
+                .map(|r| format!("{}{}", r.name, r.level))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        macro_rules! at {
+            ($name:expr) => {{
+                let _ = frame(&mut s, sh, vec![]);
+                let all = frame(&mut s, sh, vec![]);
+                let found = all
+                    .iter()
+                    .find(|w| w.4 == $name && w.0.left() > 290.0)
+                    .map(|w| w.0);
+                found.unwrap_or_else(|| {
+                    panic!(
+                        "no {} in {:?}",
+                        $name,
+                        all.iter().map(|w| w.4.clone()).collect::<Vec<_>>()
+                    )
+                })
+            }};
+        }
+        macro_rules! click {
+            ($name:expr) => {{
+                let p = at!($name).center();
+                for e in [E::PointerMoved(p), press(true, p), press(false, p)] {
+                    frame(&mut s, sh, vec![e]);
+                }
+                frame(&mut s, sh, vec![E::PointerGone]);
+            }};
+        }
+        macro_rules! check {
+            ($ok:expr, $what:expr) => {{
+                checks += 1;
+                if !$ok {
+                    let own = &sh.cfg.own;
+                    bad.push(format!(
+                        "{}: {:?}",
+                        $what,
+                        own.set().map(|s| (&s.name, tree(&s.rows)))
+                    ));
+                }
+            }};
+        }
+        macro_rules! now {
+            () => {
+                sh.cfg.own.set().map_or(String::new(), |s| tree(&s.rows))
+            };
+        }
+        click!("New");
+        check!(now!() == "Menu0", "a new preset has a menu");
+        click!("Add: Item");
+        frame(&mut s, sh, vec![E::Text("One".into())]);
+        check!(now!() == "Menu0 One1", "what is typed names the new entry");
+        click!("Find an app");
+        frame(&mut s, sh, vec![E::Text("notep".into())]);
+        click!("Notepad");
+        check!(
+            sh.cfg.own.sets[0].rows[1].kind
+                == own::Kind::Item(own::Deed::App(Pin {
+                    id: PAD.into(),
+                    name: "Notepad".into()
+                })),
+            "an app is chosen"
+        );
+        click!("Menu");
+        click!("Add: Submenu");
+        click!("Add: Line");
+        check!(now!() == "Menu0 One1 Submenu1 2", "a submenu and a line in it");
+        click!("Add: Menu");
+        check!(now!() == "Menu0 One1 Submenu1 2 Menu0", "another menu");
+        // Dragged into the submenu, below its line.
+        let (from, below) = (at!("One").center(), at!("Line"));
+        let to = pos2(below.left() + 30.0 + 2.0 * 18.0 - 6.0, below.bottom());
+        frame(&mut s, sh, vec![E::PointerMoved(from)]);
+        frame(&mut s, sh, vec![press(true, from)]);
+        for k in 1..=6 {
+            frame(&mut s, sh, vec![E::PointerMoved(from + (to - from) * k as f32 / 6.0)]);
+        }
+        frame(&mut s, sh, vec![press(false, to)]);
+        check!(now!() == "Menu0 Submenu1 2 One2 Menu0", "dragged into the submenu");
+        click!("Undo");
+        check!(now!() == "Menu0 One1 Submenu1 2 Menu0", "taken back");
+        // Dropped far away, it stays where it was.
+        frame(&mut s, sh, vec![E::PointerMoved(from)]);
+        frame(&mut s, sh, vec![press(true, from)]);
+        for x in [500.0, 700.0, 900.0] {
+            frame(&mut s, sh, vec![E::PointerMoved(pos2(x, 1300.0))]);
+        }
+        frame(&mut s, sh, vec![press(false, pos2(900.0, 1300.0))]);
+        check!(now!() == "Menu0 One1 Submenu1 2 Menu0", "dropped nowhere");
+        click!("Fold Submenu");
+        check!(sh.cfg.own.sets[0].rows[2].folded, "folded");
+        click!("Submenu");
+        click!("Delete");
+        check!(now!() == "Menu0 One1 Menu0", "deleted with what is in it");
+        click!("Undo");
+        check!(now!() == "Menu0 One1 Submenu1 2 Menu0", "and back");
+
+        // A shortcut, as the keyboard would tell it.
+        sh.cfg.own.sets[0].rows[1].kind = own::Kind::Item(own::Deed::Keys(vec![]));
+        click!("One");
+        s.recorded(sh, Some(vec![own::CTRL, 0x41]));
+        check!(
+            sh.cfg.own.sets[0].rows[1].kind == own::Kind::Item(own::Deed::Keys(vec![])),
+            "nobody asked for one"
+        );
+        click!("Shortcut");
+        s.recorded(sh, Some(vec![own::CTRL, 0x41]));
+        check!(
+            sh.cfg.own.sets[0].rows[1].kind == own::Kind::Item(own::Deed::Keys(vec![own::CTRL, 0x41])),
+            "a shortcut is taken"
+        );
+
+        // Presets: a copy, one out of a file, and one that is no such file.
+        click!("Copy this preset");
+        check!(sh.cfg.own.sets.len() == 2 && sh.cfg.own.on == 1, "a copy is in use");
+        let file = r.out.join("preset.json").to_string_lossy().into_owned();
+        s.picked(sh, win::Ask::Export("My menus".into()), file.clone());
+        s.picked(sh, win::Ask::Import, file.clone());
+        frame(&mut s, sh, vec![]);
+        check!(sh.cfg.own.sets.len() == 2, "an import is only shown at first");
+        click!("Cancel");
+        s.picked(sh, win::Ask::Import, file.clone());
+        click!("Add and use");
+        // What is folded in the settings isn't written down.
+        sh.cfg.own.sets[1].rows.iter_mut().for_each(|r| r.folded = false);
+        check!(
+            sh.cfg.own.sets.len() == 3 && sh.cfg.own.sets[2].rows == sh.cfg.own.sets[1].rows && sh.cfg.own.on == 2,
+            "then it is added, as it was"
+        );
+        // Of two with one name, the one in use is saved.
+        let was = sh.cfg.own.sets[2].clone();
+        sh.cfg.own.sets[2].name = sh.cfg.own.sets[0].name.clone();
+        sh.cfg.own.sets[2].rows.truncate(1);
+        s.picked(sh, win::Ask::Export(sh.cfg.own.sets[2].name.clone()), file.clone());
+        let saved = own::Set::read(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        check!(saved.rows.len() == 1, "the preset in use is saved");
+        sh.cfg.own.sets[2] = was;
+        std::fs::write(&file, "{\"dock\": 1}").unwrap();
+        s.picked(sh, win::Ask::Import, file);
+        click!("OK");
+        check!(sh.cfg.own.sets.len() == 3, "another file is refused");
+        for n in [2, 1, 0] {
+            click!("Delete this preset");
+            check!(sh.cfg.own.sets.len() == n, "a preset is deleted");
+        }
+        let _ = checks;
+        r.checks += checks;
+        for b in &bad {
+            println!("BAD  {b}");
+        }
+        r.bad.extend(bad);
+        r.app.ui.as_mut().unwrap().settings = None;
+        drop(s);
+    });
+}
 /// How busy live pictures keep the graphics card, in percent.
 #[test]
 #[ignore]
@@ -534,13 +1438,13 @@ fn load_of_live_pictures() {
                     |r: Rect4| -> Vec<u8> { (0..r.2 * r.3 * 4).map(|k| 200 | (k as u32 / 9 + i * 3) as u8).collect() };
                 let (a, b) = (r.look().dock.rect, r.look().bar.strip());
                 if dock {
-                    r.send(Event::Live(worker::Glass::Dock(0), Some(px(a)), a));
+                    r.send(Event::Live(worker::Glass::Dock(0), Some(std::sync::Arc::new(px(a))), a));
                 }
                 if apart {
                     r.run(8);
                 }
                 if top {
-                    r.send(Event::Live(worker::Glass::Top(0), Some(px(b)), b));
+                    r.send(Event::Live(worker::Glass::Top(0), Some(std::sync::Arc::new(px(b))), b));
                 }
                 r.run(if apart { 8 } else { 16 });
             }
@@ -598,7 +1502,17 @@ fn cost_of_a_picture() {
 #[test]
 #[ignore]
 fn times_and_triggers() {
-    part("triggers", behaviour);
+    part("triggers", |r| {
+        behaviour(r);
+        // On quitting they are all gone before anything else is, or they flash white.
+        let ours = [On::Bar, On::Dock].map(|o| r.window(o));
+        let before = ours.map(win::is_shown);
+        win::hide_ours();
+        r.check(
+            before == [true; 2] && ours.iter().all(|h| !win::is_shown(*h)),
+            format!("quitting leaves windows behind, which were {before:?}"),
+        );
+    });
 }
 #[test]
 #[ignore]
@@ -820,7 +1734,7 @@ fn monitors(r: &mut Rig) {
             format!("app on {}: named on {on:?}", d.name),
         );
     }
-    // Minimizing or closing it changes nothing until something else is in front, and its own menus come back at once.
+    // Minimizing or closing it changes nothing until something else is in front, and its name comes back at once.
     for (i, d) in all.iter().enumerate() {
         let bar = |r: &Rig, k: usize| {
             let u = r.look();
@@ -830,12 +1744,12 @@ fn monitors(r: &mut Rig) {
         r.plug(&all, d.rect);
         let s = r.app.shared.snap.clone();
         let h = s.foreground;
-        r.send(Event::Menus(h, (vec![("Sprites".into(), None)], false)));
         r.run(60);
         let before = on(r);
+        let name = s.windows.iter().find(|w| w.hwnd == h).unwrap().name.clone();
         r.check(
-            before[i].contains(&"Sprites".into()),
-            format!("{}: its own menus are {:?}", d.name, before[i]),
+            before[i] == [name.clone()],
+            format!("{}: it names {:?}, not {name}", d.name, before[i]),
         );
         let mut down = s.clone();
         for w in &mut down.windows {
@@ -858,11 +1772,15 @@ fn monitors(r: &mut Rig) {
             format!("{}: closing shows {:?}, not {before:?}", d.name, on(r)),
         );
         let mut other = s.clone();
-        other.foreground = s.windows.iter().find(|w| w.hwnd != h).unwrap().hwnd;
+        // One on the same monitor, as each bar goes by its own.
+        let on_it = |w: &&mut Win| w.hwnd != h && w.frame.is_some_and(|f| s.home(f) == d.rect);
+        let next = other.windows.iter_mut().find(on_it).unwrap();
+        next.name = "Another App".into();
+        other.foreground = next.hwnd;
         r.send(Event::Snapshot(other));
         r.run(60);
         r.check(
-            !bar(r, i).contains(&"Sprites".into()),
+            bar(r, i) == ["Another App"],
             format!("{}: another app shows {:?}", d.name, bar(r, i)),
         );
         r.send(Event::Snapshot(s.clone()));
@@ -871,7 +1789,7 @@ fn monitors(r: &mut Rig) {
             on(r) == before,
             format!("{}: going back shows {:?}, not {before:?}", d.name, on(r)),
         );
-        // Everything on the main monitor minimized: its bar has the desktop's name and menus, the others keep theirs.
+        // Everything on the main monitor minimized: its bar has the desktop's name, the others keep theirs.
         let mut none = s.clone();
         for w in &mut none.windows {
             if w.frame.is_some_and(|f| s.home(f) == main.rect) {
@@ -882,7 +1800,7 @@ fn monitors(r: &mut Rig) {
         r.run(60);
         let now = on(r);
         r.check(
-            now[0].first().is_some_and(|n| n == "Desktop") && now[0].len() > 3,
+            now[0].first().is_some_and(|n| n == "Desktop") && now[0].len() == 1,
             format!("{}: with the main monitor empty its bar shows {:?}", d.name, now[0]),
         );
         r.check(
@@ -945,6 +1863,13 @@ fn monitors(r: &mut Rig) {
                     "window {front} in front, {gone:?} minimized: the bars say {:?}, not {want:?}",
                     titles(r)
                 ),
+            );
+            let to = r.look().bar.latest(&r.app.shared);
+            // Minimized, it is the one the main bar names: here the desktop.
+            let want = if gone == Some(front) { 0 } else { ids[front] };
+            r.check(
+                to == want,
+                format!("window {front} in front: a shortcut goes to {to}, not {want}"),
             );
         }
         // All of the other monitor's windows minimized: its bar keeps the last one.
@@ -1089,7 +2014,7 @@ fn monitors(r: &mut Rig) {
     let mut s = r.snap.clone();
     (s.displays, s.screen, s.full) = (all.to_vec(), main.rect, vec![left.rect]);
     r.send(Event::Snapshot(s));
-    r.run(200);
+    r.run(600);
     let gone: Vec<_> = r
         .look()
         .extras
@@ -1403,6 +2328,14 @@ fn looks_glass(r: &mut Rig) {
     r.vary(Dock, "depth", none, set!(glass.depth = [1.0, 15.0, 40.0]));
     r.vary(Dock, "dispersion", none, set!(glass.dispersion = [0.0, 0.5, 1.0]));
     r.vary(Dock, "frost", none, set!(glass.frost = [0.0, 10.0, 40.0]));
+    // The search is made of what was chosen, too, without a least of its own.
+    r.vary(On::Search, "frost", none, set!(glass.frost = [0.0, 8.0, 20.0]));
+    r.vary(
+        On::Search,
+        "tinted opacity",
+        |c| c.dock.surface = Surface::Tinted,
+        set!(dock.paint.tinted = [0.0, 0.4, 0.75]),
+    );
     r.vary(Dock, "specular", none, set!(glass.specular = [0.0, 0.5, 1.0]));
     r.vary(
         Dock,
@@ -1816,7 +2749,6 @@ fn looks_bar(r: &mut Rig) {
         sheet.windows(2).all(|w| differ(&w[0], &w[1]) > 4),
         "every state of the battery looks its own",
     );
-    r.vary(Bar, "app menus", none, set!(bar.menus = [false, true]));
     r.vary(Bar, "control center icon", none, set!(control.enabled = [false, true]));
     r.vary(
         Search,
@@ -1845,7 +2777,7 @@ fn looks_bar(r: &mut Rig) {
     );
     skin::STRONGER.store(100, Relaxed);
     r.reset();
-    r.vary(Bar, "text size", none, set!(text.bar = [0.7, 1.0, 1.6]));
+    r.vary(Bar, "text size", none, set!(text.size = [0.7, 1.0, 1.6]));
     r.vary(Bar, "logo size", none, set!(bar.logo_size = [0.7, 1.0, 1.6]));
     r.vary(
         Bar,
@@ -2010,7 +2942,11 @@ fn tiles(r: &mut Rig) {
                     })
                 })
                 .collect();
-            r.send(Event::Live(worker::Glass::Tile, Some(px.clone()), at));
+            r.send(Event::Live(
+                worker::Glass::Tile,
+                Some(std::sync::Arc::new(px.clone())),
+                at,
+            ));
             r.run(25);
             // Solid from the start: half transparent the graphics card would mix it, and does that wrong.
             let h = h_of(r);
@@ -2021,7 +2957,11 @@ fn tiles(r: &mut Rig) {
                 format!("the pane for {s:?} is solid while it appears: {p:?}"),
             );
             r.run(300);
-            r.send(Event::Live(worker::Glass::Tile, Some(px.clone()), at));
+            r.send(Event::Live(
+                worker::Glass::Tile,
+                Some(std::sync::Arc::new(px.clone())),
+                at,
+            ));
             r.run(40);
             let f = &r.look().tile.float;
             let (open, at, h) = (f.open, f.on_screen(f.pane()), f.hwnd);
@@ -2155,40 +3095,124 @@ fn every_display(r: &mut Rig) {
             }
         };
         feed(r, 3);
-        let open = r.look().control.sounds().0.expect("a speaker");
+        let open = r.look().control.choices(Page::Sound).0;
         tap(r, open);
         feed(r, 30);
         let _ = r.shot(r.window(On::Control)).save(r.out.join(format!("Sound {n}.png")));
-        let (_, all, back) = r.look().control.sounds();
-        r.check(all.len() == n + 1, format!("{} places for {n} devices", all.len()));
+        let (_, all, [volume, _, back]) = r.look().control.choices(Page::Sound);
+        r.check(all.len() == n, format!("{} places for {n} devices", all.len()));
         feed(r, 1);
-        tap(r, all[n.min(all.len() - 1)]);
+        tap(r, all[n - 1]);
         let on: Vec<bool> = r.look().control.known().outputs.iter().map(|o| o.on).collect();
         let good = on.iter().enumerate().all(|(i, o)| *o == (i == n - 1));
         r.check(good, format!("the last of {n} devices was chosen: {on:?}"));
-        tap(r, all[0]);
+        tap(r, volume);
         let v = r.look().control.known().volume.map_or(9.0, |v| v.0);
         r.check((v - 0.5).abs() < 0.02, format!("the volume on its page leads to {v}"));
         tap(r, back);
         r.run(100);
-        let gone = r.look().control.sounds().1.is_empty() && r.look().control.open;
+        let gone = r.look().control.choices(Page::Sound).1.is_empty() && r.look().control.open;
         r.check(gone, "back from the sound to the controls");
+    }
+    // And for the microphones, the ways to use the displays, and wireless displays.
+    let device = |id: usize, glyph| crate::system::Output {
+        id: id.to_string(),
+        name: format!("Device {id} (with a long name that has to be cut off)"),
+        glyph,
+        on: id == 0,
+    };
+    for (what, screens, n) in [
+        (Page::Mic, 1, 3),
+        (Page::Mic, 1, 0),
+        (Page::Project, 1, 4),
+        (Page::Project, 2, 4),
+        (Page::Cast, 1, 0),
+        (Page::Cast, 1, 3),
+        (Page::Power, 1, 3),
+    ] {
+        r.reset();
+        r.app.shared.cfg.control.items = vec![
+            Control::Volume,
+            Control::Mic,
+            Control::Project,
+            Control::Cast,
+            Control::Power,
+        ];
+        r.show(On::Control);
+        let state = crate::system::State {
+            mic: Some(false),
+            inputs: (0..n).map(|i| device(i, "\u{E720}")).collect(),
+            power: (0..n).map(|i| device(i, "\u{EC49}")).collect(),
+            casts: (0..n).map(|i| device(i, "\u{EC15}")).collect(),
+            project: Some(crate::win::Project::First),
+            screens,
+            ..Default::default()
+        };
+        let feed = |r: &mut Rig, times| {
+            for _ in 0..times {
+                r.send(Event::Controls(Box::new(state.clone())));
+                r.run(20);
+            }
+        };
+        feed(r, 3);
+        let from = r.look().control.choices(what).0;
+        let (u, sh) = r.ui();
+        if matches!(what, Page::Mic | Page::Power) {
+            let _ = u.control.right(sh, from);
+        } else {
+            u.control.press(sh, from);
+            let _ = u.control.release(sh, from);
+        }
+        feed(r, 30);
+        let name = format!("{what:?} {n} of {screens}.png");
+        let _ = r.shot(r.window(On::Control)).save(r.out.join(name));
+        let (_, all, [_, _, back]) = r.look().control.choices(what);
+        r.check(all.len() == n, format!("{what:?}: {} rows, not {n}", all.len()));
+        if let Some(last) = all.last().copied() {
+            let (u, sh) = r.ui();
+            // Whoever watches this PC knows nothing in a test, and may say so late and at any time.
+            u.control.update(state.clone());
+            u.control.press(sh, last);
+            let _ = u.control.release(sh, last);
+            let known = r.look().control.known();
+            let good = match what {
+                Page::Mic => known.inputs.iter().position(|o| o.on) == Some(n - 1),
+                Page::Power => known.power.iter().position(|o| o.on) == Some(n - 1),
+                // With one display there is nothing to choose.
+                Page::Project if screens < 2 => known.project == Some(crate::win::Project::First),
+                Page::Project => known.project == Some(crate::win::Project::Second),
+                // Windows' own panel takes over.
+                _ => !r.look().control.open,
+            };
+            r.check(good, format!("{what:?} with {screens} displays: the last row"));
+        }
+        if r.look().control.open {
+            let (u, sh) = r.ui();
+            u.control.press(sh, back);
+            let _ = u.control.release(sh, back);
+            r.run(100);
+            let gone = r.look().control.page.is_none() && r.look().control.open;
+            r.check(gone, format!("back from {what:?} to the controls"));
+        }
     }
     // The keys for them open, change and close them.
     r.reset();
-    for (sound, want) in [
-        (true, (true, true)),
-        (true, (false, false)),
-        (false, (true, false)),
-        (true, (true, true)),
-        (false, (false, false)),
+    for (page, want) in [
+        (Some(Page::Sound), (true, Some(Page::Sound))),
+        (Some(Page::Sound), (false, None)),
+        (None, (true, None)),
+        (Some(Page::Project), (true, Some(Page::Project))),
+        (Some(Page::Cast), (true, Some(Page::Cast))),
+        (Some(Page::Cast), (false, None)),
+        (Some(Page::Project), (true, Some(Page::Project))),
+        (None, (false, None)),
     ] {
-        r.send(Event::Control(sound));
+        r.send(Event::Control(page));
         r.run(500);
-        let now = (r.look().control.open, r.look().control.sound);
+        let now = (r.look().control.open, r.look().control.page);
         r.check(
             now == want,
-            format!("the key (sound: {sound}) leads to {now:?}, not {want:?}"),
+            format!("the key ({page:?}) leads to {now:?}, not {want:?}"),
         );
     }
     r.reset();
@@ -2272,7 +3296,7 @@ fn looks_panels(r: &mut Rig) {
         );
         r.vary(on, "theme", none, set!(theme = [Theme::Light, Theme::Dark]));
     }
-    r.vary(Menu, "text size", none, set!(text.menus = [0.7, 1.0, 2.0]));
+    r.vary(Menu, "text size", none, set!(text.size = [0.7, 1.0, 1.6]));
     // The clock lights up under the pointer, and more so while its panel is open.
     r.reset();
     r.run(400);
@@ -2346,20 +3370,20 @@ fn looks_panels(r: &mut Rig) {
     );
     r.wallpaper();
     r.run(200);
-    r.vary(Control, "size", none, set!(control.size = [0.7, 1.0, 1.6]));
+    r.vary(Control, "size", none, set!(popups = [0.7, 1.0, 1.6]));
     r.vary(
         Control,
         "edge lighting",
         |c| c.glass.apply_preset(Preset::Regular),
         set!(control.edge = [false, true]),
     );
-    r.vary(Popups, "size", none, set!(notes.size = [0.7, 1.0, 1.6]));
+    r.vary(Popups, "size", none, set!(popups = [0.7, 1.0, 1.6]));
     r.vary(Popups, "at once", none, set!(notes.most = [1, 3, 5]));
     r.vary(Popups, "what they say", none, set!(notes.text = [false, true]));
     r.vary(Center, "calendar", none, set!(notes.calendar = [false, true]));
-    r.vary(Search, "text size", none, set!(text.menus = [0.9, 1.3, 2.0]));
+    r.vary(Search, "text size", none, set!(text.size = [0.9, 1.3, 1.6]));
     r.vary(Search, "web", none, set!(search.web = [false, true]));
-    r.vary(Start, "text size", none, set!(text.menus = [0.9, 1.3]));
+    r.vary(Start, "text size", none, set!(text.size = [0.9, 1.3]));
     r.vary(Start, "theme", none, set!(theme = [Theme::Light, Theme::Dark]));
     r.vary(
         Switch,
@@ -2367,9 +3391,9 @@ fn looks_panels(r: &mut Rig) {
         none,
         set!(switch.look = [SwitchLook::Previews, SwitchLook::Icons]),
     );
-    r.vary(Switch, "size", none, set!(switch.size = [0.6, 1.0, 1.6]));
+    r.vary(Switch, "size", none, set!(previews = [0.6, 1.0, 1.6]));
     r.vary(Switch, "theme", none, set!(theme = [Theme::Light, Theme::Dark]));
-    r.vary(Peek, "size", none, set!(dock.peek_size = [0.6, 1.0, 1.8]));
+    r.vary(Peek, "size", none, set!(previews = [0.6, 1.0, 1.6]));
     // An app whose last window closes while the pointer rests on its icon has nothing to preview.
     r.reset();
     r.app.shared.cfg.dock.peek_delay = 0.0;
@@ -2522,7 +3546,7 @@ fn start_menu(r: &mut Rig) {
         let has = labels(r);
         let there = |l: &str| has.iter().any(|h| h == l);
         // Its picture of what is behind it has the search in it, not only the wallpaper.
-        let under = r.app.shared.worker.wanted(Glass::Side);
+        let under = r.app.shared.worker.wanted(Glass::Side(0));
         let search = r.look().search.hwnd;
         r.check(
             matches!(&under, Live::Windows(_, w) if w.last().is_some_and(|p| p.0 == search)),
@@ -3038,7 +4062,7 @@ fn pointing(r: &mut Rig) {
                 2 => c.dock.labels = k % 2 == 1,
                 _ => {
                     c.dock.labels = true;
-                    c.text.labels = [0.7, 1.2, 2.0][k];
+                    c.text.size = [0.7, 1.1, 1.6][k];
                 }
             }
             if set == 0 {
@@ -3128,7 +4152,7 @@ fn behaviour(r: &mut Rig) {
         for _ in 0..2 {
             r.send(Event::Live(
                 Glass::Top(0),
-                Some(vec![v; (at.2 * at.3 * 4) as usize]),
+                Some(std::sync::Arc::new(vec![v; (at.2 * at.3 * 4) as usize])),
                 at,
             ));
             r.run(900);
@@ -3142,7 +4166,7 @@ fn behaviour(r: &mut Rig) {
         if dark {
             r.send(Event::Live(
                 Glass::Bar(0),
-                Some(vec![v; (bar.2 * bar.3 * 4) as usize]),
+                Some(std::sync::Arc::new(vec![v; (bar.2 * bar.3 * 4) as usize])),
                 bar,
             ));
         }
@@ -3157,8 +4181,16 @@ fn behaviour(r: &mut Rig) {
         s.fullscreen = full;
         r.send(Event::Snapshot(s));
         r.run(700);
+        let ours = [r.window(On::Bar), r.window(On::Dock)];
+        let empty = |r: &Rig| ours.map(|h| r.shot(h).pixels().all(|p| p.0[3] == 0));
+        let before = empty(r);
         r.app.summon();
         if full {
+            // What they looked like on the desktop is still in the windows, and would flash up.
+            r.check(
+                empty(r) == [true; 2],
+                format!("the bar and the dock come out as they were: {before:?}, {:?}", empty(r)),
+            );
             // Not before there is a picture of the app: a copy of the screen may still show the desktop.
             r.run(100);
             let away = |r: &Rig| (r.look().bar.look().0, r.look().dock.look().0);
@@ -3167,7 +4199,17 @@ fn behaviour(r: &mut Rig) {
                 format!("out before the app's picture is there: {:?}", away(r)),
             );
             let at = r.look().bar.strip();
-            let px = vec![250; (at.2 * at.3 * 4) as usize];
+            let px = std::sync::Arc::new(vec![250; (at.2 * at.3 * 4) as usize]);
+            // One of the wallpaper that was still on its way is none.
+            r.app.shared.worker.made(Glass::Top(0), Live::Wallpaper(at));
+            r.send(Event::Live(Glass::Top(0), Some(px.clone()), at));
+            r.run(50);
+            r.check(
+                away(r).0 == 1.0 && !win::is_shown(r.look().bar.fade.window()),
+                format!("the wallpaper is behind the bar over an app: {:?}", away(r)),
+            );
+            let now = r.app.shared.worker.wanted(Glass::Top(0));
+            r.app.shared.worker.made(Glass::Top(0), now);
             r.send(Event::Live(Glass::Top(0), Some(px), at));
             r.run(50);
             r.check(
@@ -3190,7 +4232,7 @@ fn behaviour(r: &mut Rig) {
         for v in [250u8, 20] {
             for _ in 0..2 {
                 let px = vec![v; (at.2 * at.3 * 4) as usize];
-                r.send(Event::Live(Glass::Top(0), Some(px), at));
+                r.send(Event::Live(Glass::Top(0), Some(std::sync::Arc::new(px)), at));
                 r.run(900);
             }
             let top = r.app.shared.worker.wanted(Glass::Top(0));
@@ -3214,10 +4256,148 @@ fn behaviour(r: &mut Rig) {
                 format!("full {full}, {v}: the bar has a ground of its own: {p:?}"),
             );
         }
+        if full {
+            // Nor does it stay away for ever where no picture comes.
+            r.app.shared.pinned = false;
+            r.run(900);
+            r.app.summon();
+            r.run(700);
+            let out = (r.look().bar.look().0, r.look().dock.look().0);
+            r.check(
+                out.0 < 0.5 && out.1 < 0.5,
+                format!("no picture came, and it is still away: {out:?}"),
+            );
+            // All of the bar moves as one: every picture on the way is the last one, only further up.
+            r.app.shared.pinned = false;
+            r.run(900);
+            r.app.summon();
+            r.run(50);
+            let at = r.look().bar.strip();
+            let now = r.app.shared.worker.wanted(Glass::Top(0));
+            r.app.shared.worker.made(Glass::Top(0), now);
+            let px = vec![20; (at.2 * at.3 * 4) as usize];
+            r.send(Event::Live(Glass::Top(0), Some(std::sync::Arc::new(px)), at));
+            let mut way = vec![];
+            for _ in 0..150 {
+                r.run(1);
+                way.push((r.look().bar.look().0, r.shot(ours[0])));
+            }
+            r.run(500);
+            let last = r.shot(ours[0]);
+            let (wide, high) = (last.width() / 2, last.height());
+            let moved = |i: &RgbaImage, by: u32| {
+                // The graphics card rounds a colour up here and down there, by a step nobody sees.
+                let same = |x, y| {
+                    let (a, b) = (i.get_pixel(x, y).0, last.get_pixel(x, y + by).0);
+                    a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 2)
+                };
+                (0..high - by).all(|y| (0..wide).all(|x| same(x, y)))
+            };
+            let on_it = way.iter().filter(|w| w.0 > 0.0 && w.0 < 0.9).collect::<Vec<_>>();
+            // Only about as far up as it is right then, or nearly nothing would be left to compare.
+            let long = (r.app.shared.cfg.bar.height + 2.0) * high as f32 / r.app.shared.cfg.bar.height;
+            let near = |hidden: f32| {
+                let by = (hidden * long).round() as u32;
+                by.saturating_sub(1)..(by + 2).min(high)
+            };
+            let torn = on_it.iter().filter(|w| !near(w.0).any(|by| moved(&w.1, by))).count();
+            r.check(
+                !on_it.is_empty() && torn == 0,
+                format!("the text moves within the bar in {torn} of {} pictures", on_it.len()),
+            );
+        }
         r.app.shared.pinned = false;
         r.send(Event::Snapshot(r.snap.clone()));
         r.run(700);
     }
+    // From an app that has the whole screen to a window over it, and once more: nothing old shows on the way out.
+    r.reset();
+    (r.app.shared.cfg.bar.surface, r.app.shared.cfg.bar.text) = (Surface::Clear, TextColor::Light);
+    (r.app.shared.cfg.bar.hide, r.app.shared.cfg.dock.hide) = (config::Hide::Never, config::Hide::Never);
+    let mut game = r.snap.clone();
+    game.windows.truncate(2);
+    (game.windows[0].frame, game.windows[0].z) = (Some((0, 0, 1920, 1080)), 0);
+    (game.windows[1].frame, game.windows[1].z) = (None, 1);
+    (game.foreground, game.fullscreen) = (game.windows[0].hwnd, true);
+    let mut over = game.clone();
+    (over.windows[0].z, over.windows[1].z) = (1, 0);
+    over.windows[1].frame = Some((400, 300, 1300, 700));
+    (over.foreground, over.fullscreen) = (over.windows[1].hwnd, false);
+    // How far the bar is out of sight, a picture at a time, and whether it was on its way for some of them.
+    let way = |r: &mut Rig| -> Vec<f32> {
+        let v = (0..40).map(|_| {
+            r.run(10);
+            r.look().bar.look().0
+        });
+        let v = v.collect();
+        r.run(500);
+        v
+    };
+    let slides = |v: &[f32]| v.iter().filter(|h| (0.01..0.99).contains(*h)).count() > 3;
+    for time in 0..2 {
+        r.send(Event::Snapshot(game.clone()));
+        let away = way(r);
+        r.check(
+            slides(&away) && r.look().bar.look().0 == 1.0 && r.look().dock.look().0 == 1.0,
+            format!("switch {time}: they don't slide away: {away:?}"),
+        );
+        r.send(Event::Snapshot(over.clone()));
+        let (mut early, mut old) = (0, 0);
+        for _ in 0..15 {
+            r.run(10);
+            early += usize::from(r.look().bar.look().0 < 1.0 || r.look().dock.look().0 < 1.0);
+            old += usize::from(win::is_shown(r.look().bar.fade.window()));
+        }
+        r.check(
+            (early, old) == (0, 0),
+            format!("switch {time}: out {early} times before the app's picture, {old} times with an old one"),
+        );
+        let at = r.look().bar.strip();
+        let now = r.app.shared.worker.wanted(Glass::Top(0));
+        r.check(
+            matches!(&now, Live::Windows(_, w) if w.iter().any(|w| w.0 == over.windows[0].hwnd)),
+            format!("switch {time}: the top is no picture of the app behind: {now:?}"),
+        );
+        r.app.shared.worker.made(Glass::Top(0), now);
+        let px = vec![250; (at.2 * at.3 * 4) as usize];
+        r.send(Event::Live(Glass::Top(0), Some(std::sync::Arc::new(px)), at));
+        let back = way(r);
+        r.check(
+            slides(&back),
+            format!("switch {time}: they don't slide back in: {back:?}"),
+        );
+        let out = (r.look().bar.look().0, r.look().dock.look().0);
+        r.check(
+            out == (0.0, 0.0) && win::is_shown(r.look().bar.fade.window()),
+            format!("switch {time}: they don't come out: {out:?}"),
+        );
+    }
+    // Switching again while they are on their way, they turn round where they are.
+    r.send(Event::Snapshot(game.clone()));
+    r.run(40);
+    let at = r.look().bar.look().0;
+    r.send(Event::Snapshot(over.clone()));
+    let back = way(r);
+    let most = back.iter().copied().fold(0.0, f32::max);
+    r.check(
+        (0.01..0.99).contains(&at) && most < 1.0 && r.look().bar.look().0 == 0.0,
+        format!("switched at {at}, the way back starts over: {back:?}"),
+    );
+    // Out over the app already, they stay for the window one goes to.
+    r.send(Event::Snapshot(game.clone()));
+    r.run(900);
+    r.app.summon();
+    r.run(900);
+    let out = r.look().bar.look().0;
+    r.app.shared.parting = Some(Instant::now());
+    r.send(Event::Snapshot(over.clone()));
+    let v = way(r);
+    r.check(
+        out == 0.0 && v.iter().all(|h| *h == 0.0),
+        format!("out over the app, and with the switch they come out once more: {v:?}"),
+    );
+    r.app.shared.pinned = false;
+    r.reset();
     // A window that reaches into a bar that always stays changes nothing about it.
     r.reset();
     (r.app.shared.cfg.bar.surface, r.app.shared.cfg.bar.text) = (Surface::Clear, TextColor::Light);
@@ -3233,6 +4413,22 @@ fn behaviour(r: &mut Rig) {
         now == before && !matches!(top, Live::Windows(..)),
         format!("a window in the bar: the darker top was at {before:?} and is at {now:?}, {top:?}"),
     );
+    // A page that an app has laid over its window in a window of its own: the dock shows it, and stays.
+    let mut s = r.snap.clone();
+    s.windows[0].frame = Some((300, 150, 1500, 800));
+    s.pieces = vec![win::Piece {
+        hwnd: 900_078,
+        z: 0,
+        frame: (0, 130, 1920, 1060),
+    }];
+    r.send(Event::Snapshot(s));
+    r.run(300);
+    let dock = r.app.shared.worker.wanted(Glass::Dock(0));
+    r.check(
+        matches!(&dock, Live::Windows(_, w) if w.last().is_some_and(|w| w.0 == 900_078)),
+        format!("a page over a window: behind the dock is {dock:?}"),
+    );
+    r.check(r.look().dock.look().0 == 0.0, "a page over a window hides the dock");
     // A game behind the window in front: the dark top is that of the game, and only of that.
     let mut s = r.snap.clone();
     let mut game = s.windows[0].clone();
@@ -3249,7 +4445,7 @@ fn behaviour(r: &mut Rig) {
         format!("a game behind a window: the darker top is at {at:?} and shows {top:?}"),
     );
     let px = vec![250; (at.2 * at.3 * 4) as usize];
-    r.send(Event::Live(Glass::Top(0), Some(px), at));
+    r.send(Event::Live(Glass::Top(0), Some(std::sync::Arc::new(px)), at));
     r.run(900);
     let shown = win::is_shown(r.look().bar.fade.window());
     r.check(
@@ -3310,11 +4506,9 @@ fn behaviour(r: &mut Rig) {
         let v = || vec![item("Open", Act::Settings), item("Quit", Act::Quit)];
         let (u, sh) = r.ui();
         u.popup.open(&u.gpu, sh, Owner::Dock, Anchor::Below(x - 100, y), v());
-        u.side
-            .open(&u.gpu, sh, Owner::Side(0), Anchor::Beside(x - 100, x, y), v());
         u.popups.add(&u.gpu, sh, notes::sample());
         r.run(60);
-        for g in [Glass::Popup, Glass::Side, Glass::Notes] {
+        for g in [Glass::Popup, Glass::Notes] {
             let w = r.app.shared.worker.wanted(g);
             r.check(
                 w != Live::Off,
@@ -3330,12 +4524,11 @@ fn behaviour(r: &mut Rig) {
         let (u, _) = r.ui();
         u.settings = None;
         u.popup.close();
-        u.side.close();
         u.popups.close();
         // They fade out over what is behind them.
         r.run(400);
         r.check(
-            [Glass::Popup, Glass::Side, Glass::Notes]
+            [Glass::Popup, Glass::Notes]
                 .iter()
                 .all(|g| r.app.shared.worker.wanted(*g) == Live::Off),
             "menus closed: still copies the screen",
@@ -3346,7 +4539,15 @@ fn behaviour(r: &mut Rig) {
     let mut game = r.snap.clone();
     game.fullscreen = true;
     r.send(Event::Snapshot(game));
-    r.run(150);
+    // Even while the bar and the dock are still on their way out.
+    r.run(20);
+    r.app.show_search();
+    r.run(30);
+    r.check(
+        !r.look().search.open,
+        "the search opens over an app that just took the whole screen",
+    );
+    r.run(500);
     r.check(
         !r.look().dock.look().2 && live(r) == [false, false],
         "a full-screen app: the dock is still at work",
@@ -3375,6 +4576,8 @@ fn behaviour(r: &mut Rig) {
         r.ui().0.popups.close();
         r.run(260);
     }
+    admin_note(r);
+    question(r);
     windows_key(r);
     let quiet = |r: &Rig| r.app.shared.quiet;
     r.check(quiet(r), "a full-screen app: do not disturb stays off");
@@ -3384,6 +4587,7 @@ fn behaviour(r: &mut Rig) {
     r.app.shared.cfg.notes.quiet = true;
     r.send(Event::Snapshot(r.snap.clone()));
     r.run(100);
+    bar_clicks(r);
     r.check(!quiet(r), "do not disturb stays on without a full-screen app");
     // One on another monitor counts as well, and our own popups keep quiet with it.
     let mut other = r.snap.clone();
@@ -3453,7 +4657,7 @@ fn behaviour(r: &mut Rig) {
     for speed in [0.5, 1.0, 2.0] {
         r.reset();
         r.run(500);
-        r.app.shared.cfg.dock.hide_speed = speed;
+        r.app.shared.cfg.speed = speed;
         r.app.shared.cfg.dock.hide = Hide::Always;
         took.push(
             r.until(3.0, |m| m.ui.as_ref().unwrap().dock.look().0 == 1.0)
@@ -4016,7 +5220,7 @@ fn settings_window(r: &mut Rig) {
                     .flatten()
                     .map(|c| c.split(": ").next().unwrap().to_string())
                     .collect();
-                if all.len() > 1 && title != "General" && !all.contains("glass.preset") {
+                if all.len() > 1 && !["General", "Replace Windows"].contains(&title) && !all.contains("glass.preset") {
                     bad.push(format!("{title} ({which}): one control changes {all:?}"));
                 }
                 if all.is_empty() && kind != "opens" {
@@ -4067,8 +5271,31 @@ fn settings_window(r: &mut Rig) {
         .cloned()
         .collect();
     println!("  settings no control changed: {missing:?}\n  controls that changed none: {idle:#?}");
-    // Those two are chosen on the menu bar itself.
-    if missing != ["bar.tray_hidden", "bar.tray_order"] {
+    // Chosen on the menu bar itself, or where there are several presets, which has a test of its own; or what was said
+    // already.
+    let elsewhere = ["bar.tray_hidden", "bar.tray_order", "own.on", "told"];
+    // One good value for everybody. They are only in the file, for those who want to go that far.
+    let fixed = [
+        "control.dim_in",
+        "control.dim_out",
+        "dock.padding",
+        "dock.peek_delay",
+        "feel.menu",
+        "glass.border",
+        "glass.depth",
+        "glass.dispersion",
+        "glass.light_angle",
+        "glass.refraction",
+        "level.seconds",
+        "notes.most",
+        "tiling.brightness",
+        "tiling.opacity",
+    ];
+    if missing.len() != elsewhere.len() + fixed.len()
+        || !missing
+            .iter()
+            .all(|m| elsewhere.contains(&m.as_str()) || fixed.contains(&m.as_str()))
+    {
         bad.push(format!("nothing changes {missing:?}"));
     }
     // Defaults next to someone's own settings.
@@ -4186,7 +5413,7 @@ fn displays(r: &mut Rig, all: &[(i32, i32, f64)]) {
                     c.dock.padding,
                     c.dock.gap,
                     c.dock.radius,
-                    c.dock.peek_size,
+                    c.previews,
                 ) = (
                     k(24.0, 96.0),
                     k(24.0, 160.0),
@@ -4195,27 +5422,10 @@ fn displays(r: &mut Rig, all: &[(i32, i32, f64)]) {
                     k(2.0, 30.0),
                     k(0.0, 40.0),
                     k(0.0, 60.0),
-                    k(0.6, 1.8),
+                    k(0.6, 1.6),
                 );
-                (
-                    c.bar.height,
-                    c.text.bar,
-                    c.text.menus,
-                    c.text.labels,
-                    c.control.size,
-                    c.notes.size,
-                    c.notes.most,
-                    c.notes.calendar,
-                ) = (
-                    k(22.0, 48.0),
-                    k(0.7, 1.6),
-                    k(0.7, 2.0),
-                    k(0.7, 2.0),
-                    k(0.7, 1.6),
-                    k(0.7, 1.6),
-                    k(1.0, 5.0) as u8,
-                    large,
-                );
+                (c.bar.height, c.text.size, c.popups, c.notes.most, c.notes.calendar) =
+                    (k(22.0, 48.0), k(0.7, 1.6), k(0.7, 1.6), k(1.0, 5.0) as u8, large);
                 // Windows are in the way of it on a small display.
                 c.dock.hide = Hide::Never;
                 (c.dock.labels, c.dock.surface, c.control.items, c.notes.seconds) =
@@ -4311,4 +5521,118 @@ fn displays(r: &mut Rig, all: &[(i32, i32, f64)]) {
         }
     }
     *DISPLAY.lock().unwrap() = Some((1920, 1080, 1.0));
+}
+
+/// Our own notification says all of its text even where others mustn't, and a click on it opens the settings.
+fn admin_note(r: &mut Rig) {
+    let was = std::mem::replace(&mut r.app.shared.cfg.notes.text, false);
+    let (u, sh) = r.ui();
+    u.popups
+        .add(&u.gpu, sh, vec![crate::admin::note(EXPLORER, "Registry Editor")]);
+    r.run(600);
+    let shot = r.shot(r.window(On::Popups));
+    let _ = shot.save(r.out.join("admin note.png"));
+    let (note, at) = {
+        let p = &r.look().popups;
+        (p.first(), p.middle())
+    };
+    r.check(
+        note.is_some_and(|n| n.title == "Registry Editor runs as administrator" && n.body.contains("Click")),
+        "the notification about administrator rights lacks its text",
+    );
+    let (u, sh) = r.ui();
+    let act = at.and_then(|c| u.popups.click(sh, c));
+    r.check(
+        matches!(act, Some(Act::Settings)),
+        "a click on the notification about administrator rights doesn't open the settings",
+    );
+    r.app.shared.cfg.notes.text = was;
+    r.ui().0.popups.close();
+    r.run(400);
+}
+
+/// Nothing shuts down before it was agreed to.
+fn question(r: &mut Rig) {
+    use crate::sure::What;
+    for (what, name) in [(What::Shutdown, "shut down"), (What::Restart, "restart")] {
+        for i in 0..2 {
+            let (u, sh) = r.ui();
+            u.sure.ask(&u.gpu, sh, what);
+            r.run(500);
+            let f = &r.look().sure.float;
+            let (open, id) = (f.open, f.hwnd);
+            let _ = r.shot(id).save(r.out.join(format!("question {name}.png")));
+            let early = r.ui().0.sure.unanswered();
+            r.check(
+                early.is_none(),
+                format!("it would {name} before there was time to answer"),
+            );
+            r.check(open, format!("the question before it would {name} doesn't show"));
+            let u = r.ui().0;
+            let beside = (u.sure.button(0).0, u.sure.button(0).1 - 60);
+            let missed = u.sure.click(beside);
+            r.check(missed.is_none(), format!("a click beside the buttons would {name}"));
+            let u = r.ui().0;
+            let at = u.sure.button(i);
+            let did = u.sure.click(at);
+            r.check(
+                did == (i == 1).then_some(what),
+                format!("button {i} of the question to {name}: {did:?}"),
+            );
+            r.run(400);
+            let f = &r.look().sure.float;
+            let there = f.open || f.fading();
+            r.check(!there, format!("the question to {name} stays after an answer"));
+        }
+    }
+}
+
+/// The volume and the microphone in the menu bar: left switches it off and on again, right opens its page.
+fn bar_clicks(r: &mut Rig) {
+    r.reset();
+    r.send(Event::Snapshot(r.snap.clone()));
+    (r.app.shared.cfg.bar.volume, r.app.shared.cfg.bar.mic) = (true, true);
+    r.run(400);
+    let bar = r.window(On::Bar);
+    for (name, page) in [("volume", Page::Sound), ("mic", Page::Mic)] {
+        let at = |r: &Rig| {
+            let v = r.look().bar.things();
+            v.into_iter().find(|t| t.0 == name).map(|t| (t.1, t.2))
+        };
+        let Some(c) = at(r) else {
+            r.check(false, format!("no {name} in the menu bar"));
+            continue;
+        };
+        let sound = |r: &Rig| {
+            let sh = &r.app.shared;
+            let b = &r.look().bar;
+            if name == "mic" {
+                b.muted(sh)
+            } else {
+                b.volume(sh).map(|v| v.1)
+            }
+        };
+        for want in [true, false] {
+            r.click(bar, c);
+            r.check(
+                sound(r) == Some(want) && !r.look().control.open,
+                format!("a click on the {name}: muted {:?}, not {want}", sound(r)),
+            );
+        }
+        r.right_click(bar, c);
+        r.run(300);
+        let now = (r.look().control.open, r.look().control.page);
+        r.check(
+            now == (true, Some(page)),
+            format!("a right click on the {name} leads to {now:?}"),
+        );
+        r.right_click(bar, c);
+        r.run(400);
+        r.check(
+            !r.look().control.open,
+            format!("a second right click on the {name} closes its page"),
+        );
+        r.check(sound(r) == Some(false), format!("a right click mutes the {name}"));
+    }
+    r.reset();
 }

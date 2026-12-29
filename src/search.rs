@@ -220,7 +220,7 @@ const LOST: Duration = Duration::from_millis(60);
 /// How long it takes to fade out, in seconds.
 const OUT: f32 = 0.09;
 fn out() -> f32 {
-    OUT / crate::skin::feel().leave
+    OUT / crate::skin::speed()
 }
 /// How much faster than usual its glass appears and leaves, and how long its text takes to fade in, in seconds.
 const PACE: f32 = 3.0;
@@ -975,7 +975,7 @@ impl Search {
         let bar = if b.enabled { b.height } else { 0.0 };
         let room = (floor - scr.top) as f32 - (bar + 8.0) * dpi;
         let above = FIELD + start::GAP;
-        let s = (dpi * sh.cfg.text.menus.max(0.85))
+        let s = (dpi * sh.cfg.text.size.max(0.85))
             .min(wide / (WIDE + 40.0))
             .min(room / (above + start::LEAST));
         self.ctx
@@ -996,11 +996,7 @@ impl Search {
         );
         let (x, y) = (self.rect.0, self.rect.1);
         self.surface.resize(gpu, w as u32, h as u32);
-        // Results are read more than looked at, so this one is never very see-through.
         self.skin = Skin::menus(&sh.cfg, sh.dark());
-        if self.skin.kind == Surface::Tinted {
-            self.skin.strength = self.skin.strength.max(0.8);
-        }
         if let Some(px) = win::grab(x, y, w, h) {
             self.surface
                 .set_backdrop(gpu, &crate::worker::readable(&px, self.skin.dark));
@@ -1048,16 +1044,11 @@ impl Search {
         }
     }
     fn glass(&mut self, sh: &Shared, r: egui::Rect) -> GlassId {
-        // A list of names can't be read over the text of a window, so clear glass is frosted here.
-        let glass = crate::config::GlassCfg {
-            frost: sh.cfg.glass.frost.max(24.0),
-            ..sh.cfg.glass.clone()
-        };
         let r = Rect::new(r.left(), r.top(), r.width(), r.height());
         self.scene.add(
             Glass::new(r)
                 .shape(Shape::Rounded(self.radius()))
-                .material(self.skin.panel(&glass)),
+                .material(self.skin.panel(&sh.cfg.glass)),
         )
     }
     /// What opens it next is a key, not the click that just closed it.
@@ -1109,6 +1100,7 @@ impl Search {
         }
         self.closed = Some(Instant::now());
         OVER.lock().unwrap().1 = self.closed;
+        self.icons.tidy();
         if self.scene.appearance.reduce_motion {
             return win::set_visible(self.hwnd, false);
         }
@@ -1117,6 +1109,12 @@ impl Search {
         win::fades(self.hwnd);
         for g in [self.panel, self.list].into_iter().flatten() {
             self.scene.remove(g);
+        }
+    }
+    /// Closed for this long, it needs no memory for pictures.
+    pub fn rest(&mut self, gpu: &Gpu, after: std::time::Duration) {
+        if !win::is_shown(self.hwnd) {
+            self.surface.rest(gpu, &self.ctx, self.ctx.pixels_per_point(), after);
         }
     }
     pub fn fading(&self) -> bool {

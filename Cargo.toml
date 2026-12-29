@@ -2,7 +2,7 @@
 members = ["installer"]
 
 [workspace.package]
-version = "0.8.2"
+version = "0.9.0"
 edition = "2024"
 license-file = "LICENSE"
 
@@ -50,7 +50,7 @@ features = [
   "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis",
   "Win32_Networking_WinSock", "Win32_Networking_WinHttp", "Win32_System_StationsAndDesktops", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_Storage_EnhancedStorage", "Win32_Storage_Packaging_Appx", "Win32_Storage_Xps", "Win32_System_IO", "Win32_System_Diagnostics_ToolHelp", "Win32_Security", "Win32_Security_Authorization",
   "Win32_Devices_Display", "Win32_Devices_FunctionDiscovery", "Foundation", "Foundation_Collections", "Devices_Radios", "Devices_Enumeration", "Devices_Bluetooth", "Win32_NetworkManagement_WiFi", "Win32_Media_KernelStreaming", "Win32_System_Memory", "Media", "Media_Control", "Networking_Connectivity", "Storage_Streams",
-  "Graphics", "Graphics_Imaging", "Media_Ocr", "Globalization", "Graphics_Capture", "Graphics_DirectX", "Graphics_DirectX_Direct3D11", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_DirectComposition", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common",
+  "Graphics", "Graphics_Imaging", "Globalization", "Graphics_Capture", "Graphics_DirectX", "Graphics_DirectX_Direct3D11", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_DirectComposition", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common",
   "Win32_System_WinRT", "Win32_UI_Accessibility", "Win32_System_DataExchange", "Win32_System_WinRT_Direct3D11", "Win32_System_WinRT_Graphics_Capture",
 ]
 

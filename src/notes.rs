@@ -322,7 +322,7 @@ fn soft() -> impl Iterator<Item = (egui::Vec2, f32)> {
 
 /// Below the menu bar at the right, where popups and the Notification Center both start. Sets the scale, too.
 pub fn corner(f: &mut Float, sh: &Shared) -> (i32, i32) {
-    let (w, size, scr) = (win::scale(&f.window) as f32, sh.cfg.notes.size, win::screen());
+    let (w, size, scr) = (win::scale(&f.window) as f32, sh.cfg.popups, win::screen());
     f.scale = w * size;
     let bar = if sh.cfg.bar.enabled { sh.cfg.bar.height * w } else { 0.0 };
     (

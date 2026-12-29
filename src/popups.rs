@@ -92,7 +92,8 @@ impl Popups {
             return;
         }
         for mut n in new {
-            if !c.text {
+            // Ours says nothing private.
+            if !c.text && n.id != crate::admin::NOTE {
                 n.body = "New notification".into();
                 if n.title != n.name {
                     n.title = n.name.clone();
@@ -191,6 +192,9 @@ impl Popups {
         // The one from the settings isn't in Windows' list.
         if id == 0 {
             return None;
+        }
+        if id == crate::admin::NOTE {
+            return (!x).then_some(Act::Settings);
         }
         let act = if x { None } else { open(sh, &n) };
         let _ = self.tx.send(Cmd::Remove(vec![id]));
@@ -371,6 +375,15 @@ impl Popups {
 impl Popups {
     pub fn showing(&self) -> usize {
         self.items.iter().filter(|i| !i.leaving).count()
+    }
+    pub fn first(&self) -> Option<Note> {
+        self.items.iter().find(|i| !i.leaving).map(|i| i.note.clone())
+    }
+    /// The middle of that one on screen.
+    pub fn middle(&self) -> Option<(i32, i32)> {
+        let r = stack(self.items.iter().filter(|i| !i.leaving).map(|i| i.high));
+        let r = self.float.on_screen(*r.first()?);
+        Some(((r.0 + r.2) / 2, (r.1 + r.3) / 2))
     }
     pub fn lowest(&self) -> f32 {
         let r = stack(self.items.iter().filter(|i| !i.leaving).map(|i| i.high));

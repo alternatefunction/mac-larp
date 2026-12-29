@@ -37,6 +37,9 @@ fn start(args: Args) -> Result<()> {
         }
     }
     close_app(Some(dir))?;
+    // Quitting gives Windows back what we changed. If it wasn't running it may have ended without doing so, and the notes
+    // of what was there before are among its settings.
+    give_back(&dir.join(APP));
     if settings_too {
         let s = settings()?;
         if s.exists() {
@@ -52,6 +55,20 @@ fn start(args: Args) -> Result<()> {
     }
     c.spawn().map_err(why("The uninstaller can't be started"))?;
     Ok(())
+}
+
+/// Has the app put everything in Windows back, for at most ten seconds.
+fn give_back(app: &Path) {
+    let Ok(mut c) = Command::new(app).arg("--restore").spawn() else {
+        return;
+    };
+    for _ in 0..100 {
+        if !matches!(c.try_wait(), Ok(None)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = c.kill();
 }
 
 /// Takes away only what the installer put there: the folder may hold other things.

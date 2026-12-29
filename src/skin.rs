@@ -38,16 +38,19 @@ pub fn marks() -> Marks {
     }
 }
 
-/// What the settings say about menus and fading, for everything that is drawn.
-static FEEL: std::sync::RwLock<Option<crate::config::Feel>> = std::sync::RwLock::new(None);
+/// What the settings say about menus and how fast things move, for everything that is drawn.
+static FEEL: std::sync::RwLock<Option<(crate::config::Feel, f32)>> = std::sync::RwLock::new(None);
 pub fn feel() -> crate::config::Feel {
-    FEEL.read().unwrap().unwrap_or_default()
+    FEEL.read().unwrap().map_or_else(Default::default, |f| f.0)
+}
+pub fn speed() -> f32 {
+    FEEL.read().unwrap().map_or(1.0, |f| f.1)
 }
 /// Returns whether anything looks different now.
-pub fn set_feel(f: crate::config::Feel) -> bool {
-    let new = feel() != f;
+pub fn set_feel(f: crate::config::Feel, speed: f32) -> bool {
+    let new = (feel(), self::speed()) != (f, speed);
     if new {
-        *FEEL.write().unwrap() = Some(f);
+        *FEEL.write().unwrap() = Some((f, speed));
     }
     new
 }

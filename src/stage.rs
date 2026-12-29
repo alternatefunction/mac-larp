@@ -224,6 +224,24 @@ fn meets(r: [f32; 4], a: Area, at: (i32, i32)) -> bool {
     let (x, y) = (at.0 as f32, at.1 as f32);
     r[0] + x < a.2 as f32 && r[2] + x > a.0 as f32 && r[1] + y < a.3 as f32 && r[3] + y > a.1 as f32
 }
+/// Whether all of a place lies in another, but for a few pixels.
+fn within(a: Area, b: Area) -> bool {
+    a.0 >= b.0 - 3 && a.1 >= b.1 - 3 && a.2 <= b.2 + 3 && a.3 <= b.3 + 3
+}
+/// Whether a window that turns on its way waits where it is, hidden, until its picture has arrived. The picture that
+/// hides it shows the window itself where it was `first`: that must lie below what moves from `now` to its new place.
+fn stays(first: Area, place: Area, to: Area, now: Area) -> bool {
+    let hidden = |at: Area| {
+        let both = (
+            at.0.max(first.0),
+            at.1.max(first.1),
+            at.2.min(first.2),
+            at.3.min(first.3),
+        );
+        both.0 >= both.2 || both.1 >= both.3 || within(both, now) && within(both, to)
+    };
+    !hidden(to) && hidden(place)
+}
 /// Being dragged or resized right now, even while the pointer stands still.
 fn dragged(h: isize) -> bool {
     unsafe {
@@ -983,6 +1001,9 @@ struct Glide {
     new: Option<(Sized, Instant)>,
     /// What the monitor showed before, and whether the window has its new size already.
     behind: Option<ID3D11ShaderResourceView>,
+    /// Where the window was in that picture, and where it really is by now, hidden below a part of it.
+    first: Area,
+    place: Area,
     /// The monitor as it was, for a window one can see through: blurred, or its old self would shine through.
     under: Option<ID3D11ShaderResourceView>,
     arrived: bool,
@@ -1296,31 +1317,42 @@ impl Stage {
             self.later = Some((h, goal));
             return;
         }
+        // Once it is there the next way begins like any other, with new pictures. What is drawn stays until then.
+        if self.glide.as_ref().is_some_and(|g| {
+            g.hwnd == h && g.landed.is_some() && win::frame(h).is_some_and(|f| near_enough(f, g.way.to))
+        }) && let Some(g) = self.glide.take()
+        {
+            g.times.tell(h);
+        }
         // Asked again on its way it turns around where it is.
         if let Some(g) = self.glide.as_mut().filter(|g| g.hwnd == h) {
-            let now = g.area().map(|v| v.round() as i32);
+            let [l, t, r, b] = g.area().map(|v| v.round() as i32);
+            let now = (l, t, r, b);
             // Until it has arrived, the window itself may not be where it was told to go.
-            let way = if g.landed.is_none() && goal == Goal::Toggle {
-                Some(g.way.back())
-            } else {
-                fill::way(h, goal)
-            };
+            let back = g.landed.is_none() && goal == Goal::Toggle;
+            let way = if back { Some(g.way.back()) } else { fill::way(h, goal) };
             if let Some(way) = way {
-                g.from = (now[0], now[1], now[2], now[3]);
+                g.from = now;
                 // It never went, so it is there already.
-                let there = !g.arrived;
-                if g.landed.is_some() {
-                    g.behind = None;
-                }
+                let there = back && !g.arrived && g.behind.is_none();
                 (g.way, g.since, g.landed, g.drawn) = (way, Instant::now(), None, None);
                 g.asked = None;
                 if let Some((v, _)) = g.new.take() {
                     g.picture = v;
                 }
-                // Growing in the open it would show at once.
-                g.arrived = there || !way.grow || g.behind.is_some();
+                // In the open it would show at once.
+                g.arrived = there
+                    || match &g.behind {
+                        Some(_) => !stays(g.first, g.place, way.to, now),
+                        None => !way.grow,
+                    };
+                if g.arrived {
+                    g.place = way.to;
+                }
                 if g.arrived && !there {
                     fill::arrive(h, &way);
+                } else {
+                    fill::plan(h, &way, Duration::from_secs_f32(g.long));
                 }
                 return;
             }
@@ -1348,7 +1380,8 @@ impl Stage {
             loop {
                 self.look();
                 let behind = !way.grow || self.screen.as_ref().is_none_or(|s| s.0.picture.is_some());
-                let late = t.elapsed() > Duration::from_millis(80);
+                // One that moves away needs it more than one that only grows.
+                let late = t.elapsed() > Duration::from_millis(if within(way.from, way.to) { 80 } else { 160 });
                 // The first picture of a window takes longer than any other.
                 let never = t.elapsed() > Duration::from_millis(260);
                 match self.watch.get(&h) {
@@ -1395,6 +1428,12 @@ impl Stage {
             });
         let under = screen.clone().filter(|_| clear);
         let behind = screen.filter(|_| way.grow && inside);
+        // It would be seen twice: here until the end, and on its way.
+        if behind.is_none() && way.grow && inside && !within(way.from, way.to) {
+            let what = win::program_of(h);
+            crate::config::detail(|| format!("{what} moves without gliding: no picture of the monitor"));
+            return fill::arrive(h, &way);
+        }
         let early = !way.grow || behind.is_some();
         self.glide = Some(Glide {
             hwnd: h,
@@ -1407,6 +1446,8 @@ impl Stage {
             look,
             new: None,
             behind,
+            first: way.from,
+            place: way.to,
             under,
             arrived: false,
             asked: None,
@@ -1454,6 +1495,7 @@ impl Stage {
         }
         if g.landed.is_none() && g.at() >= 1.0 {
             if !std::mem::replace(&mut g.arrived, true) {
+                g.place = g.way.to;
                 fill::arrive(g.hwnd, &g.way);
             }
             g.landed = Some(Instant::now());
@@ -1481,7 +1523,7 @@ impl Stage {
                 g.new = Some(((v, (p.1 as f32, p.2 as f32)), since));
                 // It goes to where the window really ends, or that would be a jump at the end.
                 if let Some(f) = win::frame(g.hwnd).filter(|f| near_enough(*f, t)) {
-                    g.way.to = f;
+                    (g.way.to, g.place) = (f, f);
                 }
             }
         }
@@ -1919,7 +1961,7 @@ impl Stage {
                     more: [0.0, 0.0, shadow, 8.0 * dpi as f32 / 96.0],
                     part: fill_part(g.picture.1, a),
                 };
-                let (to, size) = (here(g.way.to), ((s.right - s.left) as f32, (s.bottom - s.top) as f32));
+                let (to, size) = (here(g.place), ((s.right - s.left) as f32, (s.bottom - s.top) as f32));
                 let r = [to.0 as f32, to.1 as f32, to.2 as f32, to.3 as f32];
                 let still = |r: [f32; 4], solid: f32| Shape {
                     big: r,
@@ -2261,6 +2303,19 @@ mod tests {
             last = k;
         }
         assert!(ease(0.01) < 0.01 && 1.0 - ease(0.95) < 0.002);
+    }
+    #[test]
+    fn a_window_is_not_seen_twice_when_it_turns() {
+        let (left, right, all) = ((0, 30, 960, 1000), (960, 30, 1920, 1000), (0, 30, 1920, 1000));
+        let low = (960, 515, 1920, 1000);
+        // Left, right and left again: the picture behind still shows it on the left.
+        assert!(stays(left, right, left, (500, 30, 1460, 1000)));
+        // On to where it hasn't been it can go at once.
+        assert!(!stays(left, right, low, (500, 30, 1460, 1000)));
+        // From a part to all of it and back: what moves covers where it was.
+        assert!(!stays(left, all, left, (0, 30, 1500, 1000)));
+        assert!(!stays(left, right, all, (0, 30, 1000, 1000)));
+        assert!(within(low, right) && !within(right, low));
     }
     /// Beside the screen: nothing is stretched, and all around the window is what was there before.
     #[test]

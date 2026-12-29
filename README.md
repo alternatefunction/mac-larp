@@ -10,7 +10,7 @@ mac larp replaces the Windows taskbar while it runs. Everything is drawn as live
 
 ## Install
 
-1. Download `mac-larp-setup-0.8.2.exe` from the [latest release](https://github.com/alternatefunction/mac-larp/releases/latest).
+1. Download `mac-larp-setup-0.9.0.exe` from the [latest release](https://github.com/alternatefunction/mac-larp/releases/latest).
 2. Run it and press **Install**.
 
 It installs for your user only and needs no administrator rights. To start right when you sign in, turn on **Open at login** in the settings; Windows asks for permission once. The installer isn't signed, so Windows may warn about an unknown publisher: choose **More info**, then **Run anyway**. The release also has a `.sha256` file to check the download with.
@@ -23,12 +23,13 @@ From 0.8 on, mac larp **updates** itself: a dot on the settings means there is a
 
 | | |
 |---|---|
-| **Menu bar** | The menus of the app in front, the song or video that plays, tray icons, battery, Wi-Fi, microphone, Control Center and the clock. |
+| **Menu bar** | The name of the app in front, menus you make yourself, the song or video that plays, tray icons, battery, Wi-Fi, microphone, Control Center and the clock. |
 | **Dock** | Click to open, switch or minimize. Drag to reorder, drag off to remove, drop a program on it to add it. Point at an open app to see its windows. |
 | **Search** | Alt + Space. Finds apps, open windows, files, folders and Windows settings, and does sums. Right-click a result to run it as administrator, show it in File Explorer and more. |
 | **Tiling** | Drag a window to an edge, a corner or the top, or use Win + an arrow key. Windows keep their round corners and leave room around them. Then choose what goes beside it. |
 | **Player** | Click the song in the menu bar for its cover, the controls and a visualizer. |
-| **Control Center** | Wi-Fi, Bluetooth, Focus, brightness of every monitor, volume, sound output, media and more. Choose and arrange the controls yourself. |
+| **My menus** | Make your own menus and submenus for the menu bar: apps, files, folders, websites, shortcuts and more. Save them as presets, and export or import them. |
+| **Control Center** | Wi-Fi, Bluetooth, Focus, brightness of every monitor, volume, sound output, microphone, displays, power mode, media and more. Choose and arrange the controls yourself. |
 | **Notifications** | New ones pop up as glass, and Windows' own never show. Do Not Disturb goes on by itself in full-screen apps. |
 | **Volume and brightness** | The keys bring up a small glass popup instead of Windows' own. |
 | **Alt + Tab** | Live previews of your windows, or large app icons. |
@@ -48,19 +49,21 @@ Open the settings with **mac larp settings** in the first menu of the menu bar, 
 | Win + N | Opens the Notification Center. |
 | Win + A | Opens the Control Center. |
 | Ctrl + Win + V | Opens the sound in it, to choose what it comes out of. |
+| Win + P | Opens the displays in it, to duplicate or extend them. |
+| Win + K | Opens the wireless displays in it. |
 | Shift in an app's menu | Turns Quit into Force Quit. |
 
 ### Looks
 
 - **Materials**: liquid glass, opaque, tinted or acrylic, for the dock and the menu bar separately.
 - **App icons**: original, white on glass, or on macOS-style tiles in color, in clear glass or in one tint.
-- **Accent color**: from your wallpaper, one you pick, or Windows' own.
+- **Accent color**: Windows' own, one from your wallpaper, or one you pick.
 - **Shadow behind windows**: Windows' own is off while mac larp runs. Settings > Tiling turns it on again.
 - **Hiding**: the dock and the menu bar can each hide always, or only when a window needs the room.
 
 ## Good to know
 
-- **Programs running as administrator**: Windows doesn't let other programs see the keys pressed there, so with one in front Windows' own Alt + Tab opens.
+- **Programs running as administrator**: Windows doesn't let other programs see the keys pressed there, so with one in front Windows' own Alt + Tab opens. Settings > General > **Run as administrator** changes that; Windows then asks for permission at every start.
 - **Brightness** of monitors is set over their cable (DDC/CI). Where a display can't be set, its picture is darkened instead.
 - **Do Not Disturb** uses an undocumented part of Windows, so a Windows update could break that switch.
 - **Notifications with buttons** or a reply box show only their text.

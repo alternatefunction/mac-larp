@@ -2,7 +2,7 @@
 //! Settings, stored as JSON in `%USERPROFILE%\.maclarp\config.json`.
 use liquid_rust::{Color, Material};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize, Debug)]
 pub enum Preset {
@@ -198,8 +198,6 @@ pub struct DockCfg {
     #[serde(skip_serializing)]
     tiles: Option<bool>,
     pub hide: Hide,
-    /// How fast it hides and comes back; 1 is normal.
-    pub hide_speed: f32,
     /// Older settings files only had on and off.
     #[serde(skip_serializing)]
     auto_hide: Option<bool>,
@@ -209,12 +207,9 @@ pub struct DockCfg {
     /// Windows shrink into their icon instead of the taskbar.
     pub minimize: bool,
     pub shrink: Shrink,
-    /// How fast that goes, 1 being usual.
-    pub shrink_speed: f32,
     /// Pointing at an open app shows its windows, after this many seconds.
     pub peek: bool,
     pub peek_delay: f32,
-    pub peek_size: f32,
     pub show_running: bool,
     pub show_trash: bool,
 }
@@ -242,17 +237,14 @@ impl Default for DockCfg {
             icon_style: None,
             tiles: None,
             hide: Hide::Never,
-            hide_speed: 1.0,
             auto_hide: None,
             indicators: true,
             bounce: false,
             labels: false,
             minimize: true,
             shrink: Shrink::Scale,
-            shrink_speed: 1.25,
             peek: true,
             peek_delay: 0.4,
-            peek_size: 0.9,
             show_running: true,
             show_trash: true,
         }
@@ -310,7 +302,7 @@ impl Default for GlassCfg {
             refraction: 0.7,
             depth: 30.0,
             dispersion: 0.0,
-            frost: 6.0,
+            frost: 5.0,
             splay: 0.0,
             specular: 0.0,
             light_angle: 0.0,
@@ -394,7 +386,6 @@ pub struct BarCfg {
     pub enabled: bool,
     pub height: f32,
     pub hide: Hide,
-    pub hide_speed: f32,
     /// Picture for the first menu; None is the Windows logo.
     pub logo: Option<String>,
     /// Turns that picture into plain white artwork.
@@ -405,7 +396,6 @@ pub struct BarCfg {
     /// Older settings files only had glass or nothing.
     #[serde(skip_serializing)]
     glass: Option<bool>,
-    pub menus: bool,
     /// How large the logo is; 1 is normal.
     pub logo_size: f32,
     pub clock_24h: bool,
@@ -442,7 +432,6 @@ impl Default for BarCfg {
             enabled: true,
             height: 30.1,
             hide: Hide::Never,
-            hide_speed: 1.0,
             logo: None,
             logo_white: true,
             surface: Surface::Clear,
@@ -453,7 +442,6 @@ impl Default for BarCfg {
             },
             text: TextColor::Light,
             glass: None,
-            menus: true,
             logo_size: 1.0,
             clock_24h: false,
             seconds: false,
@@ -465,7 +453,7 @@ impl Default for BarCfg {
             search: false,
             playing: true,
             paused: true,
-            song: 2.0,
+            song: 2.5,
             shade: crate::fade::BLACK,
             mic: true,
             tray: true,
@@ -544,6 +532,7 @@ pub enum Control {
     Desktop,
     TaskManager,
     Clipboard,
+    Power,
     Settings,
     App(Pin),
 }
@@ -552,7 +541,8 @@ pub enum Control {
 pub struct ControlCfg {
     /// Its icon is in the menu bar.
     pub enabled: bool,
-    pub size: f32,
+    /// Takes the place of Windows' quick settings, with their shortcuts.
+    pub quick: bool,
     /// Light along the edges of its tiles.
     pub edge: bool,
     /// Brightness of a dimmed display, in percent, and how many seconds it takes there and back.
@@ -564,28 +554,33 @@ pub struct ControlCfg {
 impl Default for ControlCfg {
     fn default() -> Self {
         use Control::*;
+        let mut items = vec![
+            Wifi,
+            Media,
+            Bluetooth,
+            Focus,
+            Nearby,
+            Project,
+            Mic,
+            Brightness,
+            Volume,
+            Dim,
+            Cast,
+            TaskManager,
+            Settings,
+        ];
+        // The power mode matters most on a laptop; elsewhere it can be added.
+        if crate::power::has_battery() {
+            items.push(Power);
+        }
         Self {
             enabled: true,
-            size: 0.9,
+            quick: true,
             edge: false,
             dim: 0,
             dim_in: 4.2,
             dim_out: 1.7,
-            items: vec![
-                Wifi,
-                Media,
-                Bluetooth,
-                Focus,
-                Nearby,
-                Project,
-                Mic,
-                Brightness,
-                Volume,
-                Dim,
-                Cast,
-                TaskManager,
-                Settings,
-            ],
+            items,
         }
     }
 }
@@ -665,14 +660,12 @@ pub struct SwitchCfg {
     /// Ours instead of Windows'.
     pub enabled: bool,
     pub look: SwitchLook,
-    pub size: f32,
 }
 impl Default for SwitchCfg {
     fn default() -> Self {
         Self {
             enabled: true,
             look: SwitchLook::Previews,
-            size: 0.9,
         }
     }
 }
@@ -689,7 +682,6 @@ pub struct NotesCfg {
     pub popups: bool,
     pub seconds: f32,
     pub most: u8,
-    pub size: f32,
     /// Shows what they say, not just who from.
     pub text: bool,
     pub fullscreen: bool,
@@ -722,7 +714,6 @@ impl Default for NotesCfg {
             popups: true,
             seconds: 3.0,
             most: 3,
-            size: 0.9,
             text: true,
             fullscreen: false,
             center: true,
@@ -740,8 +731,7 @@ pub struct MonitorsCfg {
     pub enabled: bool,
     pub bar: bool,
     pub bar_hide: Hide,
-    pub bar_hide_speed: f32,
-    /// The name and the menus of the app in front are on the monitor it is on, and only there.
+    /// The name of the app in front is on the monitor it is on, and only there.
     pub follow: bool,
     pub control: bool,
     /// The icons on the right of the bar; None is as on the main monitor.
@@ -754,7 +744,6 @@ pub struct MonitorsCfg {
     pub playing: Option<bool>,
     pub dock: bool,
     pub dock_hide: Hide,
-    pub dock_hide_speed: f32,
     /// Monitors that stay empty.
     pub off: Vec<String>,
 }
@@ -764,7 +753,6 @@ impl Default for MonitorsCfg {
             enabled: true,
             bar: true,
             bar_hide: Hide::Never,
-            bar_hide_speed: 1.0,
             follow: true,
             control: true,
             search: None,
@@ -776,7 +764,6 @@ impl Default for MonitorsCfg {
             playing: None,
             dock: true,
             dock_hide: Hide::Covered,
-            dock_hide_speed: 1.0,
             off: vec![],
         }
     }
@@ -786,19 +773,22 @@ impl Default for MonitorsCfg {
 #[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
 #[serde(default)]
 pub struct TextCfg {
-    pub bar: f32,
-    pub menus: f32,
-    pub labels: f32,
+    pub size: f32,
     pub settings: f32,
 }
 impl Default for TextCfg {
     fn default() -> Self {
         Self {
-            bar: 0.9,
-            menus: 0.9,
-            labels: 1.0,
+            size: 0.9,
             settings: 1.0,
         }
+    }
+}
+
+impl TextCfg {
+    /// The names of apps in the dock are a little larger.
+    pub fn labels(&self) -> f32 {
+        self.size / 0.9
     }
 }
 
@@ -808,41 +798,45 @@ impl Default for TextCfg {
 pub struct LevelCfg {
     pub enabled: bool,
     pub seconds: f32,
-    pub size: f32,
 }
 impl Default for LevelCfg {
     fn default() -> Self {
         Self {
             enabled: true,
             seconds: 1.4,
-            size: 1.0,
         }
     }
 }
 
-/// How strong the accent color is in menus, and how fast things leave.
+/// How strong the accent color is in menus.
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize, Debug)]
 #[serde(default)]
 pub struct Feel {
     /// How much of the accent color lies behind the entry of a menu.
     pub menu: f32,
-    /// How fast menus and panels fade out.
-    pub leave: f32,
 }
 impl Default for Feel {
     fn default() -> Self {
-        Self { menu: 0.25, leave: 1.0 }
+        Self { menu: 0.25 }
     }
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
 #[serde(default)]
 pub struct Config {
+    /// How fast everything moves: hiding, minimizing and fading.
+    pub speed: f32,
+    /// Size of the Control Center and of all popups.
+    pub popups: f32,
+    /// Size of the pictures of windows, over the dock and with Alt + Tab.
+    pub previews: f32,
     pub feel: Feel,
     pub dock: DockCfg,
     pub text: TextCfg,
     pub glass: GlassCfg,
     pub bar: BarCfg,
+    /// The menus made by the user.
+    pub own: crate::own::OwnCfg,
     pub control: ControlCfg,
     pub search: SearchCfg,
     pub start: StartCfg,
@@ -870,6 +864,10 @@ pub struct Config {
     pub reduce_motion: bool,
     /// The log says more than what went wrong.
     pub detail: bool,
+    /// Runs with administrator rights, if Windows' question is answered with yes.
+    pub admin: bool,
+    /// The apps run as administrator that it has told about, each only once.
+    pub told: Vec<String>,
     /// The apps kept in the dock; none until someone adds one.
     pub pins: Option<Vec<Pin>>,
 }
@@ -879,8 +877,6 @@ pub struct Config {
 pub struct TilingCfg {
     /// By being dragged to an edge; to the top to fill the screen, and to a corner for a quarter of it.
     pub drag: bool,
-    pub top: bool,
-    pub corners: bool,
     /// Shows where a dragged window will go.
     pub preview: bool,
     /// How much of what is behind it that hides.
@@ -889,30 +885,29 @@ pub struct TilingCfg {
     pub brightness: f32,
     /// With the Windows key and an arrow.
     pub keys: bool,
-    /// The room between two of them, if it isn't the same as at the sides.
-    pub gap: Option<f32>,
 }
 impl Default for TilingCfg {
     fn default() -> Self {
         Self {
             drag: true,
-            top: true,
-            corners: true,
             preview: true,
             opacity: 0.2,
             brightness: 0.66,
             keys: true,
-            gap: None,
         }
     }
 }
 impl Default for Config {
     fn default() -> Self {
         Self {
+            speed: 1.0,
+            popups: 0.9,
+            previews: 0.9,
             dock: Default::default(),
             text: Default::default(),
             glass: Default::default(),
             bar: Default::default(),
+            own: Default::default(),
             control: Default::default(),
             search: Default::default(),
             start: Default::default(),
@@ -922,7 +917,7 @@ impl Default for Config {
             monitors: Default::default(),
             feel: Feel::default(),
             theme: Theme::Auto,
-            accent: Accent::Auto,
+            accent: Accent::Windows,
             accent_rgb: crate::accent::BLUE,
             updates: true,
             hide_taskbar: true,
@@ -934,6 +929,8 @@ impl Default for Config {
             shadow: false,
             reduce_motion: false,
             detail: false,
+            admin: false,
+            told: vec![],
             pins: None,
         }
     }
@@ -1029,6 +1026,10 @@ fn adopt_old(home: &std::path::Path) {
 }
 
 impl Config {
+    /// Whether our Control Center comes up instead of Windows' quick settings. It opens at its icon, so that has to be there.
+    pub fn replaces_quick(&self) -> bool {
+        self.bar.enabled && self.control.enabled && self.control.quick
+    }
     pub fn load() -> Self {
         let p = path();
         if std::env::var_os("MACLARP_CONFIG").is_none()
@@ -1036,16 +1037,39 @@ impl Config {
         {
             adopt_old(home);
         }
-        let Ok(s) = std::fs::read_to_string(&p) else {
-            return Self::default();
+        Self::load_from(&p)
+    }
+    fn load_from(p: &Path) -> Self {
+        // Those of the last start, for a file that can't be used: it was changed by hand, or the power went off.
+        let last = p.with_extension("last.json");
+        let or_last = || {
+            let s = std::fs::read(&last).unwrap_or_default();
+            serde_json::from_slice(&s).map_or(Self::default(), Self::sane)
         };
-        match serde_json::from_str::<Self>(s.trim_start_matches('\u{feff}')) {
-            Ok(c) => c.sane(),
+        let mut read = std::fs::read(p);
+        for _ in 0..20 {
+            match &read {
+                // There are none yet.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+                // Another program has it open just now.
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                Ok(_) => break,
+            }
+            read = std::fs::read(p);
+        }
+        let Ok(s) = read else { return or_last() };
+        // Some editors put a mark at the front.
+        let s = s.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&s);
+        match serde_json::from_slice::<Self>(s) {
+            Ok(c) => {
+                let _ = std::fs::write(&last, s);
+                c.sane()
+            }
             Err(e) => {
                 // Keep the unreadable file: the next save would otherwise overwrite it.
-                eprintln!("config.json is not valid ({e}); using defaults");
-                let _ = std::fs::rename(&p, p.with_extension("bad.json"));
-                Self::default()
+                eprintln!("config.json is not valid ({e}); using those of the last start");
+                let _ = std::fs::rename(p, p.with_extension("bad.json"));
+                or_last()
             }
         }
     }
@@ -1077,35 +1101,27 @@ impl Config {
         d.spacing = d.spacing.clamp(0.0, 30.0);
         d.padding = d.padding.clamp(2.0, 30.0);
         d.gap = d.gap.clamp(0.0, 40.0);
+        self.own.sane();
         let l = &mut self.level;
-        (l.seconds, l.size) = (l.seconds.clamp(0.5, 5.0), l.size.clamp(0.7, 1.6));
+        l.seconds = l.seconds.clamp(0.5, 5.0);
         let f = &mut self.feel;
         f.menu = f.menu.clamp(0.2, 1.0);
-        f.leave = f.leave.clamp(0.25, 3.0);
         self.bar.song = self.bar.song.clamp(0.4, 2.5);
         self.bar.shade = self.bar.shade.clamp(0.0, 0.8);
         self.glass.darken = self.glass.darken.clamp(0.0, 1.0);
         self.sides = self.sides.map(|s| s.clamp(0.0, 40.0));
         d.radius = d.radius.clamp(0.0, 60.0);
-        d.hide_speed = d.hide_speed.clamp(0.5, 2.0);
-        d.shrink_speed = d.shrink_speed.clamp(0.25, 2.0);
         d.peek_delay = d.peek_delay.clamp(0.1, 1.5);
-        d.peek_size = d.peek_size.clamp(0.6, 1.8);
         (self.control.dim_in, self.control.dim_out) = (
             self.control.dim_in.clamp(0.0, 10.0),
             self.control.dim_out.clamp(0.0, 10.0),
         );
         let n = &mut self.notes;
-        (n.seconds, n.most, n.size) = (n.seconds.clamp(2.0, 30.0), n.most.clamp(1, 5), n.size.clamp(0.7, 1.6));
+        (n.seconds, n.most) = (n.seconds.clamp(2.0, 30.0), n.most.clamp(1, 5));
         self.control.dim = self.control.dim.min(50) / 10 * 10;
-        self.switch.size = self.switch.size.clamp(0.6, 1.6);
-        self.bar.hide_speed = self.bar.hide_speed.clamp(0.5, 2.0);
         self.bar.height = self.bar.height.clamp(22.0, 48.0);
-        self.control.size = self.control.size.clamp(0.7, 1.6);
         let t = &mut self.text;
-        t.bar = t.bar.clamp(0.7, 1.6);
-        t.menus = t.menus.clamp(0.7, 2.0);
-        t.labels = t.labels.clamp(0.7, 2.0);
+        t.size = t.size.clamp(0.7, 1.6);
         t.settings = [0.85, 1.0, 1.25, 1.5]
             .into_iter()
             .min_by(|a, b| (a - t.settings).abs().total_cmp(&(b - t.settings).abs()))
@@ -1127,9 +1143,9 @@ impl Config {
             g.frost.clamp(0.0, 40.0),
             g.light_angle.clamp(-180.0, 180.0),
         );
-        for v in [&mut self.monitors.bar_hide_speed, &mut self.monitors.dock_hide_speed] {
-            *v = v.clamp(0.5, 2.0);
-        }
+        self.speed = self.speed.clamp(0.5, 2.0);
+        self.popups = self.popups.clamp(0.7, 1.6);
+        self.previews = self.previews.clamp(0.6, 1.6);
         // Everything is there once; two of the same would be moved and removed together.
         let mut v: Vec<Control> = vec![];
         for c in self.control.items.drain(..) {
@@ -1171,6 +1187,35 @@ mod tests {
         );
         assert_eq!(s, "a ~\\x.exe b ~\\y \"~\\\\z\"");
         assert_eq!(newest("1\n2\n3", 2), "2\r\n3");
+    }
+    #[test]
+    fn settings_survive_a_broken_file() {
+        let d = std::env::temp_dir().join(format!("maclarp-config-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("config.json");
+        let speed = |c: Config| c.speed;
+        assert_eq!(speed(Config::load_from(&p)), 1.0);
+        std::fs::write(&p, "\u{feff}{\"speed\": 1.5}").unwrap();
+        assert_eq!(speed(Config::load_from(&p)), 1.5);
+        // What a power cut leaves, half a file, and no text at all.
+        for broken in [&b""[..], &[0; 64], b"{\"speed\": 1.", b"\xff\xfe{"] {
+            std::fs::write(&p, broken).unwrap();
+            assert_eq!(speed(Config::load_from(&p)), 1.5);
+            assert_eq!(std::fs::read(p.with_extension("bad.json")).unwrap(), broken);
+        }
+        // Without a file it starts anew, for those who deleted it on purpose.
+        assert_eq!(speed(Config::load_from(&p)), 1.0);
+        // Another program keeps it to itself for a moment.
+        std::fs::write(&p, "{\"speed\": 2.0}").unwrap();
+        use std::os::windows::fs::OpenOptionsExt;
+        let mine = std::fs::OpenOptions::new().read(true).share_mode(0).open(&p).unwrap();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(mine);
+        });
+        assert_eq!(speed(Config::load_from(&p)), 2.0);
+        t.join().unwrap();
+        std::fs::remove_dir_all(&d).unwrap();
     }
     #[test]
     fn a_shortcut_that_is_gone_becomes_the_usual_one() {

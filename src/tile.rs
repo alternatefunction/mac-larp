@@ -18,7 +18,7 @@ use winit::window::Window;
 /// Left, top, right, bottom on the screen, px.
 pub type Area = (i32, i32, i32, i32);
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Spot {
     Fill,
     Left,
@@ -101,7 +101,7 @@ impl Spot {
         }
     }
 }
-/// The same keys as Windows' Snap has, from where the window is now.
+/// Much like the keys of Windows' Snap, from where the window is now.
 pub fn step(now: Option<Spot>, key: Arrow) -> Step {
     use Step::*;
     match (now, key) {
@@ -111,10 +111,9 @@ pub fn step(now: Option<Spot>, key: Arrow) -> Step {
         (None, Arrow::Down) => Minimize,
         (Some(Fill), Arrow::Up) => To(Fill),
         (Some(Fill), Arrow::Down) => Back,
-        (Some(Left), Arrow::Left) => To(Left),
-        (Some(Right), Arrow::Right) => To(Right),
-        // Back to the middle, on the way to the other side.
-        (Some(Left), Arrow::Right) | (Some(Right), Arrow::Left) => Back,
+        // Straight to the other side. Windows would stop at its old place on the way.
+        (Some(Left | Right), Arrow::Left) => To(Left),
+        (Some(Left | Right), Arrow::Right) => To(Right),
         (Some(Left), Arrow::Up) => To(TopLeft),
         (Some(Left), Arrow::Down) => To(BottomLeft),
         (Some(Right), Arrow::Up) => To(TopRight),
@@ -140,16 +139,6 @@ pub fn set(how: Option<TilingCfg>) {
 pub fn how() -> Option<TilingCfg> {
     *HOW.lock().unwrap()
 }
-/// What is left of a place when some of them are turned off.
-fn wanted(s: Spot, c: &TilingCfg) -> Option<Spot> {
-    match s {
-        Fill => c.top.then_some(Fill),
-        TopLeft | BottomLeft if !c.corners => Some(Left),
-        TopRight | BottomRight if !c.corners => Some(Right),
-        _ => Some(s),
-    }
-}
-
 /// A window on its way through the hands of the user.
 #[derive(Default)]
 pub struct Drag {
@@ -179,9 +168,9 @@ fn pushed_up(top: i32, was: i32, free: i32, scale: f32) -> bool {
 impl Drag {
     /// Called again and again while the button is down, and once after that.
     pub fn look(&mut self, down: bool, at: (i32, i32)) {
-        let Some(how) = how().filter(|h| h.drag) else {
+        if !how().is_some_and(|h| h.drag) {
             return self.end();
-        };
+        }
         let Some((h, from)) = self.now else {
             if down && let Some(h) = win::in_hand() {
                 (self.now, self.not) = (Some((h, fill::area(h))), !fill::can(h));
@@ -234,8 +223,7 @@ impl Drag {
         let up = || !next.2 && pushed_up(fill::area(h).1, from.1, win::monitor_info(at).1.1, scale);
         let spot = Spot::at(at, whole, scale, next)
             .or_else(|| up().then_some(Fill))
-            .filter(|_| !self.not)
-            .and_then(|s| wanted(s, &how));
+            .filter(|_| !self.not);
         if spot.is_some() && self.ready.is_none_or(|t| t.elapsed().as_millis() > 300) {
             // Its picture is there when it is let go of.
             self.ready = Some(Instant::now());
@@ -431,28 +419,14 @@ mod tests {
         };
         use Arrow as A;
         assert_eq!(go(None, &[A::Left]), Some(Left));
-        assert_eq!(go(None, &[A::Left, A::Right]), None);
+        // From side to side with one press, and a half never goes back to its old place.
+        assert_eq!(go(None, &[A::Left, A::Right]), Some(Right));
+        assert_eq!(go(None, &[A::Right, A::Left]), Some(Left));
+        assert_eq!(go(None, &[A::Left, A::Up, A::Right]), Some(TopRight));
         assert_eq!(go(None, &[A::Right, A::Up]), Some(TopRight));
         assert_eq!(go(None, &[A::Right, A::Up, A::Left, A::Down]), Some(Left));
         assert_eq!(go(None, &[A::Up, A::Down]), None);
         assert_eq!(step(None, A::Down), Step::Minimize);
-    }
-    #[test]
-    fn places_can_be_turned_off() {
-        let all = TilingCfg::default();
-        for s in ALL {
-            assert_eq!(wanted(s, &all), Some(s));
-        }
-        let few = TilingCfg {
-            top: false,
-            corners: false,
-            ..all
-        };
-        assert_eq!(wanted(Fill, &few), None);
-        assert_eq!(
-            (wanted(TopLeft, &few), wanted(BottomRight, &few)),
-            (Some(Left), Some(Right))
-        );
     }
     #[test]
     fn only_a_moved_window_is_placed() {

@@ -36,6 +36,8 @@ pub struct Shared {
     pub pinned: bool,
     /// When it was, so that they can slide away over a full-screen app too.
     pub leaves: Option<std::time::Instant>,
+    /// They were out over a full-screen app, and one is on the way to another window since then. They stay for it.
+    pub parting: Option<std::time::Instant>,
     /// An app fills a screen, and nothing may disturb it.
     pub quiet: bool,
 }
@@ -54,7 +56,11 @@ pub struct Badge {
 impl Shared {
     /// A full-screen app has the screen for itself.
     pub fn full(&self) -> bool {
-        self.snap.fullscreen && !self.pinned && self.leaves.is_none()
+        self.snap.fullscreen && !self.pinned
+    }
+    /// The bar and the dock are gone for it. They have a moment to slide away first; everything else goes at once.
+    pub fn cleared(&self) -> bool {
+        self.full() && self.leaves.is_none()
     }
     /// What the live picture behind glass at this place (left, top, width, height) has to show.
     pub fn behind(&self, skin: &Skin, r: (i32, i32, i32, i32)) -> Live {
@@ -75,7 +81,13 @@ impl Shared {
     }
     /// The windows glass here (left, top, right, bottom) shows, from the back to the front: those of the apps and our own settings.
     pub fn through(&self, a: worker::Area) -> Vec<worker::Place> {
-        let w = self.snap.over(a);
+        let mut w = self.snap.over_all(a);
+        // The list of windows may be a moment older than the app that has the whole screen.
+        if w.is_empty() && self.snap.fullscreen {
+            let h = crate::search::in_front(self.snap.foreground);
+            let whole = |f: &worker::Area| f.0 <= a.0 && f.1 <= a.1 && f.2 >= a.2 && f.3 >= a.3;
+            w.extend(win::frame(h).filter(whole).map(|f| (h, f)));
+        }
         let Some(f) = Some(self.settings).filter(|&h| h != 0).and_then(win::frame) else {
             return w;
         };
@@ -104,7 +116,12 @@ impl Shared {
 }
 
 /// How fast the dock and the menu bar slide away and back.
-pub const SLIDE: f32 = 21.0;
+const SLIDE: f32 = 21.0;
+/// How fast right now: twice that out of the way of an app that has the whole screen.
+pub fn slide(hide: bool, sh: &Shared) -> f32 {
+    let quick = if hide && sh.snap.fullscreen { 2.0 } else { 1.0 };
+    SLIDE * quick * sh.cfg.speed
+}
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Item {
@@ -161,9 +178,17 @@ impl Waits {
         let since = *self.since.get_or_insert_with(Instant::now);
         !self.came && since.elapsed().as_millis() < 250
     }
+    /// Whether it hasn't waited yet.
+    pub fn begins(&self) -> bool {
+        self.since.is_none()
+    }
     /// The picture is there.
     pub fn came(&mut self) {
         self.came |= self.since.is_some();
+    }
+    /// It didn't come in time. By now that app is on the screen, so a copy of that has to do.
+    pub fn late(&self) -> bool {
+        self.since.is_some() && !self.came
     }
 }
 
@@ -347,6 +372,12 @@ impl Dock {
         self.shapes.clear();
         self.dirty = true;
     }
+    /// An app has another icon than before.
+    pub fn new_icon(&mut self, id: &str) {
+        self.textures.retain(|(k, _), _| k != id);
+        self.shapes.retain(|(k, _), _| k != id);
+        self.dirty = true;
+    }
     pub fn bounce(&mut self, id: &str) {
         self.bounces.insert(
             id.into(),
@@ -362,7 +393,7 @@ impl Dock {
         self.scale = win::scale(&self.window) as f32;
         let s = win::screen();
         let d = &self.fit(&sh.cfg.dock, s.right - s.left);
-        let on = d.enabled && !sh.full();
+        let on = d.enabled && !sh.cleared();
         if d.enabled {
             // The badges come from there.
             sh.worker.tray();
@@ -377,7 +408,7 @@ impl Dock {
         // Room for its full size: with many apps open it is squeezed, and it grows back as they close.
         let d = &sh.cfg.dock;
         let top_size = if d.magnify { d.magnified.max(d.icon) } else { d.icon };
-        let h = ((d.gap + d.padding * 2.0 + top_size + TIP_H * sh.cfg.text.labels + 40.0) * self.scale).ceil() as i32;
+        let h = ((d.gap + d.padding * 2.0 + top_size + TIP_H * sh.cfg.text.labels() + 40.0) * self.scale).ceil() as i32;
         let old = self.rect;
         self.rect = (s.left, bottom - h, s.right - s.left, h);
         win::place(self.hwnd, self.rect.0, self.rect.1, self.rect.2, self.rect.3);
@@ -389,9 +420,10 @@ impl Dock {
         self.style(sh);
         if on != self.visible {
             self.visible = on;
-            // Over a full-screen app it slides in.
-            if on && sh.pinned {
+            // It always slides in, and what it looked like the last time must not flash up before.
+            if on {
                 self.hidden = 1.0;
+                self.surface.ui.blank(gpu, &self.ctx, self.scale);
             }
             win::set_visible(self.hwnd, on);
         }
@@ -532,6 +564,11 @@ impl Dock {
         }
         if v != self.items {
             self.items = v;
+            // Apps that are gone take their pictures with them.
+            let items = &self.items;
+            let here = |k: &str| k == TRASH || k == TRASH_FULL || items.iter().any(|i| i.key() == k);
+            self.textures.retain(|(k, _), _| here(k));
+            self.shapes.retain(|(k, _), _| here(k));
             self.dirty = true;
         }
     }
@@ -713,7 +750,7 @@ impl Dock {
             (cursor.1 - self.rect.1) as f32 / self.scale,
         );
         let still = sh.cfg.reduce_motion;
-        let ts = sh.cfg.text.labels;
+        let ts = sh.cfg.text.labels();
         let tip_h = TIP_H * ts;
         let ease = |v: &mut f32, to: f32, speed: f32| {
             let old = *v;
@@ -778,8 +815,10 @@ impl Dock {
         let hide = !sh.pinned && (hide || sh.snap.fullscreen);
         let (skin, tip_skin) = (Skin::dock(&sh.cfg, sh.dark()), Skin::menus(&sh.cfg, sh.dark()));
         let needs = skin.sees();
-        let waits = self.waits.hold(gone && !hide && sh.snap.fullscreen && needs);
-        busy |= waits || ease(&mut self.hidden, hide as u8 as f32, SLIDE * d.hide_speed);
+        // The app may have the monitor in front, or behind the window that was just switched to.
+        let whole = sh.snap.fullscreen || sh.snap.whole_behind(self.area(&d)).is_some();
+        let waits = self.waits.hold(gone && !hide && whole && needs);
+        busy |= waits || ease(&mut self.hidden, hide as u8 as f32, slide(hide, sh));
         if needs {
             // The glass bends a little of what is beside it too.
             let (a, m) = (self.area(&d), (12.0 * self.scale) as i32);
@@ -793,7 +832,7 @@ impl Dock {
             // Coming out over a window: until its live picture is there, the screen still shows it.
             if gone
                 && self.hidden < 1.0
-                && !sh.snap.fullscreen
+                && (!whole || self.waits.late())
                 && !now.is_empty()
                 && let Some(px) = win::grab(self.rect.0, self.rect.1, self.rect.2, self.rect.3)
             {

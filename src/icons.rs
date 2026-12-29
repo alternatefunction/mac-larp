@@ -6,50 +6,64 @@ use egui::{Color32, ColorImage, Context, TextureHandle};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// This many large pictures may stay, about 13 MB. Search has one for every app there is.
+const MANY: usize = 40;
+
 #[derive(Default)]
 pub struct Icons {
     /// Large pictures; None while one is loading or if there is none.
     art: HashMap<String, Option<[Arc<ColorImage>; 2]>>,
     /// The same at the sizes needed so far, px.
-    made: HashMap<(String, u32), TextureHandle>,
+    made: HashMap<String, Vec<(u32, TextureHandle)>>,
 }
 
 impl Icons {
     /// Has an icon loaded, unless it is there or on its way.
     pub fn want(&mut self, id: &str, worker: &Worker) {
-        if !self.art.contains_key(id) {
+        if !self.art.contains_key(id) && !self.made.contains_key(id) {
             self.art.insert(id.into(), None);
             worker.request_icon(id, Art::Plain);
         }
     }
     /// True if it is one that was asked for.
     pub fn got(&mut self, id: &str, icon: Option<&Icon>) -> bool {
-        let Some(a) = self.art.get_mut(id) else {
+        // One that is only there in small any more may be another one by now.
+        if !self.made.contains_key(id) && !self.art.contains_key(id) {
             return false;
-        };
+        }
+        let a = self.art.entry(id.into()).or_default();
         *a = icon.map(|i| [i.art[1].clone(), i.art[2].clone()]);
-        self.made.retain(|k, _| k.0 != id);
+        self.made.remove(id);
         true
     }
-    /// Those that couldn't be read get another try, and too many make room.
+    /// Those that couldn't be read get another try, and of too many only the small ones that were shown stay.
     pub fn tidy(&mut self) {
-        if self.art.len() > 600 {
-            self.art.clear();
-        }
         self.art.retain(|_, a| a.is_some());
-        let art = &self.art;
-        self.made.retain(|k, _| art.contains_key(&k.0));
+        if self.art.len() > MANY {
+            let made = &self.made;
+            self.art.retain(|id, _| !made.contains_key(id));
+        }
+        if self.made.len() > 600 {
+            self.made.clear();
+        }
     }
     /// An icon that is `side` points large.
     pub fn picture(&mut self, ctx: &Context, id: &str, side: f32) -> Option<egui::TextureId> {
         let px = ((side * ctx.pixels_per_point()).round() as u32).max(1);
-        let [middle, large] = self.art.get(id)?.as_ref()?;
-        let key = (id.to_string(), px);
-        let t = self.made.entry(key).or_insert_with(|| {
-            let from = if px * 2 <= middle.width() as u32 { middle } else { large };
-            ctx.load_texture(id, shrink(from, px), egui::TextureOptions::LINEAR)
-        });
-        Some(t.id())
+        if let Some(t) = self.made.get(id).and_then(|v| v.iter().find(|t| t.0 == px)) {
+            return Some(t.1.id());
+        }
+        let Some(art) = self.art.get(id) else {
+            // Another size than before, and the large one is gone: it is asked for again.
+            self.made.remove(id);
+            return None;
+        };
+        let [middle, large] = art.as_ref()?;
+        let from = if px * 2 <= middle.width() as u32 { middle } else { large };
+        let t = ctx.load_texture(id, shrink(from, px), egui::TextureOptions::LINEAR);
+        let to = t.id();
+        self.made.entry(id.into()).or_default().push((px, t));
+        Some(to)
     }
 }
 
@@ -82,6 +96,21 @@ pub fn on_pixels(ctx: &Context, at: egui::Pos2, side: f32) -> egui::Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn large_pictures_go_once_they_were_shown() {
+        let ctx = Context::default();
+        let mut icons = Icons::default();
+        let large = || Some([128, 256].map(|n| Arc::new(ColorImage::filled([n, n], Color32::RED))));
+        for i in 0..=MANY {
+            icons.art.insert(i.to_string(), large());
+        }
+        let shown = icons.picture(&ctx, "0", 28.0);
+        icons.tidy();
+        assert!(!icons.art.contains_key("0") && icons.art.len() == MANY);
+        // Still there at that size, and asked for again at another one.
+        assert!(shown.is_some() && icons.picture(&ctx, "0", 28.0) == shown);
+        assert!(icons.picture(&ctx, "0", 60.0).is_none() && !icons.made.contains_key("0"));
+    }
     #[test]
     fn small_icons_keep_all_of_the_large_one() {
         // Fine stripes: leaving pixels out would show only one of the two.
