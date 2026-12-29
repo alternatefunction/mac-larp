@@ -324,6 +324,8 @@ pub struct Bar {
     waits: crate::dock::Waits,
     /// How far the darker top has come up, from 0 to 1.
     veil: f32,
+    /// The app it lay over has come to the front and covers the darker top, which stays gone until the bar is out again.
+    spent: bool,
     plain: worker::Plain,
     /// The glass has a live picture, which the still wallpaper never replaces.
     lively: bool,
@@ -421,6 +423,7 @@ impl Bar {
             windowed: false,
             waits: Default::default(),
             veil: 0.0,
+            spent: false,
             plain: Default::default(),
             lively: false,
             through: false,
@@ -484,12 +487,13 @@ impl Bar {
             // It always slides in, and what it looked like the last time must not flash up before.
             if on {
                 self.hidden = 1.0;
-                self.surface.ui.blank(gpu, &self.ctx, self.scale);
+                self.surface.ui.show_empty(gpu, &self.ctx, self.scale);
+            } else {
+                self.surface.ui.hide(gpu, &self.ctx, self.scale);
             }
-            win::set_visible(self.hwnd, on);
         }
         if !on {
-            self.fade.hide();
+            self.fade.hide(gpu);
         }
         self.dirty = true;
     }
@@ -1335,7 +1339,7 @@ impl Bar {
         let game = dark_over && (sh.snap.fullscreen || behind.is_some());
         if (dark_over, game) != (self.over, self.game) {
             (self.over, self.game, self.top) = (dark_over, game, Default::default());
-            self.fade.hide();
+            self.fade.hide(gpu);
         }
         let to = hide as u8 as f32;
         let sliding = self.hidden != to;
@@ -1435,13 +1439,21 @@ impl Bar {
         if told(self.loud, sh.snap.status.volume.map(|v| v.1)) {
             (self.loud, self.dirty) = (None, true);
         }
+        // On the way out over an app that has the screen for itself again, the darker top is the first to go: put back
+        // over it, or kept until the very last bit, it would be an old picture of that app.
+        let leaves = hide && sh.snap.fullscreen;
+        self.spent = leaves && (self.spent || self.fade.above_app());
+        let ends = self.spent || leaves && self.hidden > 0.9;
         // Light text that was chosen has to be readable on a bright wallpaper.
-        let shade =
-            if sh.cfg.bar.text == TextColor::Light && sh.cfg.bar.surface == Surface::Clear && (!covered || dark_over) {
-                self.glare * (1.0 - self.hidden) * sh.cfg.bar.shade / fade::BLACK
-            } else {
-                0.0
-            };
+        let shade = if !ends
+            && sh.cfg.bar.text == TextColor::Light
+            && sh.cfg.bar.surface == Surface::Clear
+            && (!covered || dark_over)
+        {
+            self.glare * (1.0 - self.hidden) * sh.cfg.bar.shade / fade::BLACK
+        } else {
+            0.0
+        };
         let slid = self.hidden * (sh.cfg.bar.height + 2.0);
         if self.long.1.is_none_or(|t| t.elapsed().as_secs() >= 3) {
             self.long = (win::no_icons(), Some(Instant::now()));
@@ -1459,11 +1471,12 @@ impl Bar {
                 worker::Live::Off
             },
         );
-        // Coming out over a window: the screen still shows exactly what will be behind it.
+        // Coming out over a window: the screen still shows exactly what will be behind it. Not over an app that has the
+        // whole screen, where a copy may be old: there the darker top comes with the app's own picture.
         if dark_over
             && behind.is_none()
             && gone
-            && (!sh.snap.fullscreen || self.waits.late())
+            && !sh.snap.fullscreen
             && self.hidden < 1.0
             && let Some(px) = win::grab(strip.0, strip.1, strip.2, strip.3)
         {
@@ -1754,10 +1767,10 @@ impl Bar {
         win::unreserve(self.hwnd, &mut self.reserved);
     }
     /// Explorer started anew and knows nothing of our space.
-    pub fn forgotten(&mut self) {
+    pub fn forgotten(&mut self, gpu: &Gpu) {
         self.reserved = false;
         // The new desktop may lie over it.
-        self.fade.hide();
+        self.fade.hide(gpu);
     }
 }
 

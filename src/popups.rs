@@ -341,15 +341,7 @@ impl Popups {
                 }
                 if hover.is_some_and(|h| h.0 == n.id) {
                     let x = cross(r);
-                    p.circle_filled(
-                        x.center(),
-                        10.0,
-                        if hover == Some((n.id, true)) {
-                            Color32::from_gray(120)
-                        } else {
-                            Color32::from_gray(80)
-                        },
-                    );
+                    p.circle_filled(x.center(), 10.0, crate::skin::cross(hover == Some((n.id, true))));
                     p.text(
                         x.center(),
                         Align2::CENTER_CENTER,

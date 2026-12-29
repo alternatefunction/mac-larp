@@ -1028,15 +1028,7 @@ impl Center {
                 hits.push((b, What::ClearAll));
             }
             for (at, w) in crosses {
-                all.circle_filled(
-                    at,
-                    10.0,
-                    if hover.as_ref() == Some(&w) {
-                        Color32::from_gray(120)
-                    } else {
-                        Color32::from_gray(80)
-                    },
-                );
+                all.circle_filled(at, 10.0, crate::skin::cross(hover.as_ref() == Some(&w)));
                 all.text(at, Align2::CENTER_CENTER, "\u{E711}", gpu::icons(8.5), Color32::WHITE);
                 hits.push((Rect::from_center_size(at, vec2(22.0, 22.0)), w));
             }

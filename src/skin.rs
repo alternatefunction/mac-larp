@@ -26,6 +26,14 @@ fn needed(ground: u32) -> f32 {
     let room = |g: u32| 1.0 - 0.57 * g as f32 / 1000.0;
     (room(USUAL) / room(ground)).clamp(0.7, 1.3)
 }
+/// The round button that takes a notification away. The glass shows through it.
+pub fn cross(pointed: bool) -> egui::Color32 {
+    if pointed {
+        egui::Color32::from_rgba_unmultiplied(110, 110, 110, 160)
+    } else {
+        egui::Color32::from_rgba_unmultiplied(70, 70, 70, 100)
+    }
+}
 pub fn marks() -> Marks {
     let k = needed(GROUND.load(std::sync::atomic::Ordering::Relaxed));
     #[cfg(test)]

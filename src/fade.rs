@@ -121,10 +121,14 @@ impl Fade {
         let (x, y, w, h) = self.now?.0;
         Some((self.hwnd, (x, y, x + w, y + h)))
     }
-    pub fn hide(&mut self) {
+    /// It lies right above an app, and not below the bar.
+    pub fn above_app(&self) -> bool {
+        self.now.is_some() && matches!(self.over, Some(Over::Above(_)))
+    }
+    pub fn hide(&mut self, gpu: &Gpu) {
         if self.now.take().is_some() {
-            win::set_visible(self.hwnd, false);
             self.picture = None;
+            self.surface.hide(gpu, &self.ctx, 1.0);
         }
     }
     /// `px` is the wallpaper at `bar`, which may go on below the bar, and `new` whether it is another one than the last time.
@@ -145,7 +149,7 @@ impl Fade {
         let size = (bar.2 as usize, bar.3 as usize);
         let px = px.filter(|p| p.len() >= size.0 * size.1 * 4 && size.0 * size.1 > 0);
         let (Some(px), true) = (px, strength > 0.0) else {
-            self.hide();
+            self.hide(gpu);
             return true;
         };
         let now = Some((bar, high * scale, strength, up * scale));
@@ -180,7 +184,7 @@ impl Fade {
             return false;
         }
         if self.now.is_none() {
-            win::set_visible(self.hwnd, true);
+            self.surface.show(gpu);
         }
         self.now = now;
         true

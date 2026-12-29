@@ -4336,7 +4336,15 @@ fn behaviour(r: &mut Rig) {
     let slides = |v: &[f32]| v.iter().filter(|h| (0.01..0.99).contains(*h)).count() > 3;
     for time in 0..2 {
         r.send(Event::Snapshot(game.clone()));
-        let away = way(r);
+        // The app covers the darker top as it comes to the front. Back over it, that would be an old picture of the app.
+        let (mut away, mut late) = (vec![], 0);
+        for n in 0..12 {
+            r.run(5);
+            away.push(r.look().bar.look().0);
+            late += usize::from(n > 1 && win::is_shown(r.look().bar.fade.window()));
+        }
+        r.check(late == 0, format!("switch {time}: the darker top is back {late} times"));
+        away.extend(way(r));
         r.check(
             slides(&away) && r.look().bar.look().0 == 1.0 && r.look().dock.look().0 == 1.0,
             format!("switch {time}: they don't slide away: {away:?}"),

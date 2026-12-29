@@ -423,9 +423,10 @@ impl Dock {
             // It always slides in, and what it looked like the last time must not flash up before.
             if on {
                 self.hidden = 1.0;
-                self.surface.ui.blank(gpu, &self.ctx, self.scale);
+                self.surface.ui.show_empty(gpu, &self.ctx, self.scale);
+            } else {
+                self.surface.ui.hide(gpu, &self.ctx, self.scale);
             }
-            win::set_visible(self.hwnd, on);
         }
         self.dirty = true;
     }

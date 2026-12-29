@@ -1919,13 +1919,13 @@ impl Main {
                 && self.started.elapsed() > Duration::from_secs(5)
             {
                 config::log("Explorer was restarted");
-                u.bar.forgotten();
+                u.bar.forgotten(&u.gpu);
                 u.dock.forgotten();
                 self.sides.close();
                 u.bar.arrange(&u.gpu, &self.shared);
                 u.dock.arrange(&u.gpu, &self.shared);
                 for e in &mut u.extras {
-                    e.bar.forgotten();
+                    e.bar.forgotten(&u.gpu);
                     e.dock.forgotten();
                     e.update(&u.gpu, &mut self.shared, e.display.clone(), true);
                 }

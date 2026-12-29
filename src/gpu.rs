@@ -367,11 +367,32 @@ impl UiSurface {
         self.surface.configure(&gpu.device, &self.config);
         true
     }
-    /// Leaves nothing in it. A window that is shown again has what was in it the last time, until the next frame.
-    pub fn blank(&mut self, gpu: &Gpu, ctx: &egui::Context, scale: f32) {
+    /// Shows its window with what was drawn last. Windows shows whatever is in it already, so that has to be done first;
+    /// a busy graphics card, as with a game, takes its time.
+    pub fn show(&self, gpu: &Gpu) {
+        if win::AWAY == 0 {
+            let _ = gpu.device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(std::time::Duration::from_millis(60)),
+            });
+        }
+        win::next_picture();
+        win::set_visible(self.window, true);
+    }
+    /// Hides its window and leaves nothing in it: however slow the graphics card is, there is nothing old to be seen
+    /// once the window is back.
+    pub fn hide(&mut self, gpu: &Gpu, ctx: &egui::Context, scale: f32) {
+        win::set_visible(self.window, false);
+        self.wipe(gpu, ctx, scale);
+    }
+    fn wipe(&mut self, gpu: &Gpu, ctx: &egui::Context, scale: f32) {
         let out = paint_frame(ctx, (self.config.width, self.config.height), scale, |_| {});
         self.paint(gpu, ctx, out, nothing);
-        win::next_picture();
+    }
+    /// Shows its window with nothing in it, for one that slides in.
+    pub fn show_empty(&mut self, gpu: &Gpu, ctx: &egui::Context, scale: f32) {
+        self.wipe(gpu, ctx, scale);
+        self.show(gpu);
     }
     /// Draws one frame. `under` records whatever goes below the UI and must fill the view.
     /// Returns false when the swapchain had nothing to draw to; try again next tick.

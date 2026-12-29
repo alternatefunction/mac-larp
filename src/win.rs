@@ -1013,8 +1013,21 @@ pub fn fills(h: isize, m: (i32, i32, i32, i32)) -> bool {
             return false;
         }
         let mut r = RECT::default();
-        GetWindowRect(h, &mut r).is_ok() && r.left <= m.0 && r.top <= m.1 && r.right >= m.2 && r.bottom >= m.3
+        // A maximized one leaves a line free for a taskbar that hides, and so isn't one of those.
+        let whole = if caption || IsZoomed(h).as_bool() {
+            covers
+        } else {
+            spans
+        };
+        GetWindowRect(h, &mut r).is_ok() && whole((r.left, r.top, r.right, r.bottom), m)
     }
+}
+fn covers(r: (i32, i32, i32, i32), m: (i32, i32, i32, i32)) -> bool {
+    r.0 <= m.0 && r.1 <= m.1 && r.2 >= m.2 && r.3 >= m.3
+}
+/// It covers a monitor, or all but a line: many games stay one short, so that Windows goes on drawing over them.
+pub fn spans(r: (i32, i32, i32, i32), m: (i32, i32, i32, i32)) -> bool {
+    covers((r.0 - 1, r.1 - 1, r.2 + 1, r.3 + 1), m)
 }
 
 /// Quits the programs of these windows, like their own close button: some, such as Steam, stay in the tray then.
@@ -4039,6 +4052,14 @@ pub fn signalled(event: isize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_game_may_be_one_line_short() {
+        let m = (0, 0, 1920, 1080);
+        assert!(spans(m, m) && spans((0, 0, 1920, 1079), m) && spans((-8, -8, 1928, 1088), m));
+        assert!(!spans((0, 0, 1920, 1078), m) && !spans((0, 40, 1920, 1080), m) && !covers((0, 0, 1920, 1079), m));
+        // On a monitor to the left as well.
+        assert!(spans((-2560, 0, 0, 1439), (-2560, 0, 0, 1440)) && !spans(m, (-2560, 0, 0, 1440)));
+    }
     #[test]
     fn a_program_that_was_replaced_has_its_new_icon() {
         com_init();

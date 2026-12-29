@@ -64,7 +64,7 @@ impl Snapshot {
     pub fn whole_behind(&self, area: Area) -> Option<Place> {
         let (f, s) = (*self.over(area).first()?, self.screen);
         // One that is in front itself and no full-screen app is just large.
-        (f.0 != self.foreground && f.1.0 <= s.0 && f.1.1 <= s.1 && f.1.2 >= s.2 && f.1.3 >= s.3).then_some(f)
+        (f.0 != self.foreground && win::spans(f.1, s)).then_some(f)
     }
     /// A window reaches into this part of the screen (left, top, right, bottom). A maximized
     /// one always does, unless the space was reserved.

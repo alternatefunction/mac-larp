@@ -10,7 +10,7 @@ mac larp replaces the Windows taskbar while it runs. Everything is drawn as live
 
 ## Install
 
-1. Download `mac-larp-setup-0.9.0.exe` from the [latest release](https://github.com/alternatefunction/mac-larp/releases/latest).
+1. Download `mac-larp-setup-0.9.1.exe` from the [latest release](https://github.com/alternatefunction/mac-larp/releases/latest).
 2. Run it and press **Install**.
 
 It installs for your user only and needs no administrator rights. To start right when you sign in, turn on **Open at login** in the settings; Windows asks for permission once. The installer isn't signed, so Windows may warn about an unknown publisher: choose **More info**, then **Run anyway**. The release also has a `.sha256` file to check the download with.
@@ -42,8 +42,8 @@ Open the settings with **mac larp settings** in the first menu of the menu bar, 
 
 | Keys | What happens |
 |---|---|
-| Windows key | Brings out the menu bar and the dock where they are hidden. Again, and they go back. |
-| Alt + Space | Shows or hides the search. Settings > Search has other shortcuts. |
+| Windows key, Ctrl + Esc | Brings out the menu bar and the dock where they are hidden. Again, and they go back. |
+| Alt + Space, Win + S, Win + Q | Shows or hides the search. Settings > Search has other shortcuts. |
 | Alt + Tab | Switches windows. Hold Alt and use Tab, the arrow keys or the mouse; Delete closes a window, Esc cancels. |
 | Win + an arrow key | Puts the window in a half or a corner. Win + Up maximizes it, Win + Down minimizes it into the dock. |
 | Win + N | Opens the Notification Center. |

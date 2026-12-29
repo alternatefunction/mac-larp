@@ -1022,7 +1022,7 @@ pub fn run(new: Receiver<Eye>) {
         let whole: HashSet<isize> = seers
             .iter()
             .flat_map(|s| s.places.iter().filter_map(|p| Some((p, s.spot?.rect))))
-            .filter(|(p, m)| p.1.0 <= m.0 && p.1.1 <= m.1 && p.1.2 >= m.2 && p.1.3 >= m.3)
+            .filter(|(p, m)| win::spans(p.1, *m))
             .map(|(p, _)| p.0)
             .collect();
         let (mut fresh, mut waiting) = (HashSet::new(), HashSet::new());
@@ -2060,6 +2060,175 @@ mod recorder {
         )
     }
 
+    /// The same kind of window under the mac larp that runs, with real Alt + Tabs, filmed. It slowly gets brighter, so
+    /// that an old picture of it shows. Takes about twelve seconds and the keyboard; the film goes to FILM.
+    #[test]
+    #[ignore]
+    fn switching_away_from_a_game() {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::Win32::Graphics::Dxgi::*;
+        use windows::Win32::UI::Input::KeyboardAndMouse::*;
+        unsafe {
+            let _ = RoInitialize(RO_INIT_MULTITHREADED);
+            let (wide, high) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+            let game = CreateWindowExW(
+                WS_EX_APPWINDOW,
+                windows::core::w!("STATIC"),
+                windows::core::w!("Test game"),
+                WS_POPUP | WS_VISIBLE,
+                0,
+                0,
+                wide,
+                high,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let (h, on, began) = (game.0 as isize, Arc::new(AtomicBool::new(true)), Instant::now());
+            let go = on.clone();
+            let load: u32 = std::env::var("LOAD").ok().and_then(|l| l.parse().ok()).unwrap_or(1600);
+            let work = std::thread::spawn(move || {
+                let dev = Device::new().unwrap();
+                let f: IDXGIFactory2 = CreateDXGIFactory1().unwrap();
+                let desc = DXGI_SWAP_CHAIN_DESC1 {
+                    Width: wide as u32,
+                    Height: high as u32,
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                    BufferCount: 3,
+                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                    Flags: DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32,
+                    ..Default::default()
+                };
+                let chain = f
+                    .CreateSwapChainForHwnd(&dev.d3d, win::hwnd(h), &desc, None, None)
+                    .unwrap();
+                // Keeps the graphics card as busy as a game does.
+                let code = format!(
+                    "float4 vs(uint i:SV_VertexID):SV_Position{{return float4((i>>1)*4.0-1,(i&1)*4.0-1,0,1);}}\
+                         float4 ps(float4 p:SV_Position):SV_Target{{float a=p.x;[loop]for(uint i=0;i<{load};i++)a=sin(a+p.y);\
+                         return float4(0.1+a*0.0001,0.1,0.1,1);}}"
+                );
+                let made = |entry: windows::core::PCSTR, kind: windows::core::PCSTR| {
+                    let mut b = None;
+                    windows::Win32::Graphics::Direct3D::Fxc::D3DCompile(
+                        code.as_ptr() as _,
+                        code.len(),
+                        None,
+                        None,
+                        None,
+                        entry,
+                        kind,
+                        0,
+                        0,
+                        &mut b,
+                        None,
+                    )
+                    .unwrap();
+                    let b = b.unwrap();
+                    std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()).to_vec()
+                };
+                let (mut vs, mut ps) = (None, None);
+                dev.d3d
+                    .CreateVertexShader(
+                        &made(windows::core::s!("vs"), windows::core::s!("vs_5_0")),
+                        None,
+                        Some(&mut vs),
+                    )
+                    .unwrap();
+                dev.d3d
+                    .CreatePixelShader(
+                        &made(windows::core::s!("ps"), windows::core::s!("ps_5_0")),
+                        None,
+                        Some(&mut ps),
+                    )
+                    .unwrap();
+                dev.ctx.VSSetShader(vs.as_ref().unwrap(), None);
+                dev.ctx.PSSetShader(ps.as_ref().unwrap(), None);
+                dev.ctx
+                    .IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                dev.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                    TopLeftX: 0.0,
+                    TopLeftY: 0.0,
+                    Width: wide as f32,
+                    Height: high as f32,
+                    MinDepth: 0.0,
+                    MaxDepth: 1.0,
+                }]));
+                while go.load(Ordering::Acquire) {
+                    let t: ID3D11Texture2D = chain.GetBuffer(0).unwrap();
+                    let mut v = None;
+                    dev.d3d.CreateRenderTargetView(&t, None, Some(&mut v)).unwrap();
+                    // From light to very light and back, so that it is never as it was when one switched the last time.
+                    let g = 0.8 - 0.18 * (began.elapsed().as_secs_f32() * 1.283).cos();
+                    let v = v.unwrap();
+                    dev.ctx.OMSetRenderTargets(Some(&[Some(v.clone())]), None);
+                    dev.ctx.Draw(3, 0);
+                    dev.ctx.ClearRenderTargetView(&v, &[g, g, g, 1.0]);
+                    drop((v, t));
+                    let _ = chain.Present(0, DXGI_PRESENT_ALLOW_TEARING);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            let pump = |ms: u64| {
+                let t = Instant::now();
+                while t.elapsed() < Duration::from_millis(ms) {
+                    let mut m = MSG::default();
+                    while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&m);
+                    }
+                    std::thread::sleep(Duration::from_millis(3));
+                }
+            };
+            let press = |k: VIRTUAL_KEY, up: bool| {
+                let i = INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: k,
+                            dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) },
+                            ..Default::default()
+                        },
+                    },
+                };
+                SendInput(&[i], size_of::<INPUT>() as i32);
+            };
+            pump(100);
+            SwitchToThisWindow(game, true);
+            pump(2000);
+            let front = GetForegroundWindow() == game;
+            println!("in front: {front}");
+            if front {
+                let film = film();
+                let from = Instant::now();
+                pump(300);
+                for n in 0..6 {
+                    println!("SWITCH {n} at {} ms", from.elapsed().as_millis());
+                    press(VK_MENU, false);
+                    pump(30);
+                    press(VK_TAB, false);
+                    pump(30);
+                    press(VK_TAB, true);
+                    pump(60);
+                    press(VK_MENU, true);
+                    pump(1100);
+                    println!("  the game is in front: {}", GetForegroundWindow() == game);
+                }
+                let mut out = vec![];
+                for (t, px) in film.stop(from) {
+                    out.extend(t.to_le_bytes());
+                    out.extend(px);
+                }
+                std::fs::write(std::env::var("FILM").unwrap(), out).unwrap();
+            }
+            on.store(false, Ordering::Release);
+            work.join().unwrap();
+            let _ = DestroyWindow(game);
+        }
+    }
     #[test]
     #[ignore = "waits for the user to minimize something"]
     fn what_flashes_when_minimizing() {
