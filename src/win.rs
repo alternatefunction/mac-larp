@@ -284,6 +284,39 @@ pub fn verb(target: &str, verb: &'static str) {
     });
 }
 
+/// Runs what was typed as a command, from the user's own folder as Windows' Run does. It is written down nowhere.
+pub fn run(line: crate::run::Line, admin: bool) {
+    if only_says(format_args!("run {line:?}, as administrator: {admin}")) {
+        return;
+    }
+    std::thread::spawn(move || unsafe {
+        com_init();
+        let ours = Opener::new();
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let failed = |e: windows::core::Error| crate::config::log(&format!("could not run a command: {e}"));
+        // It gets no more rights than it would have from Run.
+        if is_admin() && !admin {
+            return open_as_user(&line.file, &line.args, "").unwrap_or_else(failed);
+        }
+        let home = std::env::var("USERPROFILE").unwrap_or_default();
+        let [file, args, home] = [&line.file, &line.args, &home].map(|s| HSTRING::from(s.as_str()));
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOASYNC,
+            hwnd: ours.0,
+            lpVerb: if admin { w!("runas") } else { PCWSTR::null() },
+            lpFile: PCWSTR(file.as_ptr()),
+            lpParameters: PCWSTR(args.as_ptr()),
+            lpDirectory: PCWSTR(home.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        if let Err(e) = ShellExecuteExW(&mut info) {
+            failed(e);
+        }
+    });
+}
+
 /// Whether this thread shows a window besides this one.
 fn has_window(but: HWND) -> bool {
     unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
@@ -1422,6 +1455,34 @@ pub fn send_keys(keys: &[u16]) {
     let up = keys.iter().rev().map(|&k| (k, false));
     press(&down.chain(up).collect::<Vec<_>>());
 }
+/// Types this into whatever app has the keyboard, on any keyboard and without the clipboard.
+pub fn type_text(text: &str) {
+    if only_says(format_args!("type {text}")) {
+        return;
+    }
+    let key = |(unit, up): (u16, bool)| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wScan: unit,
+                dwFlags: if up {
+                    KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+                } else {
+                    KEYEVENTF_UNICODE
+                },
+                ..Default::default()
+            },
+        },
+    };
+    let all: Vec<INPUT> = text
+        .encode_utf16()
+        .flat_map(|u| [(u, false), (u, true)])
+        .map(key)
+        .collect();
+    unsafe {
+        SendInput(&all, size_of::<INPUT>() as i32);
+    }
+}
 /// Keys going down (true) and up, with nothing in between.
 pub fn press(keys: &[(u16, bool)]) {
     let key = |&(k, down): &(u16, bool)| {
@@ -1525,6 +1586,24 @@ fn look(m: HMONITOR) -> (MONITORINFOEXW, Spot) {
     }
 }
 /// The monitor most of this place is on.
+/// What the menu bar, the dock and the like leave free on this monitor.
+pub fn free_part(r: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+    let on = RECT {
+        left: r.0,
+        top: r.1,
+        right: r.2,
+        bottom: r.3,
+    };
+    let w = look(unsafe { MonitorFromRect(&on, MONITOR_DEFAULTTONEAREST) })
+        .0
+        .monitorInfo
+        .rcWork;
+    // Test displays aren't there.
+    if w.left < r.0 || w.top < r.1 || w.right > r.2 || w.bottom > r.3 || w.right <= w.left || w.bottom <= w.top {
+        return r;
+    }
+    (w.left, w.top, w.right, w.bottom)
+}
 pub fn spot_of(r: (i32, i32, i32, i32)) -> Spot {
     look(unsafe {
         MonitorFromRect(
@@ -2590,11 +2669,50 @@ pub fn take_drops(h: isize, tell: impl Fn(PathBuf) + 'static) {
         DragAcceptFiles(hwnd(h), true);
     }
 }
-/// Makes a window part of the desktop: behind all others, and clicks pass through it.
-pub fn set_beneath(h: isize) {
-    let ex = WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP;
+/// A window that is nothing but black, on no monitor yet; clicks pass through it.
+pub fn solid(name: &str) -> isize {
+    use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject, HBRUSH};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    unsafe extern "system" fn quiet(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        unsafe { DefWindowProcW(h, m, w, l) }
+    }
     unsafe {
-        SetWindowLongPtrW(hwnd(h), GWL_EXSTYLE, ex.0 as isize);
+        let me = GetModuleHandleW(None).unwrap_or_default().into();
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(quiet),
+            hInstance: me,
+            hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+            lpszClassName: windows::core::w!("maclarpSolid"),
+            ..Default::default()
+        };
+        RegisterClassW(&class);
+        let ex = WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let far = -32000;
+        let Ok(h) = CreateWindowExW(
+            ex,
+            windows::core::w!("maclarpSolid"),
+            &windows::core::HSTRING::from(name),
+            WS_POPUP,
+            far,
+            far,
+            8,
+            8,
+            None,
+            None,
+            Some(me),
+            None,
+        ) else {
+            return 0;
+        };
+        let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
+        // One that isn't shown would have nothing to show elsewhere either.
+        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+        h.0 as isize
+    }
+}
+pub fn destroy(h: isize) {
+    unsafe {
+        let _ = DestroyWindow(hwnd(h));
     }
 }
 /// Lets clicks pass to whatever is underneath, and changes nothing else about the window.
@@ -2721,6 +2839,11 @@ fn stop_fading(area: Option<(i32, i32, i32, i32)>) {
 /// Whether a window is drawn straight by the graphics card and may be see-through, as all of our glass is.
 pub fn is_glass(h: isize) -> bool {
     WINDOW_EX_STYLE(unsafe { GetWindowLongW(hwnd(h), GWL_EXSTYLE) } as u32).contains(WS_EX_NOREDIRECTIONBITMAP)
+}
+/// Whether clicks pass to whatever is underneath.
+#[cfg(feature = "offscreen")]
+pub fn lets_through(h: isize) -> bool {
+    WINDOW_EX_STYLE(unsafe { GetWindowLongW(hwnd(h), GWL_EXSTYLE) } as u32).contains(WS_EX_TRANSPARENT)
 }
 pub fn is_shown(h: isize) -> bool {
     unsafe { IsWindowVisible(hwnd(h)) }.as_bool()
@@ -3007,6 +3130,14 @@ pub fn give_switcher_back() {
 static SEARCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub fn replaces_search() -> bool {
     SEARCH.load(std::sync::atomic::Ordering::Relaxed)
+}
+/// How many kinds of devices tell us of everything they do. With the keyboard among them our own shortcuts are deaf.
+#[cfg(feature = "offscreen")]
+pub fn raw_devices() -> u32 {
+    use windows::Win32::UI::Input::{GetRegisteredRawInputDevices, RAWINPUTDEVICE};
+    let mut n = 0;
+    unsafe { GetRegisteredRawInputDevices(None, &mut n, size_of::<RAWINPUTDEVICE>() as u32) };
+    n
 }
 /// Whether ours does from now on.
 pub fn replace_search(on: bool) {
@@ -3523,6 +3654,31 @@ pub fn raised_desktop() -> Option<isize> {
     }
     None
 }
+/// All windows that make up the desktop there, from the back to the front, and where they are. Older versions of Windows
+/// have one for the wallpaper and another one for the icons.
+pub fn desktops(at: (i32, i32, i32, i32)) -> Vec<(isize, (i32, i32, i32, i32))> {
+    let Some((d, _)) = desktop() else { return vec![] };
+    let mut below = vec![];
+    let mut next = hwnd(d);
+    while let Ok(n) = unsafe { GetWindow(next, GW_HWNDNEXT) }
+        && !n.is_invalid()
+        && below.len() < 2000
+    {
+        below.push(n.0 as isize);
+        next = n;
+    }
+    let all = below.into_iter().rev().chain([d]).chain(above(d));
+    all.filter(|h| {
+        unsafe { IsWindowVisible(hwnd(*h)) }.as_bool() && matches!(class(hwnd(*h)).as_str(), "Progman" | "WorkerW")
+    })
+    .filter_map(|h| {
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(hwnd(h), &mut r) }.ok()?;
+        let r = (r.left, r.top, r.right, r.bottom);
+        (r.0 < at.2 && r.2 > at.0 && r.1 < at.3 && r.3 > at.1).then_some((h, r))
+    })
+    .collect()
+}
 /// The desktop itself, with the wallpaper and its icons, and where it is.
 pub fn desktop() -> Option<(isize, (i32, i32, i32, i32))> {
     let mut r = RECT::default();
@@ -3581,6 +3737,14 @@ pub fn grab_wallpaper(window: isize, area: (i32, i32, i32, i32)) -> Option<Vec<u
     paint_window(desk, &mut v, area).then_some(v)
 }
 
+/// The same of the desktop, whatever windows are there.
+pub fn grab_desktop((x, y, w, h): (i32, i32, i32, i32)) -> Option<Vec<u8>> {
+    if cfg!(feature = "offscreen") {
+        return Some(checks(x, y, w, h));
+    }
+    grab_wallpaper(desktop()?.0, (x, y, w, h))
+}
+
 pub fn wallpaper_path() -> String {
     let mut b = [0u16; 520];
     unsafe {
@@ -3612,6 +3776,33 @@ fn reg_on(key: PCWSTR, name: PCWSTR) -> bool {
 
 // ------------------------------------------------------------------ registry and status
 
+/// Whether there is such a key.
+pub fn has_key(root: HKEY, key: &HSTRING) -> bool {
+    let mut k = HKEY::default();
+    unsafe {
+        let there = RegOpenKeyExW(root, key, None, KEY_READ, &mut k).is_ok();
+        if there {
+            let _ = RegCloseKey(k);
+        }
+        there
+    }
+}
+/// Whether some program opens addresses that begin with this.
+pub fn has_scheme(scheme: &str) -> bool {
+    let known = |name| unsafe {
+        let done = RegGetValueW(
+            HKEY_CLASSES_ROOT,
+            &HSTRING::from(scheme),
+            name,
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            None,
+        );
+        done.is_ok()
+    };
+    known(w!("URL Protocol"))
+}
 pub fn reg_string(key: PCWSTR, name: PCWSTR) -> Option<String> {
     let mut b = [0u16; 512];
     let mut n = size_of_val(&b) as u32;

@@ -4,6 +4,7 @@
 use super::*;
 use crate::config::*;
 use crate::control::Page;
+use crate::lead::Lead;
 use crate::win::{App, DISPLAY, POINTER, Status, Win};
 use crate::worker::{Glass, Live, Snapshot};
 use image::RgbaImage;
@@ -97,6 +98,7 @@ impl Rig {
                 song: None,
                 pinned: false,
                 leaves: None,
+                overview: false,
                 parting: None,
                 quiet: false,
                 bars: vec![],
@@ -117,6 +119,7 @@ impl Rig {
             homes: Default::default(),
             follows: false,
             front: String::new(),
+            lead: None,
             ask_at: Instant::now() + Duration::from_secs(3600),
             sides: Default::default(),
             taps: Default::default(),
@@ -228,6 +231,10 @@ impl Rig {
         u.peek.close();
         u.search.close();
         u.switch.close();
+        u.mission.close();
+        u.places.close();
+        u.picker.close();
+        self.app.lead = None;
         self.app.shared.cfg = self.base.clone();
     }
     fn shot(&self, id: isize) -> RgbaImage {
@@ -941,6 +948,7 @@ fn careless_on_the_desktop() {
                             0 => r.right_click(h, a),
                             1 => r.drag(h, a, b),
                             2 | 3 => r.point(a, 250),
+                            _ if i < 2 => r.press(h, a),
                             _ => r.click(h, a),
                         }
                     }
@@ -1035,6 +1043,601 @@ fn updates() {
             format!("{old} pictures on the way have the old name; it is {b} px off"),
         );
     });
+}
+/// The shortcuts with the Windows key and what they open.
+#[test]
+#[ignore]
+fn shortcuts() {
+    part("shortcuts", |r| {
+        let n = win::raw_devices();
+        r.check(
+            n == 0,
+            format!("{n} kinds of devices make us deaf while we have the keyboard"),
+        );
+        all_windows(r);
+        places(r);
+        numbers(r);
+        commands(r);
+    });
+}
+/// The panel for emoji and what was copied, and the keyboard on the dock, the tray icons and the menu of the logo.
+#[test]
+#[ignore]
+fn keyboard() {
+    part("keyboard", |r| {
+        emoji_panel(r);
+        clipboard(r);
+        leads(r);
+    });
+}
+fn emoji_panel(r: &mut Rig) {
+    use keys::{Does::Emoji, Switch::*};
+    r.reset();
+    // At the pointer, and all of it on the screen wherever that is.
+    let was = *POINTER.lock().unwrap();
+    for at in [(600, 300), (4, 4), (1915, 4), (4, 1075), (1915, 1075), (960, 1000)] {
+        *POINTER.lock().unwrap() = at;
+        r.does(Emoji);
+        let f = &r.look().picker.float;
+        let p = f.on_screen(f.pane());
+        let off = |v: i32, from: i32, to: i32| (from - v).max(v - to).max(0);
+        let far = off(at.0, p.0, p.2).max(off(at.1, p.1, p.3));
+        r.check(
+            inside(p, (0, 0, 1920, 1080)) && (1..140).contains(&far),
+            format!("with the pointer at {at:?} the panel is at {p:?}"),
+        );
+        r.key(Cancel);
+    }
+    *POINTER.lock().unwrap() = was;
+    r.does(Emoji);
+    let p = &r.look().picker;
+    let (open, all, h) = (p.float.open, p.count(), p.float.hwnd);
+    r.check(open && all > 1200, format!("Win + . shows {all} emoji"));
+    r.run(600);
+    save(&[r.shot(h)], &r.out.join("Emoji.png"));
+    // It scrolls along with the keys and goes back to the top.
+    for _ in 0..12 {
+        r.key(Row(1));
+    }
+    let p = &r.look().picker;
+    r.check(
+        p.scrolled() > 100.0 && p.chosen().is_some(),
+        format!("scrolled {}", p.scrolled()),
+    );
+    for _ in 0..14 {
+        r.key(Row(-1));
+    }
+    let up = r.look().picker.scrolled();
+    r.check(up == 0.0, format!("back at the top: {up}"));
+    // The strip at the bottom leads to each group, and tells which one is in view.
+    for n in 0..9 {
+        let at = r.look().picker.group(n).unwrap();
+        r.click(h, at);
+        let lit = r.look().picker.lit();
+        r.check(lit == Some(n), format!("group {n} lights up {lit:?}"));
+    }
+    r.run(300);
+    save(&[r.shot(h)], &r.out.join("Emoji flags.png"));
+    let at = r.look().picker.group(2).unwrap();
+    r.click(h, at);
+    r.run(300);
+    save(&[r.shot(h)], &r.out.join("Emoji animals.png"));
+    for c in "pizza".chars() {
+        r.send(Event::Switch(Type(c)));
+    }
+    r.run(100);
+    let p = &r.look().picker;
+    r.check(p.chosen() == Some("\u{1F355}"), format!("pizza finds {:?}", p.chosen()));
+    save(&[r.shot(h)], &r.out.join("Emoji found.png"));
+    // One after the other, and nothing remembers which.
+    r.key(Go);
+    r.check(r.look().picker.float.open, "it closes after one emoji");
+    for _ in 0..5 {
+        r.key(Type('\u{8}'));
+    }
+    let first = r.look().picker.chosen();
+    r.check(first == Some("\u{1F600}"), format!("the first is {first:?}"));
+    for c in "thumbs up".chars() {
+        r.send(Event::Switch(Type(c)));
+    }
+    r.app.shared.cfg.emoji.tone = 5;
+    r.key(Type(' '));
+    let p = &r.look().picker;
+    r.check(
+        p.chosen() == Some("\u{1F44D}\u{1F3FF}"),
+        format!("in the chosen color: {:?}", p.chosen()),
+    );
+    let at = r.look().picker.middle(0).unwrap();
+    r.click(h, at);
+    r.check(r.look().picker.float.open, "it closes after a click on one");
+    for c in "qqzz".chars() {
+        r.send(Event::Switch(Type(c)));
+    }
+    r.key(Go);
+    r.check(r.look().picker.count() == 0, "nonsense finds something");
+    r.key(Cancel);
+    r.check(!r.look().picker.float.open, "Esc leaves it open");
+    r.does(Emoji);
+    r.does(Emoji);
+    r.check(!r.look().picker.float.open, "the second Win + . closes it");
+    r.reset();
+}
+fn clipboard(r: &mut Rig) {
+    use keys::{Does::Clips, Switch::*};
+    r.reset();
+    r.does(Clips);
+    let n = r.look().picker.count();
+    r.check(n == 0, format!("{n} there before anything was copied"));
+    r.run(200);
+    save(
+        &[r.shot(r.look().picker.float.hwnd)],
+        &r.out.join("Clipboard empty.png"),
+    );
+    // Copied while it is open, it appears.
+    crate::clips::make_up();
+    r.run(300);
+    let p = &r.look().picker;
+    let (n, h) = (p.count(), p.float.hwnd);
+    r.check(n == 12, format!("Win + V shows {n}"));
+    save(&[r.shot(h)], &r.out.join("Clipboard.png"));
+    // Pinned with the button and with Tab, they are first and saved.
+    let [pin, _] = r.look().picker.first_buttons().unwrap();
+    r.click(h, pin);
+    r.key(Row(1));
+    r.key(Row(1));
+    r.key(Type('\t'));
+    r.run(400);
+    let n = r.look().picker.pins();
+    r.check(n == 2, format!("{n} are pinned"));
+    save(&[r.shot(h)], &r.out.join("Clipboard pinned.png"));
+    let disk = crate::clips::on_disk();
+    r.check(disk == Some(2), format!("saved are {disk:?}"));
+    // Clearing leaves them, open or not.
+    let at = r.look().picker.clearing().unwrap();
+    r.click(h, at);
+    let p = &r.look().picker;
+    let (open, n) = (p.float.open, p.count());
+    r.check(open && n == 2, format!("cleared, {n} are left"));
+    r.check(
+        r.look().picker.clearing().is_none(),
+        "it can be cleared though only pinned ones are left",
+    );
+    r.run(200);
+    save(&[r.shot(h)], &r.out.join("Clipboard cleared.png"));
+    r.does(Clips);
+    r.run(600);
+    r.check(
+        r.look().picker.count() == 0 || !r.look().picker.float.open,
+        "it stays open",
+    );
+    r.does(Clips);
+    let n = r.look().picker.count();
+    r.check(n == 2, format!("the next time there are {n}"));
+    // After a restart, and after it was switched off for a while, they are there again.
+    for (how, off) in [("a restart", false), ("switching it off", true)] {
+        r.key(Cancel);
+        if off {
+            r.app.shared.cfg.clips.enabled = false;
+            r.run(400);
+            r.app.shared.cfg.clips.enabled = true;
+        } else {
+            crate::clips::as_if_new();
+        }
+        r.run(400);
+        let (n, disk) = (crate::clips::all().len(), crate::clips::on_disk());
+        r.check(
+            n == 2 && disk == Some(2),
+            format!("after {how} there are {n}, saved {disk:?}"),
+        );
+        r.does(Clips);
+    }
+    // Not to be saved: the file goes, and they stay for now.
+    r.app.shared.cfg.clips.keep = false;
+    r.run(400);
+    let disk = crate::clips::on_disk();
+    r.check(disk.is_none(), format!("still saved: {disk:?}"));
+    save(&[r.shot(h)], &r.out.join("Clipboard not saved.png"));
+    r.app.shared.cfg.clips.keep = true;
+    r.run(400);
+    let disk = crate::clips::on_disk();
+    r.check(disk == Some(2), format!("saved again are {disk:?}"));
+    // Unpinned and forgotten, with the button and with Delete.
+    let [_, cross] = r.look().picker.first_buttons().unwrap();
+    r.click(h, cross);
+    let n = r.look().picker.count();
+    r.check(n == 1, format!("its round button leaves {n}"));
+    let [pin, _] = r.look().picker.first_buttons().unwrap();
+    r.click(h, pin);
+    r.run(400);
+    let (n, disk) = (r.look().picker.pins(), crate::clips::on_disk());
+    r.check(n == 0 && disk.is_none(), format!("unpinned: {n}, saved {disk:?}"));
+    r.key(Close);
+    let n = r.look().picker.count();
+    r.check(n == 0, format!("Delete leaves {n}"));
+    crate::clips::make_up();
+    r.run(100);
+    r.key(Go);
+    r.check(!r.look().picker.float.open, "it stays open after one is pasted");
+    // Each has its own panel, and one makes way for the other.
+    r.does(Clips);
+    r.does(keys::Does::Emoji);
+    r.check(r.look().picker.count() > 1200, "Win + . takes its place");
+    r.does(Clips);
+    let n = r.look().picker.count();
+    r.check(n == 12, format!("Win + V takes its place with {n}"));
+    // Switched off, everything is forgotten.
+    r.key(Cancel);
+    r.app.shared.cfg.clips.enabled = false;
+    r.run(200);
+    let n = crate::clips::all().len();
+    r.check(n == 0, format!("switched off, it still knows {n}"));
+    r.reset();
+}
+fn leads(r: &mut Rig) {
+    use keys::{Does, Switch::*};
+    r.reset();
+    r.run(300);
+    // The dock.
+    r.does(Does::Dock);
+    let on = |r: &Rig| r.app.lead.map(|l| l.0);
+    r.check(
+        on(r) == Some(Lead::Dock(0)) && r.look().dock.led,
+        "Win + T goes to the dock",
+    );
+    save(&[r.shot(r.look().dock.hwnd)], &r.out.join("Dock keys.png"));
+    let n = r.look().dock.count();
+    r.key(Step(-1));
+    r.check(
+        on(r) == Some(Lead::Dock(n - 1)),
+        format!("round to the last of {n}: {:?}", on(r)),
+    );
+    r.key(Step(1));
+    r.key(Row(-1));
+    let owner = r.look().popup.owner.clone();
+    r.check(owner == Some(Owner::Dock), format!("Up opens its menu: {owner:?}"));
+    r.key(Cancel);
+    r.check(on(r).is_none() && r.look().popup.owner.is_none(), "Esc ends it");
+    r.does(Does::Dock);
+    r.key(Go);
+    r.check(on(r).is_none() && !r.look().dock.led, "Enter ends it");
+    // The tray icons.
+    r.does(Does::Tray);
+    let n = r.look().bar.tray_count();
+    r.check(
+        n > 1 && on(r) == Some(Lead::Tray(0)),
+        format!("Win + B goes to {n} icons"),
+    );
+    r.key(Step(1));
+    r.check(on(r) == Some(Lead::Tray(1)), "the arrows go on");
+    r.key(Go);
+    r.does(Does::Tray);
+    r.does(Does::Tray);
+    r.check(on(r).is_none(), "the second Win + B ends it");
+    // The menu of the logo and the one beside it.
+    r.does(Does::Logo);
+    let owner = r.look().popup.owner.clone();
+    r.check(owner == Some(Owner::Bar(0)), format!("Win + X opens {owner:?}"));
+    for _ in 0..4 {
+        r.key(Row(1));
+    }
+    r.key(Step(1));
+    r.check(r.deep() == 1, format!("Right opens the tools: {} deep", r.deep()));
+    save(&[r.shot(r.look().sides[0].hwnd)], &r.out.join("Tools.png"));
+    r.key(Row(1));
+    r.key(Step(-1));
+    r.check(
+        r.deep() == 0 && r.look().popup.owner.is_some(),
+        format!("Left closes them: {} deep", r.deep()),
+    );
+    r.key(Step(1));
+    r.key(Row(1));
+    r.key(Go);
+    r.check(
+        on(r).is_none() && r.look().popup.owner.is_none(),
+        "Enter opens one and ends it",
+    );
+    // Hidden, the bar and the dock come out for it and go again.
+    r.app.shared.cfg.dock.hide = Hide::Always;
+    r.app.shared.cfg.bar.hide = Hide::Always;
+    r.run(1500);
+    for (what, name) in [(Does::Dock, "dock"), (Does::Tray, "bar"), (Does::Logo, "logo")] {
+        r.does(what);
+        let u = r.look();
+        let there = if name == "dock" {
+            !u.dock.unseen(&r.app.shared)
+        } else {
+            !u.bar.unseen(&r.app.shared)
+        };
+        r.check(there, format!("the hidden one comes out: {name}"));
+        r.key(Cancel);
+        r.run(1200);
+        let u = r.look();
+        let gone = u.dock.unseen(&r.app.shared) && u.bar.unseen(&r.app.shared);
+        r.check(gone && !r.app.shared.pinned, format!("it goes again: {name}"));
+    }
+    r.reset();
+    r.run(600);
+}
+impl Rig {
+    fn does(&mut self, what: keys::Does) {
+        self.send(Event::Does(what));
+        self.run(700);
+    }
+    fn key(&mut self, k: keys::Switch) {
+        self.send(Event::Switch(k));
+        self.run(500);
+    }
+}
+fn all_windows(r: &mut Rig) {
+    use keys::{Does::Windows, Switch::*};
+    r.reset();
+    r.does(Windows);
+    let (all, pick) = r.look().mission.list();
+    let mut there: Vec<isize> = all.iter().flatten().map(|w| w.0).collect();
+    there.sort_unstable();
+    r.check(
+        all.len() == 1 && there == [900_001, 900_002, 900_003] && pick == Some(900_001),
+        format!("Win + Tab shows {all:?}, at {pick:?}"),
+    );
+    let pane = r.look().mission.pane(0);
+    let fits = all.iter().flatten().all(|w| inside(w.1, pane));
+    r.check(fits, format!("all inside {pane:?}: {all:?}"));
+    // The real windows must not show through the glass, nor beside it, and the menu bar keeps its place.
+    let (floor, at) = r.look().mission.floor(0);
+    r.check(
+        win::is_shown(floor) && at.1 <= pane.1 && (at.0, at.2, at.3) == (0, 1920, 1080),
+        format!("the desktop covers the real windows at {at:?}"),
+    );
+    // So the menu bar and the dock have only the desktop behind them, whatever lies below it.
+    let glass = [Glass::Bar(0), Glass::Top(0), Glass::Dock(0)];
+    let behind = |r: &mut Rig| glass.map(|g| r.app.shared.worker.wanted(g));
+    let now = behind(r);
+    r.check(
+        !now.iter().any(|l| matches!(l, Live::Windows(..))),
+        format!("behind the bar and the dock are {now:?}"),
+    );
+    let h = r.look().mission.windows()[0];
+    save(&[r.shot(h)], &r.out.join("All windows.png"));
+    // The arrows go through all of them and round again.
+    let mut seen = vec![];
+    for _ in 0..3 {
+        r.key(Step(1));
+        seen.extend(r.look().mission.list().1);
+    }
+    seen.sort_unstable();
+    r.check(seen == there, format!("the arrows reach {seen:?}"));
+    // One closes meanwhile, then another one comes.
+    let mut fewer = r.snap.clone();
+    fewer.windows.retain(|w| w.hwnd != 900_002);
+    r.send(Event::Snapshot(fewer));
+    r.run(400);
+    let n = r.look().mission.list().0[0].len();
+    r.check(n == 2, format!("{n} are left"));
+    r.send(Event::Snapshot(r.snap.clone()));
+    r.run(400);
+    // A click goes to a window, and one between them back.
+    let (all, _) = r.look().mission.list();
+    let at = all[0].iter().find(|w| w.0 == 900_003).unwrap().1;
+    r.point(((at.0 + at.2) / 2, (at.1 + at.3) / 2), 100);
+    let pick = r.look().mission.list().1;
+    r.check(pick == Some(900_003), format!("pointing chooses {pick:?}"));
+    r.click(h, ((at.0 + at.2) / 2, (at.1 + at.3) / 2));
+    r.run(700);
+    r.check(!r.look().mission.there(), "it stays after a click on a window");
+    r.check(!win::is_shown(floor), "the desktop still covers the windows");
+    r.does(Windows);
+    r.click(h, (pane.0 + 4, pane.1 + 4));
+    r.run(700);
+    r.check(!r.look().mission.there(), "it stays after a click beside them");
+    for end in [Cancel, Go] {
+        r.does(Windows);
+        r.check(r.look().mission.on, "it opens again");
+        r.key(end);
+        r.run(300);
+        r.check(!r.look().mission.there(), format!("it stays after {end:?}"));
+    }
+    r.does(Windows);
+    r.does(Windows);
+    r.check(!r.look().mission.there(), "the second Win + Tab closes it");
+    // Only the chosen window stays, where the settings say so, and only if one was chosen.
+    for (alone, end, want) in [(false, Go, 0), (true, Cancel, 0), (true, Go, 2)] {
+        r.app.shared.cfg.mission.alone = alone;
+        r.ui().0.mission.sent.clear();
+        r.does(Windows);
+        let pick = r.look().mission.list().1;
+        r.key(end);
+        r.run(500);
+        let sent = r.look().mission.sent.clone();
+        r.check(
+            sent.len() == want && !sent.iter().any(|h| Some(*h) == pick),
+            format!("only the chosen one stays: {alone}, {end:?} on {pick:?} minimizes {sent:?}"),
+        );
+    }
+    r.app.shared.cfg.mission.alone = false;
+    // Without names, with nothing open, and from a corner.
+    r.app.shared.cfg.mission.names = false;
+    r.app.shared.cfg.reduce_motion = true;
+    r.does(Windows);
+    r.check(r.look().mission.list().0[0].len() == 3, "all are there without names");
+    r.key(Cancel);
+    let mut none = r.snap.clone();
+    none.windows.clear();
+    r.send(Event::Snapshot(none));
+    r.run(100);
+    r.does(Windows);
+    r.check(r.look().mission.list().1.is_none(), "there is none to choose");
+    r.key(Step(1));
+    r.check(!r.look().mission.on, "with nothing open any key closes it");
+    r.send(Event::Snapshot(r.snap.clone()));
+    r.run(100);
+    use crate::config::Corner;
+    for (c, at) in [
+        (Corner::TopLeft, (0, 0)),
+        (Corner::TopRight, (1919, 0)),
+        (Corner::BottomLeft, (0, 1079)),
+        (Corner::BottomRight, (1919, 1079)),
+    ] {
+        for corner in [Corner::Off, c] {
+            r.app.shared.cfg.mission.corner = corner;
+            r.point((900, 500), 100);
+            r.point(at, 800);
+            let on = r.look().mission.on;
+            r.check(on == (corner == c), format!("{corner:?} at {at:?}: {on}"));
+            // Staying there doesn't open it a second time.
+            r.key(Cancel);
+            r.run(500);
+            r.check(!r.look().mission.on, format!("{corner:?} opens it again"));
+        }
+    }
+    // Every monitor shows its own, and a game counts as well.
+    let mut two = r.snap.clone();
+    two.displays = vec![
+        display("a", (0, 0, 1920, 1080), true, 1.0, 60.0),
+        display("b", (1920, 0, 4480, 1440), false, 1.5, 60.0),
+    ];
+    two.windows[1].frame = Some((2100, 100, 3000, 900));
+    two.windows[2].frame = Some((1920, 0, 4480, 1440));
+    two.full = vec![(1920, 0, 4480, 1440)];
+    r.send(Event::Snapshot(two));
+    r.run(600);
+    r.does(Windows);
+    let (all, _) = r.look().mission.list();
+    let on = |i: usize| {
+        all.get(i)
+            .map(|b| b.iter().map(|w| w.0).collect::<Vec<_>>())
+            .unwrap_or_default()
+    };
+    let mut second = on(1);
+    second.sort_unstable();
+    r.check(
+        on(0) == [900_001] && second == [900_002, 900_003],
+        format!("on two monitors: {all:?}"),
+    );
+    let fits = (0..all.len()).all(|i| all[i].iter().all(|w| inside(w.1, r.look().mission.pane(i))));
+    r.check(fits, format!("inside their monitors: {all:?}"));
+    r.key(Cancel);
+    r.reset();
+    // A game that fills the screen behind the window in front: only the desktop shows around the windows, so it is the
+    // desktop too that the menu bar and the dock have behind them, until all is back.
+    let mut s = r.snap.clone();
+    let mut game = s.windows[0].clone();
+    (game.hwnd, game.z, game.frame) = (900_077, 90, Some(s.screen));
+    s.windows[0].frame = Some((300, 60, 1500, 800));
+    s.windows.push(game);
+    r.send(Event::Snapshot(s));
+    r.run(600);
+    let shows = |r: &mut Rig| {
+        glass.map(|g| matches!(r.app.shared.worker.wanted(g), Live::Windows(_, w) if w.iter().any(|w| w.0 == 900_077)))
+    };
+    let before = shows(r);
+    r.does(Windows);
+    let (during, floor) = (shows(r), r.look().mission.floor(0).1);
+    r.check(
+        floor == (0, 0, 1920, 1080),
+        format!("the desktop covers the game at {floor:?}"),
+    );
+    while r.look().mission.list().1 != Some(900_077) {
+        r.key(Step(1));
+    }
+    let h = r.look().mission.windows()[0];
+    save(&[r.shot(h)], &r.out.join("All windows, a game chosen.png"));
+    r.key(Cancel);
+    r.run(500);
+    let after = shows(r);
+    r.check(
+        before[1] && during == [false; 3] && after == before,
+        format!("the game is behind the bar, its top and the dock: {before:?}, then {during:?}, then {after:?}"),
+    );
+    r.reset();
+    r.send(Event::Snapshot(r.snap.clone()));
+    r.run(600);
+}
+fn places(r: &mut Rig) {
+    use keys::{Does::Places, Switch::*};
+    use tile::Spot;
+    r.reset();
+    r.does(Places);
+    let f = &r.look().places.float;
+    let (open, h, pane) = (f.open, f.hwnd, f.on_screen(f.pane()));
+    r.check(
+        open && inside(pane, (0, 0, 1920, 1080)),
+        format!("Win + Z: {open}, {pane:?}"),
+    );
+    save(&[r.shot(h)], &r.out.join("Places.png"));
+    let mut seen = vec![r.look().places.chosen()];
+    for _ in 0..6 {
+        r.key(Step(1));
+        seen.push(r.look().places.chosen());
+    }
+    let all = [
+        Spot::Left,
+        Spot::Right,
+        Spot::TopLeft,
+        Spot::TopRight,
+        Spot::BottomLeft,
+        Spot::BottomRight,
+        Spot::Fill,
+    ];
+    r.check(seen == all, format!("the arrows go {seen:?}"));
+    let at = r.look().places.middle(Spot::TopRight);
+    r.point(at, 100);
+    r.key(Row(1));
+    let now = r.look().places.chosen();
+    r.check(now == Spot::BottomRight, format!("down from the top right: {now:?}"));
+    r.key(Go);
+    r.check(!r.look().places.float.open, "it stays after Enter");
+    r.does(Places);
+    let at = r.look().places.middle(Spot::Left);
+    r.click(h, at);
+    r.check(!r.look().places.float.open, "it stays after a click");
+    r.does(Places);
+    r.key(Cancel);
+    r.check(!r.look().places.float.open, "Esc leaves it open");
+    r.does(Places);
+    r.does(Places);
+    r.check(!r.look().places.float.open, "the second Win + Z closes it");
+    r.reset();
+}
+fn numbers(r: &mut Rig) {
+    r.reset();
+    r.run(100);
+    let dock = &r.look().dock;
+    let ids: Vec<bool> = (0..12).map(|n| dock.app(n).is_some()).collect();
+    let n = ids.iter().filter(|i| **i).count();
+    r.check(n > 0 && ids[..n].iter().all(|i| *i), format!("the dock has {ids:?}"));
+    for n in 0..10 {
+        for another in [false, true] {
+            r.does(keys::Does::App(n, another));
+        }
+    }
+}
+fn commands(r: &mut Rig) {
+    r.reset();
+    r.show(On::Search);
+    let ask = |r: &mut Rig, t: &str| {
+        r.ui().0.search.write(t);
+        r.run(80);
+        r.look().search.found()
+    };
+    let v = ask(r, "ipconfig /all");
+    r.check(
+        v.first().is_some_and(|h| h == "Command: Run: ipconfig /all"),
+        format!("a command: {v:?}"),
+    );
+    let v = ask(r, "notepad");
+    let at = |what: &str| v.iter().position(|h| h.starts_with(what));
+    r.check(
+        at("App: Notepad") < at("Command: Run"),
+        format!("an app comes before its command: {v:?}"),
+    );
+    r.app.shared.cfg.search.run = false;
+    ask(r, "no");
+    let v = ask(r, "ipconfig /all");
+    r.check(
+        !v.iter().any(|h| h.contains("Run:")),
+        format!("though it is off: {v:?}"),
+    );
+    r.reset();
 }
 #[test]
 #[ignore]
@@ -1563,6 +2166,17 @@ fn inside(a: Rect4, b: Rect4) -> bool {
 impl Rig {
     /// A click on one of our own windows.
     fn click(&mut self, h: isize, at: (i32, i32)) {
+        *POINTER.lock().unwrap() = at;
+        self.run(60);
+        // The message gets there in any case, but a real click would not.
+        self.check(
+            !win::lets_through(h),
+            format!("a click at {at:?} goes to what is behind"),
+        );
+        self.press(h, at);
+    }
+    /// One that gets there even where the bar or the dock is hidden and lets real ones through.
+    fn press(&mut self, h: isize, at: (i32, i32)) {
         use windows::Win32::{
             Foundation::{LPARAM, WPARAM},
             UI::WindowsAndMessaging::{PostMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP},
@@ -2672,17 +3286,19 @@ fn looks_bar(r: &mut Rig) {
             r.app.shared.cfg.bar.shade = shade;
             r.app.apply();
             r.run(200);
-            tops.push(r.shot(fade).get_pixel(1, 1).0[1]);
+            tops.push(255 - r.shot(fade).get_pixel(1, 1).0[3]);
         }
         r.check(
             tops.windows(2).all(|w| w[0] > w[1] + 30),
             format!("the setting for the darker top: {tops:?}"),
         );
         r.app.shared.cfg = keep;
-        // The bar itself is clear; what is behind it is solid, dark at the top, and ends without an edge.
+        // The bar itself is clear; what is behind it only takes light away, most at the top, and ends without an edge.
         r.check(bar.get_pixel(1, 1).0[3] == 0, "the bar darkens the wallpaper itself");
-        r.check(below.pixels().all(|p| p.0[3] == 255), "the darker top isn't solid");
-        let a: Vec<u8> = (0..below.height()).map(|y| below.get_pixel(1, y).0[1]).collect();
+        let black = below.pixels().all(|p| p.0[..3].iter().all(|c| *c <= 1));
+        r.check(black, "the darker top has a picture in it");
+        let on = |p: &image::Rgba<u8>| (250 * (255 - p.0[3] as u32) / 255) as u8;
+        let a: Vec<u8> = (0..below.height()).map(|y| on(below.get_pixel(1, y))).collect();
         println!("fade: {a:?}");
         r.check(shown && a[0] < 205 && a[a.len() / 5] < 210, "the fade is too weak");
         // What is drawn is dithered, by one step at most, so that soft colours show no stripes.
@@ -4144,33 +4760,54 @@ fn behaviour(r: &mut Rig) {
         let now = matches!(r.app.shared.worker.wanted(Glass::Bar(0)), Live::Glance(_));
         r.check(now == want, format!("{name}: glances at the wallpaper: {now}"));
     }
-    // While the darker top gets pictures the bar needs none of its own to know how bright it is.
+    // The darker top needs no pictures of the wallpaper; the bar looks now and then how bright that is.
     r.reset();
     (r.app.shared.cfg.bar.surface, r.app.shared.cfg.bar.text) = (Surface::Clear, TextColor::Light);
-    let (at, bar) = (r.look().bar.strip(), r.look().bar.rect);
-    for (v, dark) in [(250u8, true), (20, false)] {
-        for _ in 0..2 {
-            r.send(Event::Live(
-                Glass::Top(0),
-                Some(std::sync::Arc::new(vec![v; (at.2 * at.3 * 4) as usize])),
-                at,
-            ));
-            r.run(900);
-        }
+    let bar = r.look().bar.rect;
+    for (v, dark) in [(250u8, true), (20, false), (250, true)] {
+        r.send(Event::Live(
+            Glass::Bar(0),
+            Some(std::sync::Arc::new(vec![v; (bar.2 * bar.3 * 4) as usize])),
+            bar,
+        ));
+        r.run(900);
         let of = |r: &Rig, g| r.app.shared.worker.wanted(g);
         let (top, own) = (of(r, Glass::Top(0)), of(r, Glass::Bar(0)));
         r.check(
-            matches!(top, Live::Wallpaper(_)) == dark && matches!(own, Live::Glance(_)) != dark,
-            format!("{v}: the darker top is followed and the bar isn't: {dark}"),
+            top == Live::Off && matches!(own, Live::Glance(_)),
+            format!("{v}: for the darker top it gets {top:?}, and for the bar {own:?}"),
         );
-        if dark {
-            r.send(Event::Live(
-                Glass::Bar(0),
-                Some(std::sync::Arc::new(vec![v; (bar.2 * bar.3 * 4) as usize])),
-                bar,
-            ));
+        let shown = win::is_shown(r.look().bar.fade.window());
+        r.check(shown == dark, format!("{v}: a darker top on the wallpaper: {shown}"));
+    }
+    // Back from an app that had the whole screen, it is right at once: there is nothing old or of another kind to show.
+    let full = r.shot(r.look().bar.fade.window()).get_pixel(1, 1).0[3];
+    let mut s = r.snap.clone();
+    s.windows[0].frame = Some(s.screen);
+    s.fullscreen = true;
+    r.send(Event::Snapshot(s));
+    r.run(900);
+    r.send(Event::Snapshot(r.snap.clone()));
+    let (mut seen, mut last, mut back) = (0, 0, 0);
+    let (from, mut done) = (Instant::now(), 0);
+    for _ in 0..200 {
+        r.run(10);
+        let fade = r.look().bar.fade.window();
+        if win::is_shown(fade) {
+            let p = r.shot(fade).get_pixel(1, 1).0;
+            seen += 1;
+            back += usize::from(p[..3].iter().any(|c| *c > 1) || p[3] + 1 < last);
+            if p[3] > last {
+                done = from.elapsed().as_millis();
+            }
+            last = p[3];
         }
     }
+    println!("back from a full-screen app: the darker top is all there after {done} ms, at {last} of {full}");
+    r.check(
+        seen > 5 && back == 0 && full > 45 && last == full,
+        format!("back from a full-screen app: {back} of {seen} pictures of the darker top are wrong, at last {last}"),
+    );
     // Over any window, and any app that has the whole screen, the top is the same as on the wallpaper.
     for full in [false, true] {
         r.reset();
@@ -4244,9 +4881,14 @@ fn behaviour(r: &mut Rig) {
             let shown = win::is_shown(fade);
             r.check(shown == (v == 250), format!("full {full}, {v}: a darker top: {shown}"));
             if shown {
+                let (seen, app) = (r.look().bar.fade.shows(), r.app.shared.snap.windows[0].hwnd);
+                r.check(
+                    seen == [app],
+                    format!("full {full}: in the darker top is {seen:?}, not only {app}"),
+                );
                 let p = r.shot(fade).get_pixel(1, 1).0;
                 r.check(
-                    p[3] == 255 && p[1] < 205,
+                    p[..3].iter().all(|c| *c <= 1) && p[3] > 40,
                     format!("full {full}: the darker top is {p:?}"),
                 );
             }
@@ -4459,6 +5101,12 @@ fn behaviour(r: &mut Rig) {
     r.check(
         shown && r.look().bar.look().0 == 0.0,
         format!("a game behind a window: a darker top: {shown}"),
+    );
+    // What is seen in it is the game too, and never the wallpaper.
+    let seen = r.look().bar.fade.shows();
+    r.check(
+        seen == [900_077],
+        format!("a game behind a window: in the darker top is {seen:?}"),
     );
     r.send(Event::Snapshot(r.snap.clone()));
     // A moving wallpaper that changes darkens the top by itself; its still picture comes late.

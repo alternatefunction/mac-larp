@@ -40,6 +40,8 @@ pub struct Shared {
     pub parting: Option<std::time::Instant>,
     /// An app fills a screen, and nothing may disturb it.
     pub quiet: bool,
+    /// All windows are shown at once, and the desktop covers the real ones: glass has only that behind it.
+    pub overview: bool,
 }
 /// What the menu bar says is playing.
 #[derive(Clone, PartialEq)]
@@ -81,6 +83,9 @@ impl Shared {
     }
     /// The windows glass here (left, top, right, bottom) shows, from the back to the front: those of the apps and our own settings.
     pub fn through(&self, a: worker::Area) -> Vec<worker::Place> {
+        if self.overview {
+            return vec![];
+        }
         let mut w = self.snap.over_all(a);
         // The list of windows may be a moment older than the app that has the whole screen.
         if w.is_empty() && self.snap.fullscreen {
@@ -214,6 +219,8 @@ pub struct Dock {
     /// Shapes of the glass under clear icons that have a background.
     shapes: HashMap<(String, usize), Option<wgpu::BindGroup>>,
     items: Vec<Item>,
+    /// The keyboard is on the icon that the pointer seems to be on.
+    pub led: bool,
     /// Window rectangle on screen, px.
     pub rect: (i32, i32, i32, i32),
     scale: f32,
@@ -336,6 +343,7 @@ impl Dock {
             badges: vec![],
             shapes: HashMap::new(),
             items: vec![],
+            led: false,
             rect: (0, 0, 1, 1),
             reserved: false,
             thick: 0,
@@ -582,6 +590,30 @@ impl Dock {
             .iter()
             .position(|(c, w)| (self.mouse.0 - c).abs() <= w / 2.0 + 0.5)
             .filter(|&i| self.items.get(i).is_some_and(|i| *i != Item::Separator))
+    }
+
+    /// Everything in it but the lines, from the left.
+    fn icons(&self) -> impl DoubleEndedIterator<Item = usize> {
+        (0..self.items.len()).filter(|i| self.items[*i] != Item::Separator)
+    }
+    pub fn count(&self) -> usize {
+        self.icons().count()
+    }
+    /// The one with this number, and where it is on the screen. The last one for any number beyond.
+    pub fn nth(&self, n: usize) -> Option<(Item, (i32, i32))> {
+        let i = self.icons().nth(n).or_else(|| self.icons().next_back())?;
+        let x = self.rect.0 + (self.slots.get(i)?.0 * self.scale) as i32;
+        Some((self.items[i].clone(), (x, self.rect.1 + self.rect.3 - 2)))
+    }
+    /// Above this point its menu opens.
+    pub fn above(&self, (x, _): (i32, i32)) -> (i32, i32) {
+        let top = self.scene.current_frame(self.bar).map_or(0.0, |r| r.y) - 4.0;
+        (x, self.rect.1 + (top * self.scale) as i32)
+    }
+
+    /// The app with this number from the left, starting with 0.
+    pub fn app(&self, n: usize) -> Option<&Item> {
+        self.items.iter().filter(|i| matches!(i, Item::App { .. })).nth(n)
     }
 
     /// The open app under the pointer: its id and the middle and top of its icon on screen, px.
@@ -1054,6 +1086,7 @@ impl Dock {
             })
             .collect();
 
+        let led = self.hit().filter(|_| self.led);
         let clear = d.look.glass();
         // Textures for whatever size each icon has right now.
         let trash = if sh.snap.status.trash_full { TRASH_FULL } else { TRASH };
@@ -1180,6 +1213,9 @@ impl Dock {
                 let held = self.drag.as_ref().filter(|d| d.id == id);
                 let dragging = held.is_some_and(|d| d.moved);
                 let r = rects[*i];
+                if led == Some(*i) {
+                    p.rect_filled(r.expand(4.0), sw * 0.26, ink.gamma_multiply(0.24));
+                }
                 let tint = if dragging && away {
                     Color32::from_white_alpha(130)
                 } else if held.is_some() && !dragging {

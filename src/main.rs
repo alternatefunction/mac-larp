@@ -9,10 +9,12 @@ mod bar;
 mod beat;
 mod bright;
 mod clear;
+mod clips;
 mod clock;
 mod config;
 mod control;
 mod dock;
+mod emoji;
 #[cfg(all(test, feature = "offscreen"))]
 mod everything;
 mod fade;
@@ -24,18 +26,23 @@ mod guard;
 mod icons;
 mod index;
 mod keys;
+mod lead;
 mod level;
 mod links;
 mod live;
 mod login;
 mod mac;
 mod menu;
+mod mission;
 mod nearby;
 mod notes;
 mod own;
 mod peek;
+mod picker;
+mod places;
 mod popups;
 mod power;
+mod run;
 mod screens;
 mod search;
 mod settings;
@@ -81,6 +88,9 @@ struct Ui {
     search: search::Search,
     peek: peek::Peek,
     switch: switch::Switcher,
+    mission: mission::Overview,
+    places: places::Places,
+    picker: picker::Picker,
     notes: notes::Center,
     popups: popups::Popups,
     level: level::Popup,
@@ -133,6 +143,7 @@ impl Ui {
         }
         self.control.rest(&self.gpu, after);
         self.search.rest(&self.gpu, after);
+        self.mission.rest(&self.gpu, after);
         for f in [
             &mut self.peek.float,
             &mut self.switch.float,
@@ -141,6 +152,8 @@ impl Ui {
             &mut self.level.float,
             &mut self.tile.float,
             &mut self.sure.float,
+            &mut self.places.float,
+            &mut self.picker.float,
         ] {
             f.rest(&self.gpu, after);
         }
@@ -153,10 +166,15 @@ impl Ui {
         {
             win::stay_on_top(h);
         }
+        for b in std::iter::once(&self.bar).chain(self.extras.iter().map(|e| &e.bar)) {
+            b.fade.follow();
+        }
     }
 }
 
 struct Main {
+    /// Where the keyboard is, and whether the bar and the dock only came out for it.
+    lead: Option<(lead::Lead, bool)>,
     /// When to ask for a new version again.
     ask_at: Instant,
     /// What keeps the sides free of maximized windows.
@@ -255,9 +273,93 @@ impl Main {
         u.control.close(&self.shared);
         u.notes.close();
         u.peek.close();
+        u.mission.close();
         u.popup.closed = None;
         u.control.elsewhere();
         u.notes.elsewhere();
+    }
+    /// One of the shortcuts with the Windows key.
+    fn does(&mut self, el: &ActiveEventLoop, what: keys::Does) {
+        match what {
+            keys::Does::Windows => self.mission(el),
+            keys::Does::App(n, another) => {
+                let Some(u) = &mut self.ui else { return };
+                let item = u.dock.app(n as usize).cloned();
+                self.close_all();
+                match item {
+                    Some(Item::App { id, .. }) if another => self.launch(&id),
+                    Some(i) => self.open_item(i),
+                    None => {}
+                }
+            }
+            keys::Does::Places => {
+                let front = search::in_front(win::foreground());
+                let front = if win::AWAY == 0 {
+                    front
+                } else {
+                    self.shared.snap.foreground
+                };
+                self.close_all();
+                if let Some(u) = &mut self.ui {
+                    u.search.close();
+                    u.places.toggle(&u.gpu, &self.shared, front);
+                }
+            }
+            keys::Does::Clips => self.pick(picker::Kind::Clips),
+            keys::Does::Emoji => self.pick(picker::Kind::Emoji),
+            keys::Does::Dock => self.take_lead(lead::Lead::Dock(0)),
+            keys::Does::Tray => self.take_lead(lead::Lead::Tray(0)),
+            keys::Does::Logo => self.take_lead(lead::Lead::Menu),
+            keys::Does::Peek => {}
+        }
+    }
+    /// Opens the panel for emoji, or the one for what was copied.
+    fn pick(&mut self, kind: picker::Kind) {
+        self.end_lead();
+        let Some(u) = &mut self.ui else { return };
+        // The search closes with Esc or a click; what it finds isn't written into.
+        u.popup.close();
+        u.control.close(&self.shared);
+        u.notes.close();
+        u.places.close();
+        u.mission.close();
+        u.picker.toggle(&u.gpu, &self.shared, kind);
+    }
+    fn asked(&mut self, ask: Option<picker::Ask>) {
+        let Some(u) = &mut self.ui else { return };
+        match ask {
+            None => {}
+            Some(picker::Ask::Type(t)) => {
+                let front = win::foreground();
+                // Windows keeps it from a program with more rights than ours, without a word.
+                if win::AWAY == 0 && win::above_us(front) {
+                    let app = self.shared.snap.windows.iter().find(|w| w.hwnd == front);
+                    let note = app.map(|w| admin::note_keys(&w.app, &w.name));
+                    u.picker.close();
+                    return u.popups.add(&u.gpu, &self.shared, note.into_iter().collect());
+                }
+                win::type_text(&t);
+            }
+        }
+    }
+    /// Shows every open window at once, or puts them back.
+    fn mission(&mut self, el: &ActiveEventLoop) {
+        if self.ui.as_ref().is_some_and(|u| u.mission.on) {
+            return self.ui.as_mut().unwrap().mission.close();
+        }
+        self.close_all();
+        let Some(u) = &mut self.ui else { return };
+        u.search.close();
+        u.switch.close();
+        self.at = None;
+        if self.shared.snap.fullscreen {
+            stage::remember(search::in_front(win::foreground()));
+        }
+        u.mission
+            .open(&u.gpu, &self.shared, || chrome(el, "mac larp All Windows", false));
+        // One can still go to the menu bar and the dock.
+        u.stay_above();
+        u.mission.above();
     }
     /// Gives every other monitor its bar and dock, and takes them from those that are gone.
     fn monitors(&mut self, el: &ActiveEventLoop) {
@@ -306,8 +408,7 @@ impl Main {
             drops(h, sh.worker.proxy());
             let dock = Dock::new(&u.gpu, w, h, n);
             let (w, h) = chrome(el, "mac larp Menu Bar", false);
-            let (fw, fh) = chrome(el, "mac larp Fade", false);
-            let bar = bar::Bar::new(&u.gpu, w, h, n, fade::Fade::new(&u.gpu, fw, fh));
+            let bar = bar::Bar::new(&u.gpu, w, h, n, fade::Fade::new());
             let mut e = screens::Extra::new(n, d.clone(), sh, bar, dock);
             e.with(sh, |b, k, sh| {
                 k.style(sh);
@@ -337,12 +438,14 @@ impl Main {
         config::detail(|| match &act {
             // What is copied is nobody's business.
             Act::Copy(_) => "does: Copy".into(),
+            Act::Run(..) => "does: Run".into(),
             a => format!("does: {a:?}"),
         });
         match act {
             Act::Open(t) => win::open(&t),
             Act::Verb(t, v) => win::verb(&t, v),
             Act::Copy(t) => win::copy_text(&t),
+            Act::Run(l, admin) => win::run(l, admin),
             Act::Reveal(p) => win::reveal(&p),
             Act::Launch(id) => self.launch(&id),
             Act::Activate(h) => self.raise(h),
@@ -794,6 +897,9 @@ fn set_taskbar(hide: bool, was: Option<bool>) -> Option<bool> {
 
 impl ApplicationHandler<Event> for Main {
     fn resumed(&mut self, el: &ActiveEventLoop) {
+        // Nobody here uses them. While a program gets them and has the keyboard, Windows doesn't tell its `keys` of any key,
+        // and every shortcut would be Windows' own: so it was over full-screen apps, which give the keyboard to the bar.
+        el.listen_device_events(winit::event_loop::DeviceEvents::Never);
         if self.ui.is_some() {
             return;
         }
@@ -803,8 +909,7 @@ impl ApplicationHandler<Event> for Main {
         win::at_sign_out(h, give_all_back);
         let dock = Dock::new(&gpu, w, h, 0);
         let (w, h) = chrome(el, "mac larp Menu Bar", false);
-        let (fw, fh) = chrome(el, "mac larp Fade", false);
-        let bar = bar::Bar::new(&gpu, w, h, 0, fade::Fade::new(&gpu, fw, fh));
+        let bar = bar::Bar::new(&gpu, w, h, 0, fade::Fade::new());
         let (w, h) = chrome(el, "mac larp Menu", false);
         let popup = Popup::new(&gpu, w, h);
         let (w, h) = chrome(el, "mac larp Control Center", false);
@@ -816,6 +921,10 @@ impl ApplicationHandler<Event> for Main {
         let peek = peek::Peek::new(&gpu, w, h);
         let (w, h) = chrome(el, "mac larp Window Switcher", false);
         let switch = switch::Switcher::new(&gpu, w, h);
+        let (w, h) = chrome(el, "mac larp Emoji and Clipboard", false);
+        let picker = picker::Picker::new(&gpu, w, h);
+        let (w, h) = chrome(el, "mac larp Places", false);
+        let places = places::Places::new(&gpu, w, h);
         let (w, h) = chrome(el, "mac larp Notification Center", false);
         let notes = notes::Center::new(&gpu, w, h, self.shared.worker.proxy().clone());
         let (w, h) = chrome(el, "mac larp Notifications", false);
@@ -838,6 +947,9 @@ impl ApplicationHandler<Event> for Main {
             search,
             peek,
             switch,
+            mission: mission::Overview::new(),
+            places,
+            picker,
             notes,
             popups,
             level,
@@ -979,6 +1091,7 @@ impl ApplicationHandler<Event> for Main {
                 if art == config::Art::Plain {
                     u.search.icon(&id, icon.as_ref());
                     u.switch.icon(&id, icon.as_ref());
+                    u.mission.icon(&id, icon.as_ref());
                     u.notes.icon(&id, icon.as_ref());
                     u.popups.icon(&id, icon.as_ref());
                 }
@@ -1044,6 +1157,8 @@ impl ApplicationHandler<Event> for Main {
                         u.search.live(&u.gpu, now, r);
                         u.peek.float.live(&u.gpu, now, r);
                         u.switch.float.live(&u.gpu, now, r);
+                        u.places.float.live(&u.gpu, now, r);
+                        u.picker.float.live(&u.gpu, now, r);
                         u.notes.float.live(&u.gpu, now, r);
                     }
                     worker::Glass::Side(n) => {
@@ -1184,7 +1299,24 @@ impl ApplicationHandler<Event> for Main {
                     }
                 }
             }
+            Event::Clips => u.picker.copied(sh),
+            Event::Does(d) => self.does(el, d),
+            // Alt + Tab goes on by itself; without Alt the keys are for what is open.
+            Event::Switch(s) if u.mission.on && !win::alt_held() => {
+                if let Some(h) = u.mission.key(s) {
+                    self.act(el, Act::Activate(h));
+                }
+            }
+            Event::Switch(s) if u.picker.float.open && !win::alt_held() => {
+                let ask = u.picker.key(sh, s);
+                self.asked(ask);
+            }
+            Event::Switch(s) if self.lead.is_some() && !win::alt_held() => self.led(el, s),
+            Event::Switch(s) if u.places.float.open && !win::alt_held() => u.places.key(s),
             Event::Switch(s) => {
+                u.mission.close();
+                u.places.close();
+                u.picker.close();
                 if s != keys::Switch::Go && !u.switch.on {
                     u.search.close();
                     self.close_all();
@@ -1301,6 +1433,9 @@ impl Main {
                     win::power_off(w == sure::What::Restart);
                 }
             }
+            WindowEvent::MouseWheel { delta, .. } if id == u.picker.float.window.id() => {
+                u.picker.wheel(notes::lines(&delta))
+            }
             WindowEvent::MouseWheel { delta, .. } if id == u.notes.float.window.id() => {
                 u.notes.wheel(notes::lines(&delta))
             }
@@ -1315,6 +1450,28 @@ impl Main {
                         && let Some(a) = u.peek.click(c)
                     {
                         self.act(el, a);
+                    }
+                    return;
+                }
+                if u.mission.owns(id) {
+                    if button == MouseButton::Left
+                        && !down
+                        && let Some(h) = u.mission.click(c)
+                    {
+                        self.act(el, Act::Activate(h));
+                    }
+                    return;
+                }
+                if id == u.picker.float.window.id() {
+                    if button == MouseButton::Left && !down {
+                        let ask = u.picker.click(&self.shared, c);
+                        self.asked(ask);
+                    }
+                    return;
+                }
+                if id == u.places.float.window.id() {
+                    if button == MouseButton::Left && !down {
+                        u.places.click(c);
                     }
                     return;
                 }
@@ -1612,19 +1769,25 @@ impl Main {
         if self.shared.pinned && !choosing && search::went_back() {
             self.summon();
         }
-        let Some(u) = &mut self.ui else { return };
+        if self.ui.is_none() {
+            return;
+        }
         let now = Instant::now();
         // Once for every picture the display shows; whatever else woke us can wait that long.
         let Some(dt) = self.clock.step() else {
             // Except for what is behind the glass, where every bit of delay shows.
             if self.clock.time() {
-                let c = win::cursor();
-                u.dock.late(&u.gpu, &mut self.shared, c);
-                u.bar.late(&u.gpu, &self.shared, c);
+                let [d, b] = self.led_to(win::cursor());
+                if let Some(u) = &mut self.ui {
+                    u.dock.late(&u.gpu, &mut self.shared, d);
+                    u.bar.late(&u.gpu, &self.shared, b);
+                }
             }
             return el.set_control_flow(ControlFlow::WaitUntil(self.clock.wake()));
         };
         let c = win::cursor();
+        let [on_dock, on_bar] = self.led_to(c);
+        let Some(u) = &mut self.ui else { return };
         // Window previews come from the dock the pointer is at.
         if u.popup.owner.is_none()
             && !(u.control.open || u.search.open || u.notes.float.open || u.peek.float.open || u.switch.on)
@@ -1696,16 +1859,29 @@ impl Main {
                 &u.gpu,
                 &self.shared,
                 dt,
-                u.dock.pointed(),
+                u.dock.pointed().filter(|_| !u.dock.led),
                 c,
-                owner.is_some() || u.switch.on,
+                owner.is_some() || u.switch.on || u.mission.on,
             )
         };
+        busy |= {
+            let _t = clock::timed("all windows step");
+            u.picker.tick(&u.gpu, dt, c) | u.places.tick(&u.gpu, dt, c) | u.mission.tick(&u.gpu, &self.shared, dt, c)
+        };
+        self.shared.overview = u.mission.covers();
+        let others = u.mission.others(&self.shared);
+        let pushed = u.mission.pushed(&self.shared, c);
         let (moves, chosen) = {
             let _t = clock::timed("switcher step");
             u.switch.tick(&u.gpu, &self.shared, dt, c)
         };
         busy |= moves;
+        if pushed {
+            self.mission(el);
+        }
+        if !others.is_empty() {
+            self.act(el, Act::Minimize(others));
+        }
         self.leave();
         let Some(u) = &mut self.ui else { return };
         if popups::TRY.swap(false, std::sync::atomic::Ordering::Relaxed) {
@@ -1750,7 +1926,24 @@ impl Main {
                 && u.extras
                     .iter()
                     .any(|e| !self.shared.snap.full.contains(&e.display.rect));
-        keys::choosing(u.switch.choosing() && u.switch.float.open);
+        let open = u.picker.float.open;
+        let typing = open && u.picker.kind == picker::Kind::Emoji;
+        let chooses = u.switch.choosing() && u.switch.float.open || u.mission.on || u.places.float.open;
+        keys::choosing(chooses || open || self.lead.is_some(), typing, open && !typing);
+        let own = &self.shared.cfg;
+        let which = [
+            (keys::Does::Windows, own.mission.enabled),
+            (keys::Does::App(0, false), own.dock.enabled && own.dock.numbers),
+            (keys::Does::Places, own.round && own.tiles && own.tiling.places),
+            (keys::Does::Clips, own.clips.enabled),
+            (keys::Does::Emoji, own.emoji.enabled),
+            (keys::Does::Dock, own.dock.enabled && own.dock.keys),
+            (keys::Does::Tray, own.bar.enabled && own.bar.keys),
+            (keys::Does::Logo, own.bar.enabled && own.bar.logo_key),
+            (keys::Does::Peek, own.no_peek),
+        ];
+        keys::ours(self.shared.worker.proxy(), &which);
+        clips::follow(self.shared.worker.proxy(), own.clips.enabled, own.clips.keep);
         // Before anything of it is given back.
         let own = &self.shared.cfg;
         let parts = [
@@ -1777,11 +1970,11 @@ impl Main {
         busy |= {
             let _t = clock::timed("dock step");
             u.dock
-                .tick(&u.gpu, &mut self.shared, dt, c, of(None) == Some(Owner::Dock))
+                .tick(&u.gpu, &mut self.shared, dt, on_dock, of(None) == Some(Owner::Dock))
         };
         busy |= {
             let _t = clock::timed("bar step");
-            u.bar.tick(&u.gpu, &self.shared, dt, c, of(None))
+            u.bar.tick(&u.gpu, &self.shared, dt, on_bar, of(None))
         };
         for (i, e) in u.extras.iter_mut().enumerate() {
             let _t = clock::timed("other monitors");
@@ -1798,7 +1991,11 @@ impl Main {
             u.settings = None;
         }
         self.shared.settings = u.settings.as_ref().map_or(0, |s| handle(&s.window));
-        let open = if u.control.open {
+        let open = if u.picker.float.open {
+            Some(u.picker.float.place())
+        } else if u.places.float.open {
+            Some(u.places.float.place())
+        } else if u.control.open {
             Some(u.control.place())
         } else if u.search.open {
             Some(u.search.place())
@@ -1818,6 +2015,8 @@ impl Main {
                 (u.search.fading(), u.search.place()),
                 (u.notes.float.fading(), u.notes.float.place()),
                 (u.peek.float.fading(), u.peek.float.place()),
+                (u.places.float.fading(), u.places.float.place()),
+                (u.picker.float.fading(), u.picker.float.place()),
                 (u.popup.fading(), u.popup.place()),
             ]
             .into_iter()
@@ -1919,13 +2118,13 @@ impl Main {
                 && self.started.elapsed() > Duration::from_secs(5)
             {
                 config::log("Explorer was restarted");
-                u.bar.forgotten(&u.gpu);
+                u.bar.forgotten();
                 u.dock.forgotten();
                 self.sides.close();
                 u.bar.arrange(&u.gpu, &self.shared);
                 u.dock.arrange(&u.gpu, &self.shared);
                 for e in &mut u.extras {
-                    e.bar.forgotten(&u.gpu);
+                    e.bar.forgotten();
                     e.dock.forgotten();
                     e.update(&u.gpu, &mut self.shared, e.display.clone(), true);
                 }
@@ -2086,6 +2285,7 @@ fn main() {
             song: None,
             pinned: false,
             leaves: None,
+            overview: false,
             parting: None,
             quiet: false,
             bars: vec![],
@@ -2107,6 +2307,7 @@ fn main() {
         taps: Default::default(),
         follows: false,
         front: String::new(),
+        lead: None,
         ask_at: Instant::now() + Duration::from_secs(20),
         sides: Default::default(),
     };

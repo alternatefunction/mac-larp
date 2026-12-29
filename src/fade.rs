@@ -1,14 +1,13 @@
 // Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
-//! Light text on a bright wallpaper: the screen gets darker towards its top. A window behind all others and up to
-//! a few times as high as the bar shows the wallpaper that is there, darkened already. A see-through black one would do, if the graphics
-//! card didn't mix those by itself on some PCs: the monitor then shows about half of what a screenshot does. There is
-//! nothing to mix in a solid picture, so both show the same.
-use crate::gpu::{self, Gpu, UiSurface};
+//! Light text on a bright wallpaper: the screen gets darker towards its top. A solid window does that, behind all others
+//! and up to a few times as high as the bar. Windows itself draws what lies behind it into it (see `stage::Thumb`), live
+//! and without a picture of ours that could be late or old, and then rows of black over that, each as strong as it has
+//! to be there. A see-through window would be simpler, but some graphics cards mix those by themselves: the monitor then
+//! shows less of it than a screenshot does.
+use crate::stage::{Area, Thumb};
 use crate::win;
-use egui::{Color32, ColorImage, TextureHandle, TextureOptions, pos2, vec2};
-use std::sync::Arc;
+use crate::worker::Place;
 use std::time::{Duration, Instant};
-use winit::window::Window;
 
 /// How black it is at the very top.
 pub const BLACK: f32 = 0.26;
@@ -48,18 +47,39 @@ fn black(at: f32, reach: f32) -> f32 {
 fn left(at: f32, reach: f32, strength: f32) -> f32 {
     (1.0 - (strength * black(at, reach)).clamp(0.0, 1.0)).powf(0.75)
 }
-/// The wallpaper behind the bar, darkened. The bar is `high` pixels high and has slid up by `up`.
-fn darkened(px: &[u8], (w, h): (usize, usize), high: f32, up: f32, strength: f32) -> ColorImage {
-    let mut out = Vec::with_capacity(w * h);
-    for (y, row) in px.chunks_exact(w * 4).take(h).enumerate() {
+/// Rows as high as `h` in all, from where to where, and how much black takes the rest of the light away in each, of 255.
+/// The bar is `high` pixels high and has slid up by `up`.
+fn rows(h: i32, high: f32, up: f32, strength: f32) -> Vec<(i32, i32, u8)> {
+    let mut v: Vec<(i32, i32, u8)> = vec![];
+    for y in 0..h {
         let k = left((y as f32 + 0.5 + up) / high, h as f32 / high, strength);
-        let to: [u8; 256] = std::array::from_fn(|c| (c as f32 * k + 0.5) as u8);
-        out.extend(
-            row.chunks_exact(4)
-                .map(|p| Color32::from_rgb(to[p[0] as usize], to[p[1] as usize], to[p[2] as usize])),
-        );
+        let dark = ((1.0 - k) * 255.0).round() as u8;
+        match v.last_mut() {
+            Some(r) if r.2 == dark => r.1 = y + 1,
+            _ => v.push((y, y + 1, dark)),
+        }
     }
-    ColorImage::new([w, h], out)
+    v
+}
+/// Where a window's own picture lies on the screen: some have borders at the sides and below in it that nobody sees.
+fn whole(f: Area, (w, h): (i32, i32)) -> Area {
+    let more = (w - (f.2 - f.0), h - (f.3 - f.1));
+    if !(0..=40).contains(&more.0) || !(0..=40).contains(&more.1) {
+        return f;
+    }
+    let l = f.0 - more.0 / 2;
+    (l, f.1, l + w, f.1 + h)
+}
+/// The part of a picture that lies at `whole` which shows in `at`: where it goes in there, and where it is in the picture.
+fn part(whole: Area, at: Area) -> Option<(Area, Area)> {
+    let r = (
+        whole.0.max(at.0),
+        whole.1.max(at.1),
+        whole.2.min(at.2),
+        whole.3.min(at.3),
+    );
+    let from = |x: i32, y: i32| (r.0 - x, r.1 - y, r.2 - x, r.3 - y);
+    (r.0 < r.2 && r.1 < r.3).then(|| (from(at.0, at.1), from(whole.0, whole.1)))
 }
 
 /// What it lies next to where an app is behind the bar.
@@ -72,10 +92,15 @@ pub enum Over {
 }
 
 pub struct Fade {
-    surface: UiSurface,
     hwnd: isize,
-    ctx: egui::Context,
-    picture: Option<TextureHandle>,
+    /// A small black window far off the screen, to take the rows from.
+    black: isize,
+    /// What lies behind this one, from the back to the front, and the rows of black over it.
+    behind: Vec<(Place, Thumb)>,
+    asked: Vec<Place>,
+    dark: Vec<Thumb>,
+    /// The windows of the desktop there, and when they were looked up.
+    desktop: (Area, Vec<Place>, Instant),
     /// Where the bar is, its height, how strong this is, and how far the bar has slid up.
     now: Option<((i32, i32, i32, i32), f32, f32, f32)>,
     over: Option<Over>,
@@ -83,13 +108,16 @@ pub struct Fade {
     raised: (bool, Instant),
 }
 impl Fade {
-    pub fn new(gpu: &Gpu, window: Arc<Window>, hwnd: isize) -> Self {
-        win::set_beneath(hwnd);
+    pub fn new() -> Self {
+        let hwnd = win::solid("mac larp Fade");
+        win::set_visible(hwnd, false);
         Self {
-            surface: UiSurface::new(gpu, window, true),
             hwnd,
-            ctx: egui::Context::default(),
-            picture: None,
+            black: win::solid("mac larp Black"),
+            behind: vec![],
+            asked: vec![],
+            dark: vec![],
+            desktop: ((0, 0, 0, 0), vec![], Instant::now()),
             now: None,
             over: None,
             raised: (false, Instant::now()),
@@ -116,6 +144,11 @@ impl Fade {
     pub fn window(&self) -> isize {
         self.hwnd
     }
+    /// The windows it shows, from the back to the front.
+    #[cfg(all(test, feature = "offscreen"))]
+    pub fn shows(&self) -> Vec<isize> {
+        self.asked.iter().map(|p| p.0).collect()
+    }
     /// Its window and where that is, while it is there.
     pub fn place(&self) -> Option<crate::worker::Place> {
         let (x, y, w, h) = self.now?.0;
@@ -125,69 +158,126 @@ impl Fade {
     pub fn above_app(&self) -> bool {
         self.now.is_some() && matches!(self.over, Some(Over::Above(_)))
     }
-    pub fn hide(&mut self, gpu: &Gpu) {
-        if self.now.take().is_some() {
-            self.picture = None;
-            self.surface.hide(gpu, &self.ctx, 1.0);
+    /// The bar went above something else, and this goes along with it.
+    pub fn follow(&self) {
+        if let (Some((r, ..)), Some(Over::Below(h))) = (self.now, self.over) {
+            win::place_under(h, self.hwnd, r);
         }
     }
-    /// `px` is the wallpaper at `bar`, which may go on below the bar, and `new` whether it is another one than the last time.
-    /// Returns false when there was nothing to draw to; try again next tick.
+    pub fn hide(&mut self) {
+        if self.now.take().is_some() {
+            win::set_visible(self.hwnd, false);
+        }
+        self.behind.clear();
+        self.asked.clear();
+        self.dark.clear();
+    }
+    /// Has Windows draw these into it, the last of them in front.
+    fn fill(&mut self, at: Area, layers: &[Place]) {
+        let same = self.behind.len() == layers.len() && self.behind.iter().zip(layers).all(|(b, l)| b.0.0 == l.0);
+        // The new ones come over the old ones, which only go afterwards: there is never nothing.
+        let old = (!same).then(|| (std::mem::take(&mut self.behind), std::mem::take(&mut self.dark)));
+        if old.is_some() {
+            self.behind = layers
+                .iter()
+                .filter_map(|l| Some(((l.0, (0, 0, 0, 0)), Thumb::new(self.hwnd, l.0)?)))
+                .collect();
+        }
+        for (b, t) in &mut self.behind {
+            let Some(l) = layers.iter().find(|l| l.0 == b.0) else {
+                continue;
+            };
+            if let Some((to, from)) = part(whole(l.1, t.size()), at) {
+                t.show(to, from, 255);
+            } else {
+                t.show((0, 0, 0, 0), (0, 0, 0, 0), 0);
+            }
+            b.1 = l.1;
+        }
+    }
+    fn darken(&mut self, wide: i32, rows: &[(i32, i32, u8)]) {
+        while self.dark.len() < rows.len() {
+            let Some(t) = Thumb::new(self.hwnd, self.black) else {
+                break;
+            };
+            self.dark.push(t);
+        }
+        self.dark.truncate(rows.len());
+        for (t, r) in self.dark.iter().zip(rows) {
+            t.show((0, r.0, wide, r.1), (0, 0, 8, 8), r.2);
+        }
+        #[cfg(feature = "offscreen")]
+        {
+            let of = |_, y| rows.iter().find(|r| (y as i32) < r.1).map_or(0, |r| r.2);
+            let px = image::RgbaImage::from_fn(wide as u32, rows.last().map_or(0, |r| r.1) as u32, |x, y| {
+                image::Rgba([0, 0, 0, of(x, y)])
+            });
+            crate::gpu::shots::ALL.lock().unwrap().insert(self.hwnd, px);
+        }
+    }
+    /// `bar` may go on below the bar. `windows` are those behind it, from the back to the front, where it isn't the
+    /// wallpaper alone.
     pub fn show(
         &mut self,
-        gpu: &Gpu,
         bar: (i32, i32, i32, i32),
         scale: f32,
         high: f32,
         strength: f32,
         up: f32,
-        px: Option<&[u8]>,
-        new: bool,
         over: Option<Over>,
-    ) -> bool {
+        windows: &[Place],
+    ) {
         self.stay();
-        let size = (bar.2 as usize, bar.3 as usize);
-        let px = px.filter(|p| p.len() >= size.0 * size.1 * 4 && size.0 * size.1 > 0);
-        let (Some(px), true) = (px, strength > 0.0) else {
-            self.hide(gpu);
-            return true;
-        };
-        let now = Some((bar, high * scale, strength, up * scale));
-        if self.now == now && self.over == over && !new {
-            return true;
+        if strength <= 0.0 || bar.2 <= 0 || bar.3 <= 0 {
+            return self.hide();
         }
-        if self.over != over || self.now.is_none_or(|n| n.0 != bar) {
+        // It leaves an app before it shows the wallpaper again: never may that be seen over the app. The other way round it
+        // shows the app first and then comes in front of it, and nobody sees it change.
+        if self.over != over && over.is_none() {
+            self.hide();
+        }
+        let now = Some((bar, high * scale, strength, up * scale));
+        let at = (bar.0, bar.1, bar.0 + bar.2, bar.1 + bar.3);
+        // Below a window that covers all of it nothing else shows.
+        let full = |p: &Place| p.1.0 <= at.0 && p.1.1 <= at.1 && p.1.2 >= at.2 && p.1.3 >= at.3;
+        if self.now.is_none() || self.desktop.0 != at || self.desktop.2.elapsed() > Duration::from_secs(1) {
+            self.desktop = (at, win::desktops(at), Instant::now());
+        }
+        let desktop = self.desktop.1.iter().filter(|_| !windows.first().is_some_and(full));
+        let layers: Vec<Place> = desktop.copied().chain(windows.iter().copied()).collect();
+        let filled = self.asked == layers;
+        if self.now == now && self.over == over && filled {
+            return;
+        }
+        let (first, moved) = (self.now.is_none(), self.now.is_none_or(|n| n.0 != bar));
+        if !filled || moved {
+            self.fill(at, &layers);
+            // One of them is gone already. Without it there would be nothing but black.
+            if win::AWAY == 0 && self.behind.len() != layers.len() {
+                return self.hide();
+            }
+            self.asked = layers;
+        }
+        self.darken(bar.2, &rows(bar.3, high * scale, up * scale, strength));
+        if self.over != over || moved {
             self.over = over;
             match over {
                 Some(Over::Below(h)) => win::place_under(h, self.hwnd, bar),
                 Some(Over::Above(h)) => win::place_over(h, self.hwnd, bar),
                 None => win::place_beneath(self.hwnd, bar.0, bar.1, bar.2, bar.3),
             }
-            self.surface.resize(gpu, bar.2 as u32, bar.3 as u32);
         }
-        let img = darkened(px, size, high * scale, up * scale, strength);
-        match &mut self.picture {
-            // Setting all of it would make a new texture on the graphics card every time.
-            Some(t) if t.resolution() == [size.0, size.1] => t.set_partial([0, 0], img, TextureOptions::NEAREST),
-            Some(t) => t.set(img, TextureOptions::NEAREST),
-            None => self.picture = Some(self.ctx.load_texture("top", img, TextureOptions::NEAREST)),
-        }
-        let id = self.picture.as_ref().map(|t| t.id());
-        let whole = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(bar.2 as f32 / scale, bar.3 as f32 / scale));
-        let out = gpu::paint_frame(&self.ctx, (bar.2 as u32, bar.3 as u32), scale, |p| {
-            if let Some(id) = id {
-                let all = egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-                p.image(id, whole, all, Color32::WHITE);
-            }
-        });
-        if !self.surface.paint(gpu, &self.ctx, out, gpu::nothing) {
-            return false;
-        }
-        if self.now.is_none() {
-            self.surface.show(gpu);
+        if first {
+            win::set_visible(self.hwnd, true);
         }
         self.now = now;
-        true
+    }
+}
+impl Drop for Fade {
+    fn drop(&mut self) {
+        self.hide();
+        win::destroy(self.hwnd);
+        win::destroy(self.black);
     }
 }
 
@@ -220,14 +310,28 @@ mod tests {
         assert!((0.0..=1.0).contains(&left(0.0, 1.0, 0.8 / BLACK)) && left(0.0, 1.0, 0.0) == 1.0);
     }
     #[test]
-    fn the_picture_is_solid_and_keeps_its_colours() {
-        let px = [200u8, 100, 50, 0].repeat(4 * 30);
-        let i = darkened(&px, (4, 30), 30.0, 0.0, 1.0);
-        assert!(i.resolution() == [4, 30] && i.pixels().iter().all(|p| p.a() == 255));
-        let (top, end) = (i.pixels()[0], i.pixels()[4 * 30 - 1]);
-        assert!((150..170).contains(&top.r()) && end.r() > 195, "{top:?} {end:?}");
-        assert!((top.r() as i32 - 2 * top.g() as i32).abs() <= 2);
+    fn the_rows_are_all_there_and_get_lighter() {
+        let v = rows(30, 30.0, 0.0, 1.0);
+        assert!(v[0].0 == 0 && v[v.len() - 1].1 == 30 && v.windows(2).all(|w| w[0].1 == w[1].0 && w[0].2 > w[1].2));
+        // A light 200 becomes about 160 at the very top, and stays as it is at the end.
+        let on = |r: &(i32, i32, u8)| 200 * (255 - r.2 as u32) / 255;
+        assert!((150..170).contains(&on(&v[0])) && on(&v[v.len() - 1]) > 195, "{v:?}");
         // The bar has slid away: nothing is dark any more.
-        assert_eq!(darkened(&px, (4, 30), 30.0, 31.0, 1.0).pixels()[0].r(), 200);
+        assert_eq!(rows(30, 30.0, 31.0, 1.0), [(0, 30, 0)]);
+    }
+    #[test]
+    fn what_is_behind_it_is_shown_where_it_is() {
+        let at = (0, 0, 1920, 150);
+        // The desktop of two monitors begins at the left one.
+        let all = (-2880, 0, 1920, 1800);
+        assert_eq!(part(all, at), Some(((0, 0, 1920, 150), (2880, 0, 4800, 150))));
+        // A window with borders nobody sees: 7 px at the sides and below.
+        let f = (100, 40, 900, 700);
+        assert_eq!(whole(f, (814, 667)), (93, 40, 907, 707));
+        assert_eq!(
+            part(whole(f, (814, 667)), at),
+            Some(((93, 40, 907, 150), (0, 0, 814, 110)))
+        );
+        assert_eq!(part((0, 200, 500, 700), at), None);
     }
 }

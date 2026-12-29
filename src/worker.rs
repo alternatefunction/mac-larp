@@ -184,7 +184,7 @@ impl Live {
 pub enum Glass {
     Dock(u8),
     Bar(u8),
-    /// The darker wallpaper behind a bar.
+    /// What a bar has behind it other than the wallpaper, only to know how bright it is.
     Top(u8),
     Popup,
     /// The menus beside a menu, by how far in they are; the first also is one over the search.
@@ -284,6 +284,10 @@ pub enum Event {
     Update,
     /// Win + N, Windows' shortcut for its notifications.
     Center,
+    /// What was copied lately.
+    Clips,
+    /// One of our own shortcuts with the Windows key.
+    Does(crate::keys::Does),
     /// Win + A, Windows' shortcut for its quick settings, or one of those for a page of them.
     Control(Option<crate::control::Page>),
     /// Alt + Tab.
@@ -384,8 +388,8 @@ impl Worker {
                     live: s.live.clone(),
                     busy: s.busy.clone(),
                     again: s.again.clone(),
-                    // Every picture wakes the graphics card, and the darker top doesn't need as many as glass.
-                    least: Duration::from_millis(if matches!(who, Glass::Top(_)) { 31 } else { 0 }),
+                    // Every picture wakes the graphics card, and how bright it is changes slowly.
+                    least: Duration::from_millis(if matches!(who, Glass::Top(_)) { 100 } else { 0 }),
                     send: Box::new(move |px, area, of| {
                         *made.lock().unwrap() = Some(of.clone());
                         p.send_event(Event::Live(who, px, area)).is_ok()
@@ -432,8 +436,8 @@ impl Worker {
             }
         });
     }
-    /// Full test only: loads icons, but looks at nothing on this PC.
-    #[cfg(feature = "offscreen")]
+    /// Tests only: loads icons, but looks at nothing on this PC.
+    #[cfg(any(test, feature = "offscreen"))]
     pub fn quiet(proxy: EventLoopProxy<Event>) -> Self {
         let (icons, rx) = channel();
         let p = proxy.clone();

@@ -36,6 +36,8 @@ pub struct Device {
     pub d3d: ID3D11Device,
     pub ctx: ID3D11DeviceContext,
     rt: IDirect3DDevice,
+    /// How long the graphics card was waited for since this was last asked.
+    waited: std::cell::Cell<Duration>,
 }
 impl Device {
     pub fn new() -> Result<Self> {
@@ -59,6 +61,7 @@ impl Device {
                 d3d,
                 ctx: ctx.unwrap(),
                 rt,
+                waited: Default::default(),
             })
         }
     }
@@ -348,7 +351,9 @@ impl Part {
         let n = *n as usize * 4;
         unsafe {
             let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            let asked = Instant::now();
             dev.ctx.Map(to, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
+            dev.waited.set(dev.waited.get() + asked.elapsed());
             let step = m.RowPitch as usize;
             let px = std::slice::from_raw_parts(m.pData as *const u8, step * (*rows as usize - 1) + n);
             let (x, y) = ((frame.0 + at.0 - area.0) as usize, (frame.1 + at.1 - area.1) as usize);
@@ -1115,8 +1120,10 @@ pub fn run(new: Receiver<Eye>) {
             }
             drew.push(i);
         }
-        // They wait for each other here, so what all of them take is what counts.
-        let ms = began.elapsed().as_secs_f32() * 1000.0;
+        // They wait for each other here, so what all of them take is what counts. Not that the graphics card was busy with
+        // a game: it costs nothing to wait for it, and with longer breaks on top the glass would fall behind that game.
+        let waited = dev.as_ref().map_or(Duration::ZERO, |d| d.waited.take());
+        let ms = began.elapsed().saturating_sub(waited).as_secs_f32() * 1000.0;
         for i in drew {
             seers[i].cost += (ms - seers[i].cost) * 0.1;
         }
@@ -1214,6 +1221,108 @@ pub fn film() -> Film {
 
 #[cfg(test)]
 static LAGS: Mutex<Vec<[i64; 4]>> = Mutex::new(vec![]);
+
+/// Has everything drawn from now on keep the graphics card as busy as a game does; the more `load`, the longer.
+#[cfg(test)]
+fn heavy(dev: &Device, load: u32, wide: i32, high: i32) {
+    use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, Fxc::D3DCompile};
+    use windows::core::{PCSTR, s};
+    let code = format!(
+        "float4 vs(uint i:SV_VertexID):SV_Position{{return float4((i>>1)*4.0-1,(i&1)*4.0-1,0,1);}}\
+         float4 ps(float4 p:SV_Position):SV_Target{{float a=p.x;[loop]for(uint i=0;i<{load};i++)a=sin(a+p.y);\
+         return float4(0.1+a*0.0001,0.1,0.1,1);}}"
+    );
+    let made = |entry: PCSTR, kind: PCSTR| unsafe {
+        let mut b = None;
+        let (at, len) = (code.as_ptr() as _, code.len());
+        D3DCompile(at, len, None, None, None, entry, kind, 0, 0, &mut b, None).unwrap();
+        let b = b.unwrap();
+        std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()).to_vec()
+    };
+    let (mut vs, mut ps) = (None, None);
+    unsafe {
+        let (v, p) = (made(s!("vs"), s!("vs_5_0")), made(s!("ps"), s!("ps_5_0")));
+        dev.d3d.CreateVertexShader(&v, None, Some(&mut vs)).unwrap();
+        dev.d3d.CreatePixelShader(&p, None, Some(&mut ps)).unwrap();
+        dev.ctx.VSSetShader(vs.as_ref().unwrap(), None);
+        dev.ctx.PSSetShader(ps.as_ref().unwrap(), None);
+        dev.ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        dev.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: wide as f32,
+            Height: high as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        }]));
+    }
+}
+
+/// A game that nobody sees: it keeps the graphics card busy until this is dropped, and tells how fast it went.
+#[cfg(test)]
+struct Game(Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>);
+#[cfg(test)]
+impl Game {
+    fn new(load: u32) -> Self {
+        let on = Arc::new(AtomicBool::new(true));
+        let go = on.clone();
+        let work = std::thread::spawn(move || unsafe {
+            let dev = Device::new().unwrap();
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: 1920,
+                Height: 1080,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                ..Default::default()
+            };
+            let (mut t, mut v, mut q) = (None, None, std::collections::VecDeque::new());
+            dev.d3d.CreateTexture2D(&desc, None, Some(&mut t)).unwrap();
+            dev.d3d
+                .CreateRenderTargetView(t.as_ref().unwrap(), None, Some(&mut v))
+                .unwrap();
+            dev.ctx.OMSetRenderTargets(Some(&[v]), None);
+            heavy(&dev, load, 1920, 1080);
+            let (began, mut n) = (Instant::now(), 0);
+            while go.load(Ordering::Acquire) {
+                dev.ctx.Draw(3, 0);
+                let mut e = None;
+                let ask = D3D11_QUERY_DESC {
+                    Query: D3D11_QUERY_EVENT,
+                    MiscFlags: 0,
+                };
+                dev.d3d.CreateQuery(&ask, Some(&mut e)).unwrap();
+                let e = e.unwrap();
+                dev.ctx.End(&e);
+                dev.ctx.Flush();
+                q.push_back(e);
+                // Games prepare up to three pictures ahead.
+                while q.len() > 3 {
+                    let mut done = 0i32;
+                    let _ = dev.ctx.GetData(&q[0], Some(&mut done as *mut _ as _), 4, 0);
+                    if done != 0 {
+                        q.pop_front();
+                        n += 1;
+                    } else {
+                        std::thread::sleep(Duration::from_micros(300));
+                    }
+                }
+            }
+            println!("GAME {:.0} pictures/s", n as f32 / began.elapsed().as_secs_f32());
+        });
+        Self(on, Some(work))
+    }
+}
+#[cfg(test)]
+impl Drop for Game {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+        let _ = self.1.take().unwrap().join();
+    }
+}
+
 /// Windows' clock, in 100 ns.
 #[cfg(test)]
 fn ticks() -> i64 {
@@ -1244,6 +1353,45 @@ mod tests {
         });
         drop(tx);
         run(rx);
+    }
+    /// Glass that lies over the darker top shows that as dark as it is. Shows it behind all windows for a moment.
+    #[test]
+    #[ignore]
+    fn glass_sees_the_darker_top() {
+        let at = (0, 0, 1920, 150);
+        let mut top = crate::fade::Fade::new();
+        let seen = Arc::new(Mutex::new(None));
+        let (s, busy) = (seen.clone(), Arc::new(AtomicBool::new(false)));
+        let live = Arc::new(Mutex::new(Live::Wallpaper(at)));
+        let (l, b) = (live.clone(), busy.clone());
+        std::thread::spawn(move || {
+            alone(l, b.clone(), Duration::ZERO, move |px, _| {
+                *s.lock().unwrap() = px;
+                b.store(false, Ordering::Release);
+                true
+            })
+        });
+        let pump = || {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_millis(900) {
+                use windows::Win32::UI::WindowsAndMessaging::*;
+                let mut m = MSG::default();
+                while unsafe { PeekMessageW(&mut m, None, 0, 0, PM_REMOVE) }.as_bool() {
+                    unsafe { DispatchMessageW(&m) };
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let light = |px: &[u8]| px[..1920 * 4 * 4].chunks_exact(4).map(|p| p[1] as u64).sum::<u64>() / (1920 * 4);
+        pump();
+        let plain = seen.lock().unwrap().as_ref().map(|p| light(p));
+        top.show(at, 1.0, 30.0, 3.0, 0.0, None, &[]);
+        *live.lock().unwrap() = Live::Wallpaper(at).above_wallpaper(top.place().unwrap());
+        moved();
+        pump();
+        let dark = seen.lock().unwrap().as_ref().map(|p| light(p));
+        println!("GLASS sees {plain:?} without the darker top and {dark:?} with it");
+        *live.lock().unwrap() = Live::Off;
     }
     #[test]
     fn buffers_are_used_again_once_nobody_looks_at_them() {
@@ -1917,6 +2065,7 @@ mod tests {
             let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
         }
         paint(0x0000FF);
+        let _game = std::env::var("LOAD").ok().map(|l| Game::new(l.parse().unwrap()));
         let area = (0, 870, 1920, 122);
         let id = h.0 as isize;
         let live = Arc::new(Mutex::new(Live::Windows(area, vec![(id, win::frame(id).unwrap())])));
@@ -2106,58 +2255,7 @@ mod recorder {
                 let chain = f
                     .CreateSwapChainForHwnd(&dev.d3d, win::hwnd(h), &desc, None, None)
                     .unwrap();
-                // Keeps the graphics card as busy as a game does.
-                let code = format!(
-                    "float4 vs(uint i:SV_VertexID):SV_Position{{return float4((i>>1)*4.0-1,(i&1)*4.0-1,0,1);}}\
-                         float4 ps(float4 p:SV_Position):SV_Target{{float a=p.x;[loop]for(uint i=0;i<{load};i++)a=sin(a+p.y);\
-                         return float4(0.1+a*0.0001,0.1,0.1,1);}}"
-                );
-                let made = |entry: windows::core::PCSTR, kind: windows::core::PCSTR| {
-                    let mut b = None;
-                    windows::Win32::Graphics::Direct3D::Fxc::D3DCompile(
-                        code.as_ptr() as _,
-                        code.len(),
-                        None,
-                        None,
-                        None,
-                        entry,
-                        kind,
-                        0,
-                        0,
-                        &mut b,
-                        None,
-                    )
-                    .unwrap();
-                    let b = b.unwrap();
-                    std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()).to_vec()
-                };
-                let (mut vs, mut ps) = (None, None);
-                dev.d3d
-                    .CreateVertexShader(
-                        &made(windows::core::s!("vs"), windows::core::s!("vs_5_0")),
-                        None,
-                        Some(&mut vs),
-                    )
-                    .unwrap();
-                dev.d3d
-                    .CreatePixelShader(
-                        &made(windows::core::s!("ps"), windows::core::s!("ps_5_0")),
-                        None,
-                        Some(&mut ps),
-                    )
-                    .unwrap();
-                dev.ctx.VSSetShader(vs.as_ref().unwrap(), None);
-                dev.ctx.PSSetShader(ps.as_ref().unwrap(), None);
-                dev.ctx
-                    .IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                dev.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
-                    TopLeftX: 0.0,
-                    TopLeftY: 0.0,
-                    Width: wide as f32,
-                    Height: high as f32,
-                    MinDepth: 0.0,
-                    MaxDepth: 1.0,
-                }]));
+                heavy(&dev, load, wide, high);
                 while go.load(Ordering::Acquire) {
                     let t: ID3D11Texture2D = chain.GetBuffer(0).unwrap();
                     let mut v = None;

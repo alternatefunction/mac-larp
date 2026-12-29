@@ -2,7 +2,7 @@
 members = ["installer"]
 
 [workspace.package]
-version = "0.9.1"
+version = "0.9.3"
 edition = "2024"
 license-file = "LICENSE"
 
@@ -36,16 +36,17 @@ pollster = "1.0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 memchr = "2"
+emojis = "0.9.1"
 windows-collections = "0.3"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
 [dependencies.windows]
 version = "0.62.2"
 features = [
-  "ApplicationModel", "UI_Notifications", "UI_Notifications_Management", "Win32_Globalization", "Win32_UI_HiDpi",
+  "ApplicationModel", "ApplicationModel_DataTransfer", "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_DirectWrite", "UI_Notifications", "UI_Notifications_Management", "Win32_Globalization", "Win32_UI_HiDpi",
   "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging",
-  "Win32_UI_Shell", "Win32_UI_Controls", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_Input_KeyboardAndMouse",
-  "Win32_System_Com", "Win32_System_TaskScheduler", "Win32_System_Ole", "Win32_System_Diagnostics_Debug", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_Wmi", "Win32_System_Threading", "Win32_System_SystemInformation",
+  "Win32_UI_Shell", "Win32_UI_Controls", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_Input", "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_System_Com", "Win32_System_TaskScheduler", "Win32_System_Ole", "Win32_System_Diagnostics_Debug", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_Wmi", "Win32_System_Threading", "Win32_System_Environment", "Win32_System_SystemInformation",
   "Win32_System_Power", "Win32_System_ProcessStatus", "Win32_System_WindowsProgramming", "Win32_System_Performance", "Win32_System_Registry", "Win32_System_Shutdown", "Win32_System_LibraryLoader",
   "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis",
   "Win32_Networking_WinSock", "Win32_Networking_WinHttp", "Win32_System_StationsAndDesktops", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_Storage_EnhancedStorage", "Win32_Storage_Packaging_Appx", "Win32_Storage_Xps", "Win32_System_IO", "Win32_System_Diagnostics_ToolHelp", "Win32_Security", "Win32_Security_Authorization",

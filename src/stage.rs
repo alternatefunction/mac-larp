@@ -39,6 +39,26 @@ impl Thumb {
     pub fn size(&self) -> (i32, i32) {
         unsafe { DwmQueryThumbnailSourceSize(self.0).map_or((0, 0), |s| (s.cx, s.cy)) }
     }
+    /// A part of its picture (left, top, right, bottom) somewhere in the stage, as strong as this of 255.
+    pub fn show(&self, to: Area, from: Area, opacity: u8) {
+        let rect = |r: Area| RECT {
+            left: r.0,
+            top: r.1,
+            right: r.2,
+            bottom: r.3,
+        };
+        let p = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_OPACITY | DWM_TNP_VISIBLE,
+            rcDestination: rect(to),
+            rcSource: rect(from),
+            opacity,
+            fVisible: BOOL((opacity > 0 && to.2 > to.0 && to.3 > to.1) as i32),
+            ..Default::default()
+        };
+        unsafe {
+            let _ = DwmUpdateThumbnailProperties(self.0, &p);
+        }
+    }
     /// Relative to the stage.
     pub fn put(&self, r: Area, opacity: f32) {
         let p = DWM_THUMBNAIL_PROPERTIES {

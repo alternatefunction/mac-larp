@@ -413,6 +413,8 @@ enum Hit {
     Sum(String, String),
     Page(&'static str, &'static str),
     Do(&'static str, &'static str, Act),
+    /// What was typed, and what that is as a command.
+    Run(String, crate::run::Line),
     File(PathBuf, bool),
     Web(String),
 }
@@ -422,11 +424,12 @@ impl Hit {
         match self {
             Hit::Sum(..) => 0,
             Hit::App(..) => 1,
-            Hit::File(_, true) => 2,
-            Hit::File(_, false) => 3,
-            Hit::Window(..) => 4,
-            Hit::Page(..) | Hit::Do(..) => 5,
-            Hit::Web(_) => 6,
+            Hit::Run(..) => 2,
+            Hit::File(_, true) => 3,
+            Hit::File(_, false) => 4,
+            Hit::Window(..) => 5,
+            Hit::Page(..) | Hit::Do(..) => 6,
+            Hit::Web(_) => 7,
         }
     }
     fn name(&self) -> String {
@@ -435,6 +438,7 @@ impl Hit {
             Hit::Sum(_, v) => v.clone(),
             Hit::Page(n, _) | Hit::Do(n, ..) => n.to_string(),
             Hit::File(p, _) => p.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            Hit::Run(q, _) => format!("Run: {q}"),
             Hit::Web(q) => format!("Search Google for \u{201C}{q}\u{201D}"),
         }
     }
@@ -444,7 +448,7 @@ impl Hit {
             Hit::Window(..) => "Open window".into(),
             Hit::Sum(q, _) => format!("{q} ="),
             Hit::Page(..) => "Windows settings".into(),
-            Hit::Do(..) => "Command".into(),
+            Hit::Do(..) | Hit::Run(..) => "Command".into(),
             Hit::File(p, _) => p
                 .parent()
                 .and_then(Path::file_name)
@@ -462,6 +466,7 @@ impl Hit {
             Hit::Sum(..) => Err("\u{E8EF}"),
             Hit::Page(..) => Err("\u{E713}"),
             Hit::Do(_, g, _) => Err(g),
+            Hit::Run(..) => Err("\u{E756}"),
             Hit::Web(_) => Err("\u{E774}"),
         }
     }
@@ -484,6 +489,10 @@ fn menu_of(hit: &Hit, sh: &Shared, verbs: &[String]) -> Vec<Entry> {
         v.push(item("Properties", Act::Verb(path.into(), "properties")));
     };
     match hit {
+        Hit::Run(_, l) => vec![
+            item("Run", Act::Run(l.clone(), false)),
+            item("Run as administrator", Act::Run(l.clone(), true)),
+        ],
         Hit::App(id, name) => {
             let mut v = vec![item("Open", open_app(id, sh))];
             // Without an answer from Windows in time: every ordinary program can be run that way.
@@ -761,9 +770,10 @@ fn fits(f: &Found, q: &str) -> u32 {
     if same { f.score.saturating_sub(9) } else { f.score }
 }
 /// The parts of the list from the top, and how many results each has at most.
-const PARTS: [(&str, usize); 7] = [
+const PARTS: [(&str, usize); 8] = [
     ("", 1),
     ("Apps", 5),
+    ("", 1),
     ("Folders", 3),
     ("Files", 4),
     ("Open windows", 3),
@@ -1303,8 +1313,16 @@ impl Search {
     }
 
     fn look_up(&self, sh: &Shared) -> Vec<Hit> {
-        let (apps, windows) = (&sh.apps, &sh.snap.windows);
-        find(&self.text, apps, windows, &known, &sh.cfg.search, sh.pins(), self.under)
+        let (apps, windows, cfg) = (&sh.apps, &sh.snap.windows, &sh.cfg.search);
+        let typed = self.text.trim();
+        let run = if cfg.run { crate::run::line(typed) } else { None };
+        let room = self.under - if run.is_some() { ROW + 2.0 * APART } else { 0.0 };
+        let mut v = find(typed, apps, windows, &known, cfg, sh.pins(), room);
+        if let Some(l) = run {
+            let hit = Hit::Run(typed.into(), l);
+            v.insert(v.iter().take_while(|h| h.part() < hit.part()).count(), hit);
+        }
+        v
     }
     fn draw(&mut self, gpu: &Gpu, sh: &Shared) -> Option<Act> {
         if self.start && self.stale {
@@ -1352,7 +1370,7 @@ impl Search {
             hot.gamma_multiply(crate::skin::marks().pointed),
             hot.gamma_multiply(crate::skin::marks().open),
         );
-        let (mut go, mut out_of_it, mut clicked) = (None, false, None);
+        let (mut go, mut out_of_it, mut clicked, mut admin) = (None, false, None, false);
         let (offers, mut unfold) = (self.offers(sh), false);
         // The apps are there until something is typed.
         let apps = self.text.trim().is_empty();
@@ -1370,7 +1388,10 @@ impl Search {
                 if step != 0 && n > 0 {
                     self.pick = (self.pick as isize + step).rem_euclid(n as isize) as usize;
                 }
-                if i.consume_key(Modifiers::CTRL, Key::Enter) {
+                let both = Modifiers::CTRL | Modifiers::SHIFT;
+                if i.consume_key(both, Key::Enter) {
+                    (go, admin) = (Some(false), true);
+                } else if i.consume_key(Modifiers::CTRL, Key::Enter) {
                     go = Some(true);
                 } else if i.consume_key(Modifiers::NONE, Key::Enter) {
                     go = Some(false);
@@ -1629,6 +1650,7 @@ impl Search {
             }
             Hit::Page(_, uri) => Act::Open(uri.into()),
             Hit::Do(_, _, a) => a,
+            Hit::Run(_, l) => Act::Run(l, admin),
             Hit::File(p, _) => {
                 if go == Some(true) {
                     Act::Reveal(p.to_string_lossy().into_owned())
@@ -1960,10 +1982,10 @@ mod tests {
             assert!(parts.is_sorted() && rows(&v).1 <= room, "{room}: {parts:?}");
             let of = |k| parts.iter().filter(|p| **p == k).count();
             assert!(
-                of(1) == if room > 300.0 { 5 } else { of(1) } && of(6) == 1,
+                of(1) == if room > 300.0 { 5 } else { of(1) } && of(7) == 1,
                 "{room}: {parts:?}"
             );
-            assert!(room < 500.0 || of(2) > 0 && of(3) > 0 && of(5) > 0, "{room}: {parts:?}");
+            assert!(room < 500.0 || of(3) > 0 && of(4) > 0 && of(6) > 0, "{room}: {parts:?}");
         }
     }
     #[test]

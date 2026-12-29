@@ -10,7 +10,7 @@ mac larp replaces the Windows taskbar while it runs. Everything is drawn as live
 
 ## Install
 
-1. Download `mac-larp-setup-0.9.1.exe` from the [latest release](https://github.com/alternatefunction/mac-larp/releases/latest).
+1. Download `mac-larp-setup-0.9.3.exe` from the [latest release](https://github.com/alternatefunction/mac-larp/releases/latest).
 2. Run it and press **Install**.
 
 It installs for your user only and needs no administrator rights. To start right when you sign in, turn on **Open at login** in the settings; Windows asks for permission once. The installer isn't signed, so Windows may warn about an unknown publisher: choose **More info**, then **Run anyway**. The release also has a `.sha256` file to check the download with.
@@ -33,6 +33,9 @@ From 0.8 on, mac larp **updates** itself: a dot on the settings means there is a
 | **Notifications** | New ones pop up as glass, and Windows' own never show. Do Not Disturb goes on by itself in full-screen apps. |
 | **Volume and brightness** | The keys bring up a small glass popup instead of Windows' own. |
 | **Alt + Tab** | Live previews of your windows, or large app icons. |
+| **All windows at once** | Win + Tab lays every open window out side by side, live, on each monitor its own. |
+| **Clipboard history** | What you copied lately, in a glass panel at your pointer, with a pin for what you need again. It is mac larp's own and stays in memory; only pinned items are saved, encrypted. |
+| **Emoji** | All emoji of Windows in a panel of their own, with a search and your skin color. |
 | **Full-screen apps and games** | The Windows key brings out the menu bar and the dock over them, and puts them away again. |
 | **Other monitors** | Each can have its own dock and menu bar. |
 
@@ -45,7 +48,17 @@ Open the settings with **mac larp settings** in the first menu of the menu bar, 
 | Windows key, Ctrl + Esc | Brings out the menu bar and the dock where they are hidden. Again, and they go back. |
 | Alt + Space, Win + S, Win + Q | Shows or hides the search. Settings > Search has other shortcuts. |
 | Alt + Tab | Switches windows. Hold Alt and use Tab, the arrow keys or the mouse; Delete closes a window, Esc cancels. |
+| Win + Tab | Shows all open windows at once. Click one, or use the arrow keys and Enter. |
+| Win + 1 to 0 | Opens the first to tenth app in the dock. Again goes to its next window, and with Shift it opens a new one. |
 | Win + an arrow key | Puts the window in a half or a corner. Win + Up maximizes it, Win + Down minimizes it into the dock. |
+| Win + Z | Shows all places for the window in front: the whole screen, halves and quarters. |
+| Win + V | Shows what you copied lately. Enter pastes it, Tab pins it, Delete forgets it. |
+| Win + . or ; | Shows the emoji. Type to search. |
+| Win + T | The arrow keys go through the dock. Enter opens, Up shows the menu. |
+| Win + B | The arrow keys go through the tray icons. Enter clicks one, Down opens its menu. |
+| Win + X | Opens the menu of the logo, with Windows' own tools in it. |
+| Win + , | Nothing. Settings can give it back to Windows, which hides all windows while you hold it. |
+| Ctrl + Shift + Enter in the search | Runs a command as administrator. |
 | Win + N | Opens the Notification Center. |
 | Win + A | Opens the Control Center. |
 | Ctrl + Win + V | Opens the sound in it, to choose what it comes out of. |
@@ -69,7 +82,8 @@ Open the settings with **mac larp settings** in the first menu of the menu bar, 
 - **Notifications with buttons** or a reply box show only their text.
 - **Tray icons, notification popups and search** are on the main monitor.
 - **Font**: the menu bar uses SF Pro if it is installed in Windows, and Inter or Segoe UI if not.
-- **Search** keeps the names of your files in memory, about 55 MB per million files. They never leave your PC. Choosing the web result opens a Google search in your browser; Settings > Search turns it off.
+- **Search** keeps the names of your files in memory, about 55 MB per million files. They never leave your PC. It also runs commands as Windows' own Run does; they aren't saved. Choosing the web result opens a Google search in your browser; Settings > Search turns it off.
+- **Clipboard history**: the last 25 things you copied, in memory only. Pinned items are saved encrypted by Windows for your account, so no other account or PC can read them; a program that already runs as you could. What password managers mark as secret is left out. Settings > Clipboard turns off the saving or all of it.
 
 Settings are stored in `%USERPROFILE%\.maclarp`. If something goes wrong, the settings can copy the log for you to send.
 

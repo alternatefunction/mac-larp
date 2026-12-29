@@ -187,6 +187,7 @@ impl Switcher {
             keys::Switch::Cancel => self.close(),
             keys::Switch::Close => return Some(Act::Close(vec![self.wins[self.pick].hwnd])),
             keys::Switch::Go => return self.go(),
+            keys::Switch::Type(_) => {}
         }
         self.float.dirty = true;
         None
@@ -424,7 +425,7 @@ impl Switcher {
     }
 }
 
-fn one_line(p: &egui::Painter, text: &str, wide: f32, ink: Color32) -> Arc<egui::Galley> {
+pub fn one_line(p: &egui::Painter, text: &str, wide: f32, ink: Color32) -> Arc<egui::Galley> {
     let mut job = egui::text::LayoutJob::simple_singleline(text.into(), gpu::font(13.0), ink);
     job.wrap = egui::text::TextWrapping::truncate_at_width(wide);
     p.layout_job(job)

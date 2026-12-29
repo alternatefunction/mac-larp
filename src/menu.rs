@@ -18,6 +18,8 @@ pub enum Act {
     /// What Windows' own menu does with a file or app: `runas`, `properties` or `openas`.
     Verb(String, &'static str),
     Copy(String),
+    /// A command, and whether as administrator.
+    Run(crate::run::Line, bool),
     Reveal(String),
     Launch(String),
     Activate(isize),
@@ -134,6 +136,10 @@ pub struct Popup {
     /// Text size; rows grow with it.
     zoom: f32,
     hover: Option<usize>,
+    /// The keyboard chose last, and the pointer has not moved from here since.
+    keyed: Option<(i32, i32)>,
+    /// The menu beside it was closed with the keyboard.
+    shut: bool,
     /// The entry whose menu is open beside this one.
     mark: Option<usize>,
     /// Closed, but still fading out for so many seconds.
@@ -174,6 +180,8 @@ impl Popup {
             scale: 1.0,
             zoom: 1.0,
             hover: None,
+            keyed: None,
+            shut: false,
             mark: None,
             fading: None,
             since: Instant::now(),
@@ -269,7 +277,7 @@ impl Popup {
         self.entries = entries;
         self.owner = Some(owner);
         self.opened = Instant::now();
-        (self.hover, self.mark) = (None, None);
+        (self.hover, self.mark, self.keyed, self.shut) = (None, None, None, false);
         self.shift = win::shift_down();
         self.buttons = win::mouse_down();
         self.dirty = true;
@@ -366,6 +374,9 @@ impl Popup {
 
     /// What is to be open beside this menu from now on, and from which entry; Some(None) is nothing.
     pub fn beside(&self) -> Option<Option<(usize, Anchor, Vec<Entry>)>> {
+        if self.shut {
+            return None;
+        }
         let i = self.hover.filter(|i| self.mark != Some(*i))?;
         // The way to a menu that is open may lead across other entries.
         let wait = if self.mark.is_some() { 220 } else { 110 };
@@ -404,6 +415,47 @@ impl Popup {
             self.rect.1 + (y * self.scale) as i32,
         ))
     }
+    /// So many entries on, over lines and what can't be chosen.
+    pub fn step(&mut self, by: isize) {
+        let can = |e: &Entry| matches!(e, Entry::Item { act: Some(_), .. } | Entry::More { .. });
+        let all: Vec<usize> = (0..self.entries.len()).filter(|i| can(&self.entries[*i])).collect();
+        if all.is_empty() {
+            return;
+        }
+        let n = all.len() as isize;
+        let to = match self.hover.and_then(|h| all.iter().position(|i| *i == h)) {
+            Some(at) => (at as isize + by).rem_euclid(n),
+            None if by < 0 => n - 1,
+            None => 0,
+        };
+        (self.hover, self.keyed) = (Some(all[to as usize]), Some(win::cursor()));
+        (self.since, self.waited, self.shut, self.dirty) = (Instant::now(), false, false, true);
+    }
+    /// Does what is chosen, or opens the menu beside it.
+    pub fn go(&mut self) -> Option<Act> {
+        let i = self.hover?;
+        match self.entries[i].clone().with(win::shift_down()) {
+            Entry::Item { act, .. } => {
+                self.close();
+                act
+            }
+            Entry::More { .. } => {
+                (self.waited, self.shut) = (true, false);
+                None
+            }
+            Entry::Line => None,
+        }
+    }
+    /// Whether another menu opens beside what is chosen.
+    pub fn leads_on(&self) -> bool {
+        self.hover
+            .is_some_and(|i| matches!(self.entries[i], Entry::More { .. }))
+    }
+    /// Closes the menu beside it, but goes on with this one.
+    pub fn back(&mut self) {
+        (self.hover, self.keyed) = (self.mark.or(self.hover), Some(win::cursor()));
+        (self.mark, self.shut, self.dirty) = (None, true, true);
+    }
     pub fn mark(&self) -> Option<usize> {
         self.mark
     }
@@ -435,11 +487,17 @@ impl Popup {
             return false;
         }
         self.buttons = down;
-        let hover = if other { None } else { self.row(c) };
+        self.keyed.take_if(|at| *at != c);
+        let hover = match self.keyed {
+            Some(_) => self.hover,
+            None if other => None,
+            None => self.row(c),
+        };
         if hover != self.hover {
             (self.since, self.waited) = (Instant::now(), false);
         }
         self.dirty |= hover != self.hover;
+        self.shut &= hover == self.hover;
         self.hover = hover;
         let shift = win::shift_down();
         self.dirty |= shift != self.shift;

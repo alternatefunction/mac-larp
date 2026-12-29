@@ -5,10 +5,12 @@ use crate::win;
 use crate::worker::Event;
 use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+use windows::Win32::System::Threading::{
+    GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -26,6 +28,66 @@ pub enum Switch {
     Cancel,
     /// Closes the chosen window.
     Close,
+    /// A letter for the search of the panel that is open; also a space and Backspace.
+    Type(char),
+}
+
+/// Shortcuts with the Windows key that are ours only where the settings say so.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Does {
+    /// Win + Tab, every open window at once.
+    Windows,
+    /// Win + 1 to 0, the first to tenth app in the dock; with Shift another window of it.
+    App(u8, bool),
+    /// Win + Z, places for the window in front.
+    Places,
+    /// Win + V, what was copied lately.
+    Clips,
+    /// Win + . or ;, emoji.
+    Emoji,
+    /// Win + T, the keyboard goes to the dock.
+    Dock,
+    /// Win + B, the keyboard goes to the tray icons.
+    Tray,
+    /// Win + X, the menu of the logo.
+    Logo,
+    /// Win + comma, Windows' look at the desktop: nothing happens.
+    Peek,
+}
+impl Does {
+    /// The bit that says whether it is ours.
+    pub const fn bit(self) -> u32 {
+        match self {
+            Self::Windows => 1,
+            Self::App(..) => 2,
+            Self::Places => 4,
+            Self::Clips => 8,
+            Self::Emoji => 16,
+            Self::Dock => 32,
+            Self::Tray => 64,
+            Self::Logo => 128,
+            Self::Peek => 256,
+        }
+    }
+    /// What the Windows key and this one do.
+    fn of(k: u16, shift: bool) -> Option<Self> {
+        if (VK_1.0..=VK_9.0).contains(&k) {
+            return Some(Self::App((k - VK_1.0) as u8, shift));
+        }
+        Some(match VIRTUAL_KEY(k) {
+            VK_0 => Self::App(9, shift),
+            _ if shift => return None,
+            VK_TAB => Self::Windows,
+            VK_Z => Self::Places,
+            VK_V => Self::Clips,
+            VK_OEM_PERIOD | VK_OEM_1 => Self::Emoji,
+            VK_T => Self::Dock,
+            VK_B => Self::Tray,
+            VK_X => Self::Logo,
+            VK_OEM_COMMA => Self::Peek,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(PartialEq, Debug)]
@@ -42,6 +104,7 @@ enum Out {
     Control,
     /// Ctrl + Win + V, Win + P or Win + K, a page of them.
     Page(Page),
+    Does(Does),
     /// Win + S or Win + Q, Windows' search: nothing happens.
     Search,
     Switch(Switch),
@@ -63,8 +126,14 @@ struct With {
     control: bool,
     volume: bool,
     search: bool,
+    /// The bits of what `Does` holds.
+    ours: u32,
     /// Windows are offered for a free place.
     choose: bool,
+    /// Letters go to the panel that is open.
+    typing: bool,
+    /// What was copied is shown: Delete forgets one, Tab pins it.
+    copied: bool,
 }
 
 #[derive(Default)]
@@ -176,14 +245,16 @@ impl Keys {
             VK_S | VK_Q if w.search => Some(Out::Search),
             _ => None,
         };
-        if let Some(out) = instead.filter(|_| w.win && !(w.alt || w.shift)) {
+        let more = || Does::of(k, w.shift).filter(|d| !w.ctrl && w.ours & d.bit() != 0);
+        let instead = instead.filter(|_| !w.shift).or_else(|| more().map(Out::Does));
+        if let Some(out) = instead.filter(|_| w.win && !w.alt) {
             if self.eaten.contains(&k) {
                 return Out::Swallow;
             }
             self.eaten.push(k);
             return out;
         }
-        if w.choose && !(self.switching || w.alt || w.ctrl || w.shift || w.win) {
+        if w.choose && !(self.switching || w.alt || w.ctrl || w.shift && !w.typing || w.win) {
             let what = match VIRTUAL_KEY(k) {
                 VK_RIGHT => Some(Switch::Step(1)),
                 VK_LEFT => Some(Switch::Step(-1)),
@@ -191,6 +262,13 @@ impl Keys {
                 VK_UP => Some(Switch::Row(-1)),
                 VK_RETURN => Some(Switch::Go),
                 VK_ESCAPE => Some(Switch::Cancel),
+                VK_DELETE if w.copied => Some(Switch::Close),
+                VK_TAB if w.copied => Some(Switch::Type('\t')),
+                VK_BACK if w.typing => Some(Switch::Type('\u{8}')),
+                VK_SPACE if w.typing => Some(Switch::Type(' ')),
+                // The names are English, and these keys are the same letters on every keyboard.
+                _ if w.typing && (VK_A.0..=VK_Z.0).contains(&k) => Some(Switch::Type((k as u8 + 32) as char)),
+                _ if w.typing && (VK_0.0..=VK_9.0).contains(&k) => Some(Switch::Type(k as u8 as char)),
                 _ => None,
             };
             if let Some(s) = what {
@@ -290,10 +368,24 @@ fn page_held() -> Option<Page> {
         .map(|k| k.1)
 }
 static VOLUME: AtomicBool = AtomicBool::new(false);
+static OURS_TOO: AtomicU32 = AtomicU32::new(0);
+/// Which of the other shortcuts are ours.
+pub fn ours(proxy: &EventLoopProxy<Event>, which: &[(Does, bool)]) {
+    let bits = which.iter().filter(|w| w.1).map(|w| w.0.bit()).sum();
+    OURS_TOO.store(bits, Relaxed);
+    if bits != 0 {
+        begin(proxy);
+    }
+}
 static CHOOSE: AtomicBool = AtomicBool::new(false);
-/// The arrows, Enter and Esc go to the windows that are offered for a free place.
-pub fn choosing(on: bool) {
+static TYPING: AtomicBool = AtomicBool::new(false);
+static COPIED: AtomicBool = AtomicBool::new(false);
+/// The arrows, Enter and Esc go to what is open: windows, places, emoji or what was copied. Letters go there as well
+/// while `typing`, and Delete and Tab while `copied`.
+pub fn choosing(on: bool, typing: bool, copied: bool) {
     CHOOSE.store(on, Relaxed);
+    TYPING.store(typing, Relaxed);
+    COPIED.store(copied, Relaxed);
 }
 /// Until when the next shortcut is only written down, in ms since `begin`; 0 is not at all. It always ends by itself, or
 /// nobody could type any more.
@@ -374,7 +466,41 @@ fn tell(e: Event) {
 }
 
 thread_local! { static KEYS: RefCell<Keys> = RefCell::default(); }
+thread_local! { static HOOK: Cell<Option<HHOOK>> = const { Cell::new(None) }; }
+/// Puts us first in line for the keys, again and again: whoever came last hears of them first. Some games listen too and
+/// then tell Windows to go on whatever we say, and both our menu and Windows' would open. Windows also leaves out for good
+/// whoever was slow to answer a few times, without a word.
+fn be_first() -> bool {
+    let new = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_key), None, 0) };
+    let Ok(new) = new else { return HOOK.get().is_some() };
+    // Only now, so that no key goes past.
+    if let Some(old) = HOOK.replace(Some(new)) {
+        unsafe {
+            let _ = UnhookWindowsHookEx(old);
+        }
+    }
+    true
+}
+/// Asks this thread to press a key once it has answered about the one it was asked for. Pressed in between it goes through
+/// everybody who listens, Windows waits for all of them, and then no longer cares about the answer.
+const PRESS: u32 = WM_APP + 1;
+fn press_soon(k: u16) {
+    unsafe {
+        if PostThreadMessageW(GetCurrentThreadId(), PRESS, WPARAM(k as usize), LPARAM(0)).is_err() {
+            win::press(&[(k, true), (k, false)]);
+        }
+    }
+}
 unsafe extern "system" fn on_key(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let since = Instant::now();
+    let r = unsafe { answer(code, w, l) };
+    let took = since.elapsed();
+    if took > Duration::from_millis(50) {
+        crate::config::detail(|| format!("slow: the answer about a key took {} ms", took.as_millis()));
+    }
+    r
+}
+unsafe fn answer(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         if code == HC_ACTION as i32 {
             let k = (*(l.0 as *const KBDLLHOOKSTRUCT)).vkCode as u16;
@@ -404,6 +530,12 @@ unsafe extern "system" fn on_key(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 });
                 return LRESULT(1);
             }
+            if is_win(k) {
+                WIN_AT.store(since_begin(), Relaxed);
+            }
+            if CLOSES.load(Relaxed) && (is_win(k) || [VK_ESCAPE.0, VK_TAB.0].contains(&k)) {
+                return CallNextHookEx(None, code, w, l);
+            }
             let theirs = down && k == VK_K.0 && THEIRS.swap(false, Relaxed);
             if theirs {
                 win::let_quick();
@@ -421,7 +553,10 @@ unsafe extern "system" fn on_key(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 control: CONTROL.load(Relaxed) && !theirs,
                 volume: VOLUME.load(Relaxed),
                 search: win::replaces_search(),
+                ours: OURS_TOO.load(Relaxed),
                 choose: CHOOSE.load(Relaxed),
+                typing: TYPING.load(Relaxed),
+                copied: COPIED.load(Relaxed),
             };
             // Never borrowed while keys are sent: those come through here as well.
             let (out, first) = KEYS.with_borrow_mut(|s| {
@@ -431,7 +566,9 @@ unsafe extern "system" fn on_key(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
             match out {
                 Out::Pass => {
                     // Whoever goes on typing doesn't want to choose.
-                    if with.choose && down && k != NOTHING && !is_win(k) && !with.win {
+                    let types =
+                        (with.typing || with.copied) && (k == VK_PACKET.0 || crate::own::held_with(k).is_some());
+                    if with.choose && down && k != NOTHING && !is_win(k) && !with.win && !types {
                         tell(Event::Switch(Switch::Cancel));
                     }
                 }
@@ -457,11 +594,17 @@ unsafe extern "system" fn on_key(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     tell(Event::Start);
                     return LRESULT(1);
                 }
-                Out::Notes | Out::Control | Out::Page(_) | Out::Search => {
+                Out::Notes | Out::Control | Out::Page(_) | Out::Search | Out::Does(_) => {
                     // Windows never sees the letter, so it must not take the Windows key for a tap.
-                    win::press(&[(BETWEEN, true), (BETWEEN, false)]);
+                    press_soon(BETWEEN);
                     match out {
                         Out::Notes => tell(Event::Center),
+                        Out::Does(d) => {
+                            if d == Does::Windows {
+                                VIEW_AT.store(since_begin(), Relaxed);
+                            }
+                            tell(Event::Does(d));
+                        }
                         Out::Control => tell(Event::Control(None)),
                         Out::Page(p) => tell(Event::Control(Some(p))),
                         _ => {}
@@ -476,7 +619,7 @@ unsafe extern "system" fn on_key(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 Out::Switch(s) => {
                     // Without a key in between, letting go of Alt would open the menu of the app in front.
                     if first {
-                        win::press(&[(NOTHING, true), (NOTHING, false)]);
+                        press_soon(NOTHING);
                     }
                     tell(Event::Switch(s));
                     let ends = matches!(s, Switch::Go | Switch::Cancel);
@@ -502,11 +645,78 @@ unsafe extern "system" fn on_key(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
 fn held(k: VIRTUAL_KEY) -> bool {
     unsafe { GetAsyncKeyState(k.0 as i32) < 0 }
 }
+/// When the Windows key was last seen, and when Win + Tab last opened ours, in milliseconds since the start.
+static WIN_AT: AtomicU64 = AtomicU64::new(0);
+static VIEW_AT: AtomicU64 = AtomicU64::new(0);
+/// Windows' own Win + Tab is being closed: the keys for that are not for us.
+static CLOSES: AtomicBool = AtomicBool::new(false);
+/// Whether `then` was less than this many milliseconds ago; 0 is never.
+fn lately(then: u64, now: u64, ms: u64) -> bool {
+    then > 0 && now.saturating_sub(then) < ms
+}
+/// Held or just let go. Where keys go past us only Windows can tell, and it remembers a press until it is asked.
+fn win_was_down() -> bool {
+    let down = |k: VIRTUAL_KEY| unsafe { GetAsyncKeyState(k.0 as i32) != 0 };
+    let (l, r) = (down(VK_LWIN), down(VK_RWIN));
+    l || r || lately(WIN_AT.load(Relaxed), since_begin(), 700)
+}
+/// Where an app has the whole screen Tab may go past us, and Windows opens its own overview. Nobody gets to see that: it
+/// is closed, and ours takes its place.
+fn instead_of_theirs(h: isize) {
+    if CLOSES.swap(true, Relaxed) {
+        return;
+    }
+    win::unsee(h, true);
+    // Letting go of the Windows key is no tap any more.
+    KEYS.with_borrow_mut(|k| k.alone = None);
+    let _ = std::thread::Builder::new().name("overview".into()).spawn(move || {
+        let there = || win::class(HWND(win::foreground() as *mut _)) == win::SWITCHER;
+        let wait = |ms: u64, on: bool| {
+            let t = Instant::now();
+            while there() != on && t.elapsed() < Duration::from_millis(ms) {
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            there() == on
+        };
+        // Before it is in front the key would go to the app.
+        let came = wait(300, true);
+        let mut how = "by itself";
+        if came {
+            how = "with Esc";
+            win::press(&[(VK_ESCAPE.0, true), (VK_ESCAPE.0, false)]);
+            if !wait(200, false) {
+                how = "with Win + Tab";
+                let tab = [(VK_TAB.0, true), (VK_TAB.0, false)];
+                if held(VK_LWIN) || held(VK_RWIN) {
+                    win::press(&tab);
+                } else {
+                    win::press(&[(VK_LWIN.0, true), tab[0], tab[1], (VK_LWIN.0, false)]);
+                }
+                wait(300, false);
+            }
+        }
+        let gone = !there() && (came || !win::is_shown(h));
+        CLOSES.store(false, Relaxed);
+        if !gone {
+            // Better seen than in the way where nobody can see it.
+            win::unsee(h, false);
+            return crate::config::log("Windows' own Win + Tab came up and does not close");
+        }
+        crate::config::detail(|| format!("Windows' own Win + Tab came up and was closed {how}"));
+        // The key may have reached us all the same, and a second time would close ours again.
+        if !lately(VIEW_AT.swap(since_begin(), Relaxed), since_begin(), 900) {
+            tell(Event::Does(Does::Windows));
+        }
+    });
+}
 /// Windows' Start menu still opens where we can't see the keys, such as over a program with administrator rights.
 /// It is closed at once, and ours takes its place.
 unsafe extern "system" fn on_front(_: HWINEVENTHOOK, event: u32, h: HWND, object: i32, _: i32, _: u32, _: u32) {
     if object != 0 {
         return;
+    }
+    if event == EVENT_SYSTEM_FOREGROUND {
+        be_first();
     }
     let class = win::class(h);
     if event == EVENT_OBJECT_SHOW && win::is_uac(&class) {
@@ -514,16 +724,22 @@ unsafe extern "system" fn on_front(_: HWINEVENTHOOK, event: u32, h: HWND, object
     }
     crate::level::shown(h, &class);
     // Where a program has the whole screen the first Tab may go past us, and Windows opens its own switcher.
-    if class == win::SWITCHER && SWITCH.load(Relaxed) {
-        if held(VK_MENU) && !held(VK_CONTROL) {
+    if class == win::SWITCHER {
+        if SWITCH.load(Relaxed) && held(VK_MENU) && !held(VK_CONTROL) {
             win::unsee(h.0 as isize, true);
             if KEYS.with_borrow_mut(Keys::theirs_came) {
                 crate::config::detail(|| "Windows' own Alt + Tab came up and was hidden".into());
                 tell(Event::Switch(Switch::Step(if held(VK_SHIFT) { -1 } else { 1 })));
             }
+        } else if CLOSES.load(Relaxed) {
+            // It is on its way out.
         } else if win::is_shown(h.0 as isize) {
-            // Win + Tab stays what it is.
-            win::unsee(h.0 as isize, false);
+            let ours = OURS_TOO.load(Relaxed) & Does::Windows.bit() != 0;
+            if ours && !held(VK_MENU) && win_was_down() {
+                instead_of_theirs(h.0 as isize);
+            } else {
+                win::unsee(h.0 as isize, false);
+            }
         }
         return;
     }
@@ -603,15 +819,28 @@ fn listen() {
             RegisterHotKey(None, 1, MOD_WIN | MOD_NOREPEAT, STAND_IN as u32).is_ok(),
             Relaxed,
         );
-        if SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_key), None, 0).is_err() {
+        if !be_first() {
             return crate::config::log("the Windows key and Alt + Tab stay Windows' own");
         }
         let how = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
         for e in [EVENT_SYSTEM_FOREGROUND, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED] {
             let _ = SetWinEventHook(e, e, None, Some(on_front), 0, 0, how);
         }
-        let mut m = MSG::default();
+        let (mut m, again, mut n) = (MSG::default(), SetTimer(None, 0, 1000, None), 0u32);
         while GetMessageW(&mut m, None, 0, 0).0 > 0 {
+            if m.message == PRESS {
+                let k = m.wParam.0 as u16;
+                win::press(&[(k, true), (k, false)]);
+                continue;
+            }
+            if m.message == WM_TIMER && m.wParam.0 == again {
+                n = n.wrapping_add(1);
+                // A game begins to listen whenever it likes, not only when it comes to the front.
+                if n % 10 == 0 || win::fullscreen(win::foreground()) {
+                    be_first();
+                }
+                continue;
+            }
             let late = LATE.get();
             if m.message == WM_HOTKEY || (m.message == WM_TIMER && late != 0 && m.wParam.0 == late) {
                 if late != 0 {
@@ -640,7 +869,10 @@ mod tests {
         control: true,
         volume: true,
         search: true,
+        ours: u32::MAX,
         choose: false,
+        typing: false,
+        copied: false,
     };
     #[test]
     fn a_shortcut_is_written_down_as_it_is_pressed() {
@@ -677,6 +909,11 @@ mod tests {
             k.look(VK_TAB.0, true, With { alt: true, ..on }),
             Out::Switch(Switch::Step(1))
         );
+    }
+    #[test]
+    fn only_what_was_just_now_counts() {
+        assert!(lately(1000, 1500, 700) && !lately(1000, 1800, 700));
+        assert!(!lately(0, 100, 700), "it never was");
     }
     const ALT: With = With { alt: true, ..ON };
     #[test]
@@ -730,6 +967,93 @@ mod tests {
         // Win + Shift + S takes a picture of the screen, and typing is typing.
         for w in [ON, With { shift: true, ..held }, With { search: false, ..held }] {
             assert_eq!(k.look(VK_S.0, true, w), Out::Pass);
+        }
+    }
+
+    #[test]
+    fn letters_go_to_the_panel_only_while_it_is_open() {
+        let w = With {
+            choose: true,
+            typing: true,
+            ..ON
+        };
+        for (key, c) in [(VK_A, 'a'), (VK_Z, 'z'), (VK_7, '7'), (VK_SPACE, ' ')] {
+            let mut k = Keys::default();
+            assert_eq!(k.look(key.0, true, w), Out::Switch(Switch::Type(c)));
+            assert_eq!(k.look(key.0, false, w), Out::Swallow);
+            for w in [
+                ON,
+                With { typing: false, ..w },
+                With { ctrl: true, ..w },
+                With {
+                    win: true,
+                    ours: 0,
+                    ..w
+                },
+            ] {
+                if key != VK_A || !w.win {
+                    assert_eq!(k.look(key.0, true, w), Out::Pass, "{c:?}");
+                }
+            }
+        }
+        let copied = With {
+            typing: false,
+            copied: true,
+            ..w
+        };
+        assert_eq!(
+            Keys::default().look(VK_DELETE.0, true, copied),
+            Out::Switch(Switch::Close)
+        );
+        assert_eq!(Keys::default().look(VK_DELETE.0, true, w), Out::Pass);
+        assert_eq!(Keys::default().look(VK_A.0, true, copied), Out::Pass);
+        // What the panel itself writes goes through.
+        assert_eq!(Keys::default().look(VK_PACKET.0, true, w), Out::Pass);
+    }
+
+    #[test]
+    fn our_shortcuts_go_back_to_windows_when_they_are_off() {
+        let held = With { win: true, ..ON };
+        let shift = With { shift: true, ..held };
+        for (key, w, does) in [
+            (VK_TAB, held, Does::Windows),
+            (VK_1, held, Does::App(0, false)),
+            (VK_9, shift, Does::App(8, true)),
+            (VK_0, held, Does::App(9, false)),
+            (VK_Z, held, Does::Places),
+            (VK_V, held, Does::Clips),
+            (VK_OEM_PERIOD, held, Does::Emoji),
+            (VK_T, held, Does::Dock),
+            (VK_B, held, Does::Tray),
+            (VK_X, held, Does::Logo),
+            (VK_OEM_COMMA, held, Does::Peek),
+        ] {
+            let mut k = Keys::default();
+            // Held down it counts once.
+            assert_eq!(k.look(key.0, true, w), Out::Does(does));
+            assert_eq!(k.look(key.0, true, w), Out::Swallow);
+            assert_eq!(k.look(key.0, false, w), Out::Swallow);
+            let off = With { ours: !does.bit(), ..w };
+            for w in [
+                ON,
+                off,
+                With {
+                    ctrl: true,
+                    control: false,
+                    ..w
+                },
+                With {
+                    alt: true,
+                    win: true,
+                    switch: false,
+                    ..ON
+                },
+            ] {
+                assert_eq!(k.look(key.0, true, w), Out::Pass, "{does:?}");
+            }
+        }
+        for key in [VK_TAB, VK_Z] {
+            assert_eq!(Keys::default().look(key.0, true, shift), Out::Pass);
         }
     }
 
@@ -791,7 +1115,11 @@ mod tests {
         for w in [
             ON,
             With { ctrl: true, ..ON },
-            With { win: true, ..ON },
+            With {
+                win: true,
+                ours: 0,
+                ..ON
+            },
             With { control: false, ..held },
         ] {
             assert_eq!(k.look(v, true, w), Out::Pass);

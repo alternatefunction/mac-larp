@@ -396,3 +396,76 @@ mod tests {
         assert!(b.bottom() <= MARGIN + 3.0 * (ROOM + GAP) + BUTTON.y + DROP && button(&v[..1]).is_none());
     }
 }
+
+#[cfg(all(test, not(feature = "offscreen")))]
+mod on_the_screen {
+    use super::*;
+    use crate::picker::tests::{picture, shared};
+    use crate::worker::Event;
+    use std::time::{Duration, Instant};
+    use winit::application::ApplicationHandler;
+    use winit::event::WindowEvent;
+    use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+    use winit::platform::windows::EventLoopBuilderExtWindows;
+    use winit::window::WindowId;
+
+    struct Show {
+        sh: Shared,
+        all: Option<(Gpu, Popups)>,
+        since: Instant,
+        last: Instant,
+    }
+    impl ApplicationHandler<Event> for Show {
+        fn resumed(&mut self, el: &ActiveEventLoop) {
+            let gpu = Gpu::new();
+            let (w, h) = crate::chrome(el, "mac larp Notifications", false);
+            let mut p = Popups::new(&gpu, w, h, std::sync::mpsc::channel().0);
+            let mut v = crate::notes::sample();
+            v.truncate(3);
+            p.add(&gpu, &self.sh, v);
+            win::stay_on_top(h);
+            self.all = Some((gpu, p));
+            el.set_control_flow(ControlFlow::Poll);
+        }
+        fn user_event(&mut self, _: &ActiveEventLoop, e: Event) {
+            if let (Event::Icon(id, _, i), Some((_, p))) = (e, &mut self.all) {
+                p.icon(&id, i.as_ref());
+            }
+        }
+        fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+        fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+            let dt = self.last.elapsed().as_secs_f32();
+            self.last = Instant::now();
+            let (gpu, p) = self.all.as_mut().unwrap();
+            // As if the first one were pointed at.
+            let first = stack(p.items.iter().map(|i| i.high))[0];
+            let r = p.float.on_screen(first);
+            p.tick(gpu, &self.sh, dt, ((r.0 + r.2) / 2, (r.1 + r.3) / 2), false);
+            std::thread::sleep(Duration::from_millis(8));
+            if self.since.elapsed().as_secs() >= 4 {
+                picture();
+                el.exit();
+            }
+        }
+    }
+    /// Shows made-up notifications for a picture.
+    #[test]
+    #[ignore]
+    fn some_on_the_screen() {
+        assert!(
+            std::env::var_os("MACLARP_CONFIG").is_some(),
+            "not with the real settings"
+        );
+        let mut b = EventLoop::<Event>::with_user_event();
+        let el = b.with_any_thread(true).build().unwrap();
+        let mut cfg = crate::config::Config::load();
+        (cfg.notes.popups, cfg.notes.text) = (true, true);
+        let mut show = Show {
+            sh: shared(cfg, el.create_proxy()),
+            all: None,
+            since: Instant::now(),
+            last: Instant::now(),
+        };
+        el.run_app(&mut show).unwrap();
+    }
+}

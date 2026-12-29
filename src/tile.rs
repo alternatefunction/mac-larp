@@ -346,14 +346,19 @@ impl Preview {
     }
     fn draw(&mut self, gpu: &Gpu) {
         let (pane, fade, opacity) = (self.float.pane(), self.float.fade(), self.opacity);
-        let (grey, line) = tone(self.brightness);
+        let brightness = self.brightness;
         self.float.paint(gpu, |p| {
-            let light = |c, a: f32| egui::Color32::from_gray(c).gamma_multiply(a * fade);
-            p.rect_filled(pane, ROUND, light(grey, opacity));
-            let edge = egui::Stroke::new(1.5, light(225, line));
-            p.rect_stroke(pane, ROUND, edge, egui::StrokeKind::Inside);
+            let (grey, line) = tone(brightness);
+            paint_pane(p, pane, (grey, opacity), line, fade);
         });
     }
+}
+/// The pane itself: how light and how strong it is, and how strong the line around it.
+pub fn paint_pane(p: &egui::Painter, r: egui::Rect, (grey, opacity): (u8, f32), line: f32, fade: f32) {
+    let light = |c, a: f32| egui::Color32::from_gray(c).gamma_multiply(a * fade);
+    p.rect_filled(r, ROUND, light(grey, opacity));
+    let edge = egui::Stroke::new(1.5, light(225, line));
+    p.rect_stroke(r, ROUND, edge, egui::StrokeKind::Inside);
 }
 
 #[cfg(test)]

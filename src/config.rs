@@ -212,6 +212,10 @@ pub struct DockCfg {
     pub peek_delay: f32,
     pub show_running: bool,
     pub show_trash: bool,
+    /// Win + 1 to 0 opens the apps in it.
+    pub numbers: bool,
+    /// Win + T brings the keyboard to it.
+    pub keys: bool,
 }
 impl Default for DockCfg {
     fn default() -> Self {
@@ -247,6 +251,8 @@ impl Default for DockCfg {
             peek_delay: 0.4,
             show_running: true,
             show_trash: true,
+            numbers: true,
+            keys: true,
         }
     }
 }
@@ -425,6 +431,10 @@ pub struct BarCfg {
     pub tray_hidden: Vec<String>,
     /// The order they were dragged into, from the right. New ones go to the left.
     pub tray_order: Vec<String>,
+    /// Win + B brings the keyboard to the tray icons.
+    pub keys: bool,
+    /// Win + X opens the menu of the logo.
+    pub logo_key: bool,
 }
 impl Default for BarCfg {
     fn default() -> Self {
@@ -462,6 +472,8 @@ impl Default for BarCfg {
             // Which icons someone has is up to their own programs.
             tray_hidden: vec![],
             tray_order: vec![],
+            keys: true,
+            logo_key: true,
         }
     }
 }
@@ -616,6 +628,8 @@ pub struct SearchCfg {
     pub fullscreen: bool,
     /// A button below the empty search that lists every app.
     pub apps: bool,
+    /// Runs commands as Windows' Run does.
+    pub run: bool,
 }
 impl Default for SearchCfg {
     fn default() -> Self {
@@ -626,6 +640,7 @@ impl Default for SearchCfg {
             web: true,
             fullscreen: false,
             apps: false,
+            run: true,
         }
     }
 }
@@ -653,6 +668,75 @@ pub enum SwitchLook {
 }
 impl SwitchLook {
     pub const ALL: [(Self, &str); 2] = [(Self::Previews, "Windows"), (Self::Icons, "App icons")];
+}
+/// The panel for emoji, on Win + . and Win + ;
+#[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
+#[serde(default)]
+pub struct EmojiCfg {
+    pub enabled: bool,
+    /// The color of skin: 0 is none, 1 to 5 go from light to dark.
+    pub tone: u8,
+}
+impl Default for EmojiCfg {
+    fn default() -> Self {
+        Self { enabled: true, tone: 0 }
+    }
+}
+/// What was copied lately, on Win + V. What that is never gets in here.
+#[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
+#[serde(default)]
+pub struct ClipsCfg {
+    pub enabled: bool,
+    /// What is pinned is saved, encrypted, and still there after a restart.
+    pub keep: bool,
+}
+impl Default for ClipsCfg {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            keep: true,
+        }
+    }
+}
+/// Where to push the pointer.
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize, Debug)]
+pub enum Corner {
+    Off,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+impl Corner {
+    pub const ALL: [(Self, &str); 5] = [
+        (Self::Off, "Off"),
+        (Self::TopLeft, "Top left"),
+        (Self::TopRight, "Top right"),
+        (Self::BottomLeft, "Bottom left"),
+        (Self::BottomRight, "Bottom right"),
+    ];
+}
+/// Every open window at once.
+#[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
+#[serde(default)]
+pub struct MissionCfg {
+    /// Win + Tab opens it instead of Windows' task view.
+    pub enabled: bool,
+    /// Icons and titles above the windows.
+    pub names: bool,
+    /// The chosen window is the only one that stays; all others are minimized.
+    pub alone: bool,
+    pub corner: Corner,
+}
+impl Default for MissionCfg {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            names: true,
+            alone: false,
+            corner: Corner::Off,
+        }
+    }
 }
 #[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
 #[serde(default)]
@@ -841,6 +925,11 @@ pub struct Config {
     pub search: SearchCfg,
     pub start: StartCfg,
     pub switch: SwitchCfg,
+    pub mission: MissionCfg,
+    /// Win + comma does nothing, instead of showing the desktop for as long as it is held.
+    pub no_peek: bool,
+    pub clips: ClipsCfg,
+    pub emoji: EmojiCfg,
     pub notes: NotesCfg,
     pub level: LevelCfg,
     pub monitors: MonitorsCfg,
@@ -885,6 +974,8 @@ pub struct TilingCfg {
     pub brightness: f32,
     /// With the Windows key and an arrow.
     pub keys: bool,
+    /// Win + Z shows the places to choose from.
+    pub places: bool,
 }
 impl Default for TilingCfg {
     fn default() -> Self {
@@ -894,6 +985,7 @@ impl Default for TilingCfg {
             opacity: 0.2,
             brightness: 0.66,
             keys: true,
+            places: true,
         }
     }
 }
@@ -912,6 +1004,10 @@ impl Default for Config {
             search: Default::default(),
             start: Default::default(),
             switch: Default::default(),
+            mission: Default::default(),
+            no_peek: true,
+            clips: Default::default(),
+            emoji: Default::default(),
             notes: Default::default(),
             level: Default::default(),
             monitors: Default::default(),

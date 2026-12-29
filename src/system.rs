@@ -1224,8 +1224,8 @@ fn due(looks: u8) -> bool {
 fn next_look(looks: u8) -> u8 {
     if looks >= 6 { 4 } else { looks + 1 }
 }
-/// The file of a cover.
-fn picture(from: &Option<windows::Storage::Streams::IRandomAccessStreamReference>) -> Option<Vec<u8>> {
+/// The file of a cover or another picture.
+pub fn picture(from: &Option<windows::Storage::Streams::IRandomAccessStreamReference>) -> Option<Vec<u8>> {
     let stream = from.as_ref()?.OpenReadAsync().ok()?.join().ok()?;
     let n = stream.Size().ok()? as u32;
     if n == 0 || n > 20_000_000 {

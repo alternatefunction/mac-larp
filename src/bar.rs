@@ -275,12 +275,14 @@ pub struct Bar {
     /// Where that is on its way to, and whether it comes from the moving wallpaper itself.
     glare_to: f32,
     glanced: bool,
+    /// What it was the last time the moving wallpaper was seen: while it isn't, its still picture may be far off.
+    last_seen: Option<f32>,
     pub fade: Fade,
-    /// The wallpaper behind the bar while it is darkened, where that was taken, whether it moves, and whether it is new.
-    top: (Arc<Vec<u8>>, (i32, i32, i32, i32), bool, bool),
+    /// How bright the window or the app is that lies behind the bar has been seen.
+    known: bool,
     /// Whether it may go on below the bar, and when that was looked up.
     long: (bool, Option<Instant>),
-    /// A window or a game lies behind the bar, and the darker top is a picture of that.
+    /// A window or a game lies behind the bar, and the darker top is over that.
     over: bool,
     /// That is something that has the whole monitor: then it goes on below the bar as it does on the wallpaper.
     game: bool,
@@ -375,7 +377,7 @@ impl Bar {
         scene.appearance.adapt_to_content = false;
         let ctx = gpu::mac_context();
         Self {
-            top: Default::default(),
+            known: false,
             long: Default::default(),
             over: false,
             game: false,
@@ -405,6 +407,7 @@ impl Bar {
             glare: 0.0,
             glare_to: 0.0,
             glanced: false,
+            last_seen: None,
             fade,
             front: None,
             before: 0,
@@ -493,7 +496,7 @@ impl Bar {
             }
         }
         if !on {
-            self.fade.hide(gpu);
+            self.fade.hide();
         }
         self.dirty = true;
     }
@@ -539,9 +542,6 @@ impl Bar {
             self.backdrop(gpu, sh);
         }
         sh.worker.again(self.place);
-        if !self.top.2 {
-            self.top = Default::default();
-        }
         sh.worker.again(self.above());
     }
     /// How bright the wallpaper is behind it.
@@ -592,40 +592,29 @@ impl Bar {
         );
         // The still picture of a moving wallpaper comes late, or not at all.
         if !self.glanced && !self.over {
-            self.measure(&px);
+            match self.last_seen {
+                Some(g) => self.glare_to = g,
+                None => self.measure(&px),
+            }
         }
         self.surface
             .set_backdrop(gpu, &worker::readable(&px, self.scene.appearance.dark));
         self.dirty = true;
     }
 
-    /// A picture of the wallpaper behind the bar; None if it stands still.
+    /// A picture of the window or the app behind the bar, only to know how bright that is.
     pub fn top(&mut self, px: worker::Picture, rect: (i32, i32, i32, i32)) {
         if rect != self.strip() {
             return;
         }
-        match px {
-            Some(px) => {
-                // What the text stands on is what counts.
-                let own = (self.rect.2 * self.rect.3 * 4) as usize;
-                self.measure(&px[..own.min(px.len())]);
-                self.glanced = true;
-                self.waits.came();
-                if self.hidden >= 1.0 {
-                    self.glare = self.glare_to;
-                }
-                // What nobody can tell from the one that is shown isn't drawn.
-                let same = self.top.1 == rect
-                    && self.top.0.len() == px.len()
-                    && self.top.0.iter().zip(px.iter()).all(|(a, b)| a.abs_diff(*b) <= 3);
-                if same {
-                    self.top.2 = true;
-                } else {
-                    self.top = (px, rect, true, true);
-                }
-            }
-            // The one that stands still is taken with the next step.
-            None => self.top = Default::default(),
+        let Some(px) = px else { return };
+        // What the text stands on is what counts.
+        let own = (self.rect.2 * self.rect.3 * 4) as usize;
+        self.measure(&px[..own.min(px.len())]);
+        (self.glanced, self.known) = (true, true);
+        self.waits.came();
+        if self.hidden >= 1.0 {
+            self.glare = self.glare_to;
         }
     }
     /// Where the darker top is.
@@ -653,8 +642,12 @@ impl Bar {
     pub fn live(&mut self, gpu: &Gpu, sh: &Shared, px: Option<&[u8]>, rect: (i32, i32, i32, i32)) {
         if rect == self.rect && Self::glances(sh) {
             self.glanced = px.is_some();
+            self.last_seen = None;
             match px {
-                Some(px) => self.measure(px),
+                Some(px) => {
+                    self.measure(px);
+                    self.last_seen = (!self.over).then_some(self.glare_to);
+                }
                 None => self.backdrop(gpu, sh),
             }
             return;
@@ -847,6 +840,31 @@ impl Bar {
         }
     }
 
+    /// The tray icons one sees, from the left, and the button for the others.
+    fn in_tray(&self) -> Vec<&Cell> {
+        let is = |c: &&Cell| c.out > 0.7 && matches!(c.what, What::Tray(_) | What::Dots);
+        let mut all: Vec<&Cell> = self.cells.iter().filter(is).collect();
+        all.sort_by(|a, b| a.rect.left().total_cmp(&b.rect.left()));
+        all
+    }
+    pub fn tray_count(&self) -> usize {
+        self.in_tray().len()
+    }
+    /// Where the one with this number is, and whether that is the button. The last one for any number beyond.
+    pub fn nth(&self, n: usize) -> Option<((i32, i32), bool)> {
+        let all = self.in_tray();
+        let c = all.get(n.min(all.len().checked_sub(1)?))?;
+        let m = c.rect.center() * self.scale;
+        let at = (self.rect.0 + m.x as i32, self.rect.1 + m.y as i32);
+        Some((at, c.what == What::Dots))
+    }
+    /// Where the menu of the logo opens.
+    pub fn logo_place(&self) -> Option<(i32, i32)> {
+        let c = self.cells.iter().find(|c| c.what == What::Menu(0))?;
+        let below = self.rect.1 + self.rect.3 + (4.0 * self.scale) as i32;
+        Some((self.rect.0 + (c.rect.left() * self.scale) as i32, below))
+    }
+
     /// The tray icon under a point.
     pub fn tray(&self, c: (i32, i32)) -> Option<usize> {
         match self.cells[self.hit(c)?].what {
@@ -917,6 +935,10 @@ impl Bar {
                 open("Microsoft Store", "ms-windows-store:"),
                 Entry::Line,
                 open("Task Manager", "taskmgr.exe"),
+                Entry::More {
+                    label: "Windows Tools".into(),
+                    rows: crate::own::tools(),
+                },
                 Entry::Line,
                 item("Sleep", Act::Sleep),
                 item("Restart", Act::Restart),
@@ -1334,12 +1356,15 @@ impl Bar {
         let behind = sh
             .snap
             .whole_behind((x, y, x + w, y + h))
-            .filter(|_| lit && !sh.snap.fullscreen && !hide);
+            .filter(|_| lit && !sh.snap.fullscreen && !hide && !sh.overview);
         let dark_over = dark_over || behind.is_some();
         let game = dark_over && (sh.snap.fullscreen || behind.is_some());
         if (dark_over, game) != (self.over, self.game) {
-            (self.over, self.game, self.top) = (dark_over, game, Default::default());
-            self.fade.hide(gpu);
+            (self.over, self.game, self.known) = (dark_over, game, false);
+            if let Some(g) = self.last_seen.filter(|_| !dark_over) {
+                self.glare_to = g;
+            }
+            self.fade.hide();
         }
         let to = hide as u8 as f32;
         let sliding = self.hidden != to;
@@ -1350,7 +1375,7 @@ impl Bar {
         let out = gone && !hide && whole && needs;
         if out && self.waits.begins() {
             // From the last time it was out, and long over.
-            self.top = Default::default();
+            self.known = false;
         }
         let waits = self.waits.hold(out);
         self.hidden = if waits {
@@ -1363,8 +1388,8 @@ impl Bar {
         let want = if self.hidden >= 1.0 && !waits {
             worker::Live::Off
         } else if Self::glances(sh) && (!covered || dark_over) {
-            // The pictures of the darker top tell that too.
-            if self.top.2 || dark_over {
+            // The pictures of what else is behind it tell that too.
+            if dark_over {
                 worker::Live::Off
             } else {
                 worker::Live::Glance(self.rect)
@@ -1372,7 +1397,7 @@ impl Bar {
         } else {
             sh.behind(&skin, self.rect)
         };
-        self.glanced &= self.top.2 || matches!(want, worker::Live::Glance(_));
+        self.glanced &= dark_over || matches!(want, worker::Live::Glance(_));
         let old = self.glare;
         self.glare = if sh.cfg.reduce_motion || (self.glare_to - old).abs() < 0.01 {
             self.glare_to
@@ -1440,7 +1465,7 @@ impl Bar {
             (self.loud, self.dirty) = (None, true);
         }
         // On the way out over an app that has the screen for itself again, the darker top is the first to go: put back
-        // over it, or kept until the very last bit, it would be an old picture of that app.
+        // over it, or kept until the very last bit, it would only flicker there.
         let leaves = hide && sh.snap.fullscreen;
         self.spent = leaves && (self.spent || self.fade.above_app());
         let ends = self.spent || leaves && self.hidden > 0.9;
@@ -1465,36 +1490,24 @@ impl Bar {
                 worker::Live::Windows(strip, vec![app])
             } else if dark_over && (self.hidden < 1.0 || waits) {
                 sh.seen(strip)
-            } else if shade > 0.0 && !dark_over {
-                worker::Live::Wallpaper(strip)
             } else {
                 worker::Live::Off
             },
         );
         // Coming out over a window: the screen still shows exactly what will be behind it. Not over an app that has the
-        // whole screen, where a copy may be old: there the darker top comes with the app's own picture.
+        // whole screen, where a copy may be old: there the app's own picture tells how bright it is.
         if dark_over
             && behind.is_none()
             && gone
             && !sh.snap.fullscreen
             && self.hidden < 1.0
-            && let Some(px) = win::grab(strip.0, strip.1, strip.2, strip.3)
+            && let Some(px) = win::grab(x, y, w, h)
         {
-            self.measure(&px[..((w * h * 4) as usize).min(px.len())]);
-            self.glare = self.glare_to;
-            self.top = (Arc::new(px), strip, true, true);
-        }
-        if shade > 0.0
-            && !dark_over
-            && self.top.1 != strip
-            && let Some(img) = &sh.wallpaper
-        {
-            let (x, y) = (strip.0 - sh.snap.screen.0, strip.1 - sh.snap.screen.1);
-            let px = worker::crop(img, x, y, strip.2.max(1) as u32, strip.3.max(1) as u32);
-            self.top = (Arc::new(px), strip, false, true);
+            self.measure(&px);
+            (self.glare, self.known) = (self.glare_to, true);
         }
         // It comes and goes softly, not from one picture to the next.
-        let there = shade > 0.0 && self.top.1 == strip && !self.top.0.is_empty();
+        let there = shade > 0.0 && (self.known || !dark_over);
         let veil = self.veil;
         self.veil = if !there {
             0.0
@@ -1507,23 +1520,25 @@ impl Bar {
         let soft = self.veil * self.veil * (3.0 - 2.0 * self.veil);
         // On a dark top the text needs no shadow. That goes as the top comes, or the text would seem to jump.
         let under = 1.0 - (shade * soft / 0.1).min(1.0);
-        let faded = self.fade.show(
-            gpu,
+        let behind_it = if let Some(app) = behind {
+            vec![app]
+        } else if dark_over {
+            sh.snap
+                .over_all((strip.0, strip.1, strip.0 + strip.2, strip.1 + strip.3))
+        } else {
+            vec![]
+        };
+        self.fade.show(
             strip,
             self.scale,
             sh.cfg.bar.height,
             shade * soft,
             slid,
-            (self.top.1 == strip).then_some(self.top.0.as_slice()),
-            self.top.3,
             behind
                 .map(|b| fade::Over::Above(b.0))
                 .or(dark_over.then_some(fade::Over::Below(self.hwnd))),
+            &behind_it,
         );
-        self.top.3 &= !faded;
-        if shade <= 0.0 && !dark_over {
-            self.top = Default::default();
-        }
         let now = (Self::clock(sh), self.hit(c), open);
         let to = self.more as u8 as f32;
         let spreading = self.spread != to;
@@ -1536,7 +1551,7 @@ impl Bar {
         }
         let moving = gpu::flow(&mut self.scene, dt) || sliding || spreading || dimming || veiling;
         if !(self.dirty || moving || now != self.last) {
-            return !faded;
+            return false;
         }
         // By whole pixels: text and symbols are put on those one by one, and would settle one after the other.
         let up = vec2(0.0, -(slid * self.scale).round() / self.scale);
@@ -1761,16 +1776,16 @@ impl Bar {
         self.dirty = !self
             .surface
             .paint(gpu, &self.ctx, out, &self.scene, self.scale, &plate, &[]);
-        moving || self.dirty || !faded
+        moving || self.dirty
     }
     pub fn close(&mut self) {
         win::unreserve(self.hwnd, &mut self.reserved);
     }
     /// Explorer started anew and knows nothing of our space.
-    pub fn forgotten(&mut self, gpu: &Gpu) {
+    pub fn forgotten(&mut self) {
         self.reserved = false;
         // The new desktop may lie over it.
-        self.fade.hide(gpu);
+        self.fade.hide();
     }
 }
 

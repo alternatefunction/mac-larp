@@ -28,11 +28,13 @@ enum Page {
     Control,
     Notes,
     Search,
+    Clips,
+    Emoji,
     Start,
     Tiling,
     Monitors,
 }
-const PAGES: [(Page, &str, &str); 13] = [
+const PAGES: [(Page, &str, &str); 15] = [
     (Page::General, "General", "\u{E713}"),
     (Page::Start, "Replace Windows", "\u{ECA5}"),
     (Page::Looks, "Appearance", "\u{E771}"),
@@ -44,6 +46,8 @@ const PAGES: [(Page, &str, &str); 13] = [
     (Page::Control, "Control Center", "\u{E9E9}"),
     (Page::Notes, "Notifications and popups", "\u{EA8F}"),
     (Page::Search, "Search", "\u{E721}"),
+    (Page::Clips, "Clipboard", "\u{E77F}"),
+    (Page::Emoji, "Emoji", "\u{E76E}"),
     (Page::Tiling, "App windows", "\u{E89F}"),
     (Page::Monitors, "Other monitors", "\u{E7F4}"),
 ];
@@ -71,6 +75,8 @@ const ALL: &[(&str, &str, Page)] = &[
     ("Minimize into the dock icon", "\u{E73F}", Page::Dock),
     ("Minimize animation", "\u{E768}", Page::Dock),
     ("Show windows on hover", "\u{E7C4}", Page::Dock),
+    ("Windows key and a number", "\u{E765}", Page::Dock),
+    ("Windows key and T", "\u{E765}", Page::Dock),
     ("Show dots under open apps", "\u{E712}", Page::Dock),
     ("Show names on hover", "\u{E8EC}", Page::Dock),
     ("Show open apps that aren't pinned", "\u{E718}", Page::Dock),
@@ -93,6 +99,8 @@ const ALL: &[(&str, &str, Page)] = &[
     ("Tray icons", "\u{E71D}", Page::Bar),
     ("Tray icon style", "\u{E771}", Page::Bar),
     ("Tray icon color", "\u{E790}", Page::Bar),
+    ("Windows key and B", "\u{E765}", Page::Bar),
+    ("Windows key and X", "\u{E765}", Page::Bar),
     ("Network", "\u{E701}", Page::Bar),
     ("Microphone", "\u{E720}", Page::Bar),
     ("Volume", "\u{E767}", Page::Bar),
@@ -132,10 +140,21 @@ const ALL: &[(&str, &str, Page)] = &[
     ("All Apps button", "\u{E71D}", Page::Search),
     ("Files and folders", "\u{E8B7}", Page::Search),
     ("Search the web", "\u{E774}", Page::Search),
+    ("Run commands", "\u{E756}", Page::Search),
+    ("Replace Windows' clipboard history", "\u{E77F}", Page::Clips),
+    ("Keep pinned items", "\u{E718}", Page::Clips),
+    ("Clear the clipboard history", "\u{E74D}", Page::Clips),
+    ("Replace Windows' emoji panel", "\u{E76E}", Page::Emoji),
+    ("Skin color", "\u{E771}", Page::Emoji),
     ("Windows key shows the bar and dock", crate::glyph::WINDOWS, Page::Start),
     ("Replace the volume and brightness popup", "\u{E995}", Page::Start),
     ("Replace Alt + Tab", "\u{E7C4}", Page::Start),
+    ("Replace Win + Tab", "\u{E7C4}", Page::Start),
+    ("Turn off Win + comma", "\u{E7B3}", Page::Start),
     ("Show windows as", "\u{E8A9}", Page::Tiling),
+    ("Show window names", "\u{E8EC}", Page::Tiling),
+    ("Minimize all other windows", "\u{E921}", Page::Tiling),
+    ("Open from a corner", "\u{E7C2}", Page::Tiling),
     ("Use mac larp on other monitors", "\u{E7F4}", Page::Monitors),
     ("Menu bar on other monitors", "\u{E90E}", Page::Monitors),
     ("Hide the menu bar", "\u{ED1A}", Page::Monitors),
@@ -172,6 +191,7 @@ const ALL: &[(&str, &str, Page)] = &[
     ("Shadow behind windows", "\u{E7C4}", Page::Tiling),
     ("Tile windows side by side", "\u{E89F}", Page::Start),
     ("Windows key and arrows", "\u{E765}", Page::Tiling),
+    ("Windows key and Z", "\u{E765}", Page::Tiling),
     ("Drag to an edge", "\u{E7C2}", Page::Tiling),
     ("Preview where it lands", "\u{E890}", Page::Tiling),
     ("Suggest a second window", "\u{E8A9}", Page::Tiling),
@@ -755,6 +775,8 @@ impl Settings {
                     Page::Control => self.control(ui, sh, look),
                     Page::Notes => notes(ui, sh, look),
                     Page::Search => search(ui, sh, look),
+                    Page::Clips => clipboard(ui, sh, look),
+                    Page::Emoji => emoji(ui, sh, look),
                     Page::Start => start(ui, sh, look),
                     Page::Tiling => tiling(ui, sh, look),
                     Page::Apps => self.apps(ui, sh, look),
@@ -1686,6 +1708,20 @@ fn dock(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
             "Point at an open app to see its windows",
             &mut d.peek,
         );
+        toggle(
+            ui,
+            look,
+            "Windows key and a number",
+            "1 to 0 open the first ten apps. Press it again for the app's next window, or with Shift for a new one.",
+            &mut d.numbers,
+        );
+        toggle(
+            ui,
+            look,
+            "Windows key and T",
+            "The arrow keys go through the dock. Enter opens, Up shows the menu, and Esc ends it.",
+            &mut d.keys,
+        );
     });
     card(ui, look, "Hiding", |ui| {
         hide(ui, look, "Hide the dock", "bottom", &mut d.hide)
@@ -1867,6 +1903,26 @@ fn tiling(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
             });
         });
     }
+    if c.mission.enabled {
+        let c = &mut c.mission;
+        card(ui, look, "Win + Tab, all windows at once", |ui| {
+            toggle(ui, look, "Show window names", "", &mut c.names);
+            toggle(
+                ui,
+                look,
+                "Minimize all other windows",
+                "The window you choose is the only one that stays",
+                &mut c.alone,
+            );
+            row(
+                ui,
+                look,
+                "Open from a corner",
+                "Push the pointer into that corner of the main screen",
+                |ui| combo(ui, look, &mut c.corner, &crate::config::Corner::ALL),
+            );
+        });
+    }
     card(ui, look, "Maximized windows", |ui| {
         toggle(
             ui,
@@ -1914,6 +1970,13 @@ fn tiling(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
         toggle(
             ui,
             look,
+            "Windows key and Z",
+            "Shows all places for the window in front. Click one, or use the arrow keys and Enter.",
+            &mut c.tiling.places,
+        );
+        toggle(
+            ui,
+            look,
             "Drag to an edge",
             "The sides for half of the screen, a corner for a quarter, and the top to maximize",
             &mut c.tiling.drag,
@@ -1952,6 +2015,9 @@ fn start(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
                     &mut c.hide_taskbar,
                     &mut c.start.enabled,
                     &mut c.switch.enabled,
+                    &mut c.mission.enabled,
+                    &mut c.clips.enabled,
+                    &mut c.emoji.enabled,
                     &mut c.level.enabled,
                     &mut c.notes.hide,
                     &mut c.notes.center,
@@ -1994,6 +2060,20 @@ fn start(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
             "Replace Alt + Tab",
             "Hold Alt and press Tab, in full-screen games too. Delete closes a window, Esc cancels.",
             &mut c.switch.enabled,
+        );
+        toggle(
+            ui,
+            look,
+            "Replace Win + Tab",
+            "Shows all your open windows at once. Click one, or use the arrow keys and Enter.",
+            &mut c.mission.enabled,
+        );
+        toggle(
+            ui,
+            look,
+            "Turn off Win + comma",
+            "Windows hides all windows while you hold it, the menu bar and the dock too",
+            &mut c.no_peek,
         );
         toggle(
             ui,
@@ -2104,12 +2184,76 @@ fn search(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
             "Offers a Google search. Nothing is sent until you choose it.",
             &mut c.web,
         );
+        toggle(
+            ui,
+            look,
+            "Run commands",
+            "The same ones as Windows' Run, such as cmd or ipconfig /all. They aren't saved.",
+            &mut c.run,
+        );
     });
     caption(
         ui,
         look,
-        "Up and Down choose a result, Enter opens it, and Ctrl+Enter shows a file in its folder.",
+        "Up and Down choose a result, Enter opens it, and Ctrl+Enter shows a file in its folder. Ctrl+Shift+Enter runs a command as administrator.",
     );
+}
+
+fn clipboard(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
+    card(ui, look, "", |ui| {
+        toggle(
+            ui,
+            look,
+            "Replace Windows' clipboard history",
+            "Win + V shows what you copied lately. It stays in memory only and is gone when mac larp ends. Passwords from password managers are left out. Off, Win + V is Windows' own again.",
+            &mut sh.cfg.clips.enabled,
+        );
+        toggle(
+            ui,
+            look,
+            "Keep pinned items",
+            "Encrypted, for your Windows account only. Off, they are gone when mac larp ends.",
+            &mut sh.cfg.clips.keep,
+        );
+        row(
+            ui,
+            look,
+            "Clear the clipboard history",
+            "All but what is pinned, here and in Windows' own history",
+            |ui| {
+                if button(ui, "Clear") {
+                    crate::clips::clear();
+                }
+            },
+        );
+    });
+}
+
+fn emoji(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
+    let c = &mut sh.cfg.emoji;
+    card(ui, look, "", |ui| {
+        toggle(
+            ui,
+            look,
+            "Replace Windows' emoji panel",
+            "Win + . opens it. Type to search, and choose as many as you like.",
+            &mut c.enabled,
+        );
+        if !c.enabled {
+            return;
+        }
+        row(ui, look, "Skin color", "", |ui| {
+            const TONES: [(u8, &str); 6] = [
+                (0, "Yellow"),
+                (1, "Light"),
+                (2, "Medium light"),
+                (3, "Medium"),
+                (4, "Medium dark"),
+                (5, "Dark"),
+            ];
+            combo(ui, look, &mut c.tone, &TONES);
+        });
+    });
 }
 
 fn bar(ui: &mut Ui, sh: &mut Shared, look: &Theming, window: isize) {
@@ -2219,6 +2363,22 @@ fn bar(ui: &mut Ui, sh: &mut Shared, look: &Theming, window: isize) {
             );
         }
         percent(ui, look, "Logo size", &mut b.logo_size, 0.7..=1.6);
+    });
+    card(ui, look, "Shortcuts", |ui| {
+        toggle(
+            ui,
+            look,
+            "Windows key and B",
+            "The arrow keys go through the tray icons. Enter clicks one, Down opens its menu, and Esc ends it.",
+            &mut b.keys,
+        );
+        toggle(
+            ui,
+            look,
+            "Windows key and X",
+            "Opens the menu of the logo, with Windows' own tools in it",
+            &mut b.logo_key,
+        );
     });
     card(ui, look, "Hiding", |ui| {
         hide(ui, look, "Hide the menu bar", "top", &mut b.hide)

@@ -64,6 +64,8 @@ pub struct Float {
     pub pace: f32,
     /// Its picture of what is behind it has come since it was opened.
     pub fed: bool,
+    /// Of what is behind it only the desktop shows, and no windows.
+    pub bare: bool,
     /// Shows what is behind it unchanged, and only once there is a live picture of that.
     clear: bool,
     /// How round the corners of glass are, points.
@@ -101,6 +103,7 @@ impl Float {
             dirty: true,
             pace: 1.0,
             fed: false,
+            bare: false,
             clear: false,
             round: 18.0,
             quick: false,
@@ -150,6 +153,8 @@ impl Float {
         // Hidden first, so the picture of the screen behind it doesn't include itself.
         win::set_visible(self.hwnd, false);
         self.fading = None;
+        // Fading out the last time, it let clicks through. What is only there to be seen lets them through again.
+        win::let_through(self.hwnd, false);
         let s = self.scale;
         let m = (MARGIN * s).round() as i32;
         let (w, h) = (
@@ -326,7 +331,8 @@ impl Float {
     /// A picture of the screen, until there is a live one.
     pub fn still(&mut self, gpu: &Gpu) {
         let (x, y, w, h) = self.rect;
-        if let Some(px) = win::grab(x, y, w, h) {
+        let desktop = self.bare.then(|| win::grab_desktop(self.rect)).flatten();
+        if let Some(px) = desktop.or_else(|| win::grab(x, y, w, h)) {
             self.backdrop(gpu, &px);
         }
     }

@@ -248,6 +248,26 @@ impl Row {
     }
 }
 
+/// What Windows has for those who look after a PC, in the menu of the logo.
+pub fn tools() -> Vec<Row> {
+    let line = || Row::new(0, "", Kind::Line);
+    let open = |name: &str, what: &str| Row::new(0, name, Kind::Item(Deed::Open(what.into())));
+    vec![
+        open("Installed Apps", "ms-settings:appsfeatures"),
+        open("Power Options", "ms-settings:powersleep"),
+        open("Network Connections", "ncpa.cpl"),
+        line(),
+        open("Device Manager", "devmgmt.msc"),
+        open("Disk Management", "diskmgmt.msc"),
+        open("Computer Management", "compmgmt.msc"),
+        open("Event Viewer", "eventvwr.msc"),
+        open("Services", "services.msc"),
+        open("Registry Editor", "regedit.exe"),
+        line(),
+        open("Terminal", "wt.exe"),
+        Row::new(0, "Run\u{2026}", Kind::Item(Deed::Keys(vec![WIN, VK_R.0]))),
+    ]
+}
 /// Where what belongs to a row ends: the first row after it that doesn't.
 pub fn end(rows: &[Row], i: usize) -> usize {
     let level = rows[i].level;
