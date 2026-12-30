@@ -313,7 +313,7 @@ impl Default for GlassCfg {
             specular: 0.0,
             light_angle: 0.0,
             border: 0.3,
-            darken: 0.5,
+            darken: 0.75,
             tint_rgb: [255; 3],
             ..Self::from_preset(Preset::Clear)
         }
@@ -404,6 +404,8 @@ pub struct BarCfg {
     glass: Option<bool>,
     /// How large the logo is; 1 is normal.
     pub logo_size: f32,
+    /// The name of the app in front, all in small letters.
+    pub lowercase: bool,
     pub clock_24h: bool,
     pub seconds: bool,
     pub date: bool,
@@ -453,6 +455,7 @@ impl Default for BarCfg {
             text: TextColor::Light,
             glass: None,
             logo_size: 1.0,
+            lowercase: true,
             clock_24h: false,
             seconds: false,
             date: true,

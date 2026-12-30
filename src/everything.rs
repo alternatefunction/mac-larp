@@ -94,7 +94,6 @@ impl Rig {
                 links: links::start(el.create_proxy()),
                 wallpaper: None,
                 tray: vec![],
-                badges: vec![],
                 song: None,
                 pinned: false,
                 leaves: None,
@@ -1254,7 +1253,87 @@ fn clipboard(r: &mut Rig) {
     r.key(Close);
     let n = r.look().picker.count();
     r.check(n == 0, format!("Delete leaves {n}"));
-    crate::clips::make_up();
+    // A click anywhere on a text pastes that one, and nothing else.
+    for (n, left) in [(0, 0.05), (1, 0.4), (3, 0.75)] {
+        r.key(Cancel);
+        crate::clips::make_up();
+        r.does(Clips);
+        r.run(300);
+        let id = crate::clips::all()[n].id;
+        let at = r.look().picker.row(n, left).unwrap();
+        r.click(h, at);
+        let (open, got) = (r.look().picker.float.open, crate::clips::PASTED.swap(0, Relaxed));
+        r.check(
+            !open && got == id,
+            format!("a click on text {n}: pasted {got} of {id}, open {open}"),
+        );
+    }
+    // Our own text fields take it too, and stay open: a password, and those in the settings. The search doesn't.
+    let whole = "The first thing that was copied";
+    let paste = |r: &mut Rig| {
+        r.does(Clips);
+        r.run(300);
+        let at = r.look().picker.row(0, 0.3).unwrap();
+        r.click(h, at);
+        // Typing on closes the panel, and is heard of only after that.
+        r.key(Cancel);
+        r.run(300);
+    };
+    r.check(win::leaves_keyboard(h), "a click on the panel takes the keyboard");
+    r.send(Event::Search);
+    r.run(500);
+    let id = crate::clips::all()[0].id;
+    crate::clips::PASTED.store(0, Relaxed);
+    paste(r);
+    let s = &r.look().search;
+    let (open, got) = (s.open, s.typed().to_string());
+    r.check(open && got.is_empty(), format!("the search gets {got:?}, open {open}"));
+    let copied = crate::clips::PASTED.swap(0, Relaxed);
+    r.check(copied == id, format!("on the clipboard is {copied} of {id}"));
+    r.ui().0.search.close();
+    r.run(300);
+    // The password of a network.
+    r.send(Event::Control(None));
+    r.run(400);
+    r.ui().0.control.wants_password();
+    r.run(200);
+    paste(r);
+    let c = &r.look().control;
+    let (open, got) = (c.open, c.password().unwrap_or_default().to_string());
+    r.check(open && got == whole, format!("the password gets {got:?}, open {open}"));
+    r.reset();
+    r.run(300);
+    // Every box on every page of the settings, those for the user's own menus included.
+    let keep = std::mem::replace(&mut r.app.shared.cfg.own, made(3));
+    r.send(Event::OpenSettings);
+    r.run(500);
+    let mut boxes = 0;
+    for n in 0.. {
+        let Some(page) = r.ui().0.settings.as_mut().unwrap().turn_to(n) else {
+            break;
+        };
+        r.run(300);
+        for (at, id) in r.look().settings.as_ref().unwrap().boxes() {
+            r.ui().0.settings.as_mut().unwrap().seek(at);
+            r.run(200);
+            let from = r.look().settings.as_ref().unwrap().cursor(id);
+            paste(r);
+            let to = r.look().settings.as_ref().unwrap().cursor(id);
+            let ok = from.is_some() && to == from.map(|f| f + whole.len());
+            r.check(ok, format!("a box on {page} at {at:?}: from {from:?} to {to:?}"));
+            boxes += 1;
+            // Found pages would hide the others.
+            r.ui().0.settings.as_mut().unwrap().turn_to(n);
+            r.run(200);
+        }
+    }
+    println!("{boxes} boxes in the settings");
+    r.check(boxes > 17, format!("only {boxes} boxes in the settings"));
+    r.app.shared.cfg.own = keep;
+    r.ui().0.settings = None;
+    r.app.shared.settings = 0;
+    r.run(300);
+    r.does(Clips);
     r.run(100);
     r.key(Go);
     r.check(!r.look().picker.float.open, "it stays open after one is pasted");
@@ -2805,50 +2884,6 @@ fn monitors(r: &mut Rig) {
 
 fn looks_dock(r: &mut Rig) {
     use On::*;
-    // A badge comes with a window and goes again, and stays with a pinned app whose window is hidden.
-    r.reset();
-    r.show(Dock);
-    let w = r.app.shared.snap.windows[0].clone();
-    let art = Arc::new(egui::ColorImage::filled([32, 32], egui::Color32::from_rgb(240, 40, 60)));
-    let red = |i: &RgbaImage| {
-        i.pixels()
-            .filter(|p| p.0[0] > 225 && (25..60).contains(&p.0[1]) && (45..80).contains(&p.0[2]))
-            .count()
-    };
-    // As it comes with coloured icons, and in the icons' own colour with those that have only one.
-    let mut sheet = vec![];
-    for (look, own) in [(Look::Default, false), (Look::Mono, true), (Look::MonoTinted, true)] {
-        let d = &mut r.app.shared.cfg.dock;
-        (d.look, d.icon_accent, d.icon_tint) = (look, false, [70, 220, 120]);
-        r.show(Dock);
-        r.run(400);
-        // The wallpaper has some of that color too.
-        let before = r.shot(r.window(Dock));
-        for (art, there) in [(Some(art.clone()), true), (None, false)] {
-            r.send(Event::Badge(w.hwnd, String::new(), art));
-            r.run(200);
-            let now = r.shot(r.window(Dock));
-            let more = red(&now).saturating_sub(red(&before));
-            let other = now
-                .pixels()
-                .zip(before.pixels())
-                .filter(|(a, b)| (0..3).any(|i| a.0[i].abs_diff(b.0[i]) > 40));
-            let other = other.count();
-            r.check(
-                if there {
-                    (more > 100) != own && other > 100
-                } else {
-                    more < 20 && other < 60
-                },
-                format!(
-                    "badge of {} with {look:?}: {more} dots more red, {other} changed, there {there}",
-                    w.name
-                ),
-            );
-            sheet.push(now);
-        }
-    }
-    save(&sheet, &r.out.join("Dock-badge.png"));
     let flat = |c: &mut Config| c.dock.surface = Surface::Tinted;
     // The dock.
     r.vary(
@@ -3310,6 +3345,48 @@ fn looks_bar(r: &mut Rig) {
     }
     r.wallpaper();
     r.run(200);
+    // The gaps between the names are the same, whatever letters they begin and end with.
+    let keep = r.app.shared.cfg.own.clone();
+    for small in [true, false] {
+        r.app.shared.cfg.own = made(3);
+        r.app.shared.cfg.bar.lowercase = small;
+        for (n, row) in r.app.shared.cfg.own.sets[0]
+            .rows
+            .iter_mut()
+            .filter(|r| r.level == 0)
+            .enumerate()
+        {
+            let name = ["essentials", "launchers", "websites", "jeff"][n % 4];
+            row.name = if small { name.into() } else { format!("W{name}") };
+        }
+        r.show(Bar);
+        r.run(400);
+        let i = r.shot(r.window(Bar));
+        let ink = |x: &u32| (0..28.min(i.height())).any(|y| i.get_pixel(*x, y).0[3] > 24);
+        let (mut runs, mut gap): (Vec<(u32, u32)>, u32) = (vec![], 99);
+        for x in 40..i.width() / 2 {
+            if !ink(&x) {
+                gap += 1;
+                continue;
+            }
+            match runs.last_mut().filter(|_| gap < 12) {
+                Some(l) => l.1 = x,
+                None => runs.push((x, x)),
+            }
+            gap = 0;
+        }
+        let gaps: Vec<u32> = runs.windows(2).map(|w| w[1].0 - w[0].1).collect();
+        println!("names at {:?}, letters at {runs:?}", r.look().bar.names_at());
+        let (lo, hi) = (gaps.iter().min(), gaps.iter().max());
+        r.check(
+            gaps.len() >= 3 && hi.zip(lo).is_some_and(|(h, l)| h - l <= 1),
+            format!("gaps between the names, small {small}: {gaps:?}"),
+        );
+        save(&[i], &r.out.join(format!("Bar names small {small}.png")));
+    }
+    (r.app.shared.cfg.own, r.app.shared.cfg.bar.lowercase) = (keep, false);
+    r.run(200);
+    r.vary(Bar, "app name in lowercase", none, set!(bar.lowercase = [false, true]));
     r.vary(Bar, "date", none, set!(bar.date = [false, true]));
     r.vary(Bar, "24 hours", none, set!(bar.clock_24h = [false, true]));
     r.vary(Bar, "seconds", none, set!(bar.seconds = [false, true]));

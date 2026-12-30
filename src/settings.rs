@@ -84,6 +84,7 @@ const ALL: &[(&str, &str, Page)] = &[
     ("Show the menu bar", "\u{E90E}", Page::Bar),
     ("Height", "\u{E74A}", Page::Bar),
     ("Text color", "\u{E8D3}", Page::Bar),
+    ("App name in lowercase", "\u{E8D2}", Page::Bar),
     ("Logo", "\u{E91B}", Page::Bar),
     ("Logo size", "\u{E91B}", Page::Bar),
     ("White logo", "\u{E793}", Page::Bar),
@@ -389,6 +390,13 @@ impl Settings {
         if self.state.on_window_event(&self.window, e).repaint {
             self.next = std::time::Instant::now();
         }
+    }
+
+    /// What takes text that is pasted.
+    pub fn takes(&mut self) -> &mut egui_winit::State {
+        self.ctx.request_repaint();
+        self.next = std::time::Instant::now();
+        &mut self.state
     }
 
     /// Follows the text size setting: the window grows from its middle and stays on its screen.
@@ -2270,6 +2278,7 @@ fn bar(ui: &mut Ui, sh: &mut Shared, look: &Theming, window: isize) {
             "Of the icons too. For Light, the top of a bright wallpaper gets darker.",
             |ui| combo(ui, look, &mut b.text, &crate::config::TextColor::ALL),
         );
+        toggle(ui, look, "App name in lowercase", "", &mut b.lowercase);
         if b.text == crate::config::TextColor::Light {
             percent(ui, look, "Shade behind the bar", &mut b.shade, 0.0..=0.8);
         }
@@ -2873,6 +2882,34 @@ impl Settings {
             d.remove::<(String, f64, bool)>(aim_id());
             a.is_some_and(|a| a.2)
         })
+    }
+    /// The middle of every box to type in that is in view, and its ID.
+    pub fn boxes(&self) -> Vec<(egui::Pos2, egui::Id)> {
+        let all: Vec<_> = self.ctx.viewport(|v| {
+            let layers = v.prev_pass.widgets.layers();
+            let all = layers.flat_map(|(_, w)| w.iter());
+            all.map(|w| (w.interact_rect, w.id)).collect()
+        });
+        let typed = |id| egui::widgets::text_edit::TextEditState::load(&self.ctx, id).is_some();
+        let seen = all.into_iter().filter(|w| w.0.is_positive() && typed(w.1));
+        seen.map(|w| (w.0.center(), w.1)).collect()
+    }
+    /// Where the cursor is in the box that is typed into, if it is this one.
+    pub fn cursor(&self, id: egui::Id) -> Option<usize> {
+        let s = egui::widgets::text_edit::TextEditState::load(&self.ctx, id)?;
+        let on = self.ctx.memory(|m| m.has_focus(id));
+        s.cursor.char_range().filter(|_| on).map(|r| r.primary.index.into())
+    }
+    /// A click into one of them.
+    pub fn seek(&mut self, pos: egui::Pos2) {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let all = [egui::Event::PointerMoved(pos), button(true), button(false)];
+        self.takes().egui_input_mut().events.extend(all);
     }
     pub fn names() -> Vec<&'static str> {
         ALL.iter().map(|a| a.0).collect()

@@ -48,6 +48,8 @@ pub enum Kind {
 pub enum Ask {
     /// This text goes to the program in front.
     Type(String),
+    /// What was copied, by its number, goes there.
+    Paste(u64),
 }
 
 /// One thing to choose, and where it is in the list.
@@ -327,10 +329,7 @@ impl Picker {
     }
     fn choose(&mut self) -> Option<Ask> {
         if self.kind == Kind::Clips {
-            let id = self.clips.get(self.pick)?.id;
-            self.close();
-            clips::paste(id);
-            return None;
+            return Some(Ask::Paste(self.clips.get(self.pick)?.id));
         }
         let what = self.cells.get(self.pick)?.emoji?;
         Some(Ask::Type(what.into()))
@@ -632,6 +631,12 @@ impl Picker {
         let r = self.float.on_screen(list.contains(r.center()).then_some(r)?);
         Some(((r.0 + r.2) / 2, (r.1 + r.3) / 2))
     }
+    /// A point of the row with this number, this far from its left side.
+    pub fn row(&self, i: usize, part: f32) -> Option<(i32, i32)> {
+        let to = self.list().min.to_vec2() - vec2(0.0, self.scroll);
+        let r = self.float.on_screen(self.cells.get(i)?.rect.translate(to));
+        Some((r.0 + ((r.2 - r.0) as f32 * part) as i32, (r.1 + r.3) / 2))
+    }
     /// The middle of a group in the strip, and the one lit up.
     pub fn group(&self, n: usize) -> Option<(i32, i32)> {
         let r = self.strip().into_iter().find(|s| s.1 == n)?.0;
@@ -715,7 +720,6 @@ pub mod tests {
             links: std::sync::mpsc::channel().0,
             wallpaper: None,
             tray: vec![],
-            badges: vec![],
             song: None,
             pinned: false,
             leaves: None,

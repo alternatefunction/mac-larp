@@ -24,6 +24,9 @@ const LOGO: f32 = 15.0;
 pub const OWN: usize = 2;
 const REST: usize = usize::MAX;
 
+/// Half the gap between two names on the left side, from the last letter of one to the first of the next.
+const SIDES: f32 = 10.0;
+
 /// The gap between any two things on the right side.
 const APART: f32 = 15.0;
 
@@ -358,6 +361,24 @@ fn zoom(sh: &Shared) -> f32 {
     sh.cfg.text.size.min(sh.cfg.bar.height / 17.0)
 }
 
+/// Where the letters of a text begin and how wide they are, without the empty space fonts put around them, which
+/// differs from letter to letter. On whole pixels, or the gaps between names would differ by one.
+fn letters(ctx: &egui::Context, text: &str, font: &FontId) -> (f32, f32) {
+    let g = ctx.fonts_mut(|f| f.layout_no_wrap(text.into(), font.clone(), Color32::WHITE));
+    let (b, s) = (g.mesh_bounds, ctx.pixels_per_point());
+    if !b.is_positive() {
+        return (0.0, g.size().x);
+    }
+    (b.left(), (b.width() * s - 0.01).ceil() / s)
+}
+/// Whether these are all small letters. They reach less far up, and look too low where capitals would be in the middle.
+fn all_small<'a>(mut texts: impl Iterator<Item = &'a str>) -> bool {
+    let mut any = false;
+    texts.all(|t| {
+        any |= t.chars().any(char::is_lowercase);
+        t.chars().all(|c| c.is_lowercase() || !c.is_alphanumeric())
+    }) && any
+}
 /// How large the logo is, which never gets larger than the bar is high.
 fn logo_size(sh: &Shared) -> f32 {
     sh.cfg.bar.logo_size.min((sh.cfg.bar.height - 4.0) / LOGO)
@@ -1028,12 +1049,12 @@ impl Bar {
             .into_iter()
             .map(|n| {
                 let n = cut(&n, 220.0 * z, words);
-                let wide = words(&n) + 20.0;
+                let wide = letters(&ctx, &n, &font).1 + 2.0 * SIDES;
                 (n, wide)
             })
             .collect();
         const MORE: &str = "\u{BB}";
-        let more = words(MORE) + 20.0;
+        let more = letters(&ctx, MORE, &font).1 + 2.0 * SIDES;
         let all: f32 = names.iter().map(|n| n.1).sum();
         let last = if x + all <= end { end } else { end - more };
         let mut cells = vec![];
@@ -1057,16 +1078,17 @@ impl Bar {
         }));
     }
 
+    /// The name of the app in front.
+    fn title(&self, lowercase: bool) -> String {
+        let name = self.front.as_ref().map_or("Desktop", |f| &f.name);
+        if lowercase { name.to_lowercase() } else { name.into() }
+    }
     fn lay(&mut self, sh: &Shared, clock: &str, player: bool) {
         let (w, h) = (self.rect.2 as f32 / self.scale, sh.cfg.bar.height);
         let z = zoom(sh);
         let mut left = vec![(String::new(), gpu::font(13.5 * z), What::Menu(0))];
         if self.named {
-            left.push((
-                self.front.as_ref().map_or("Desktop".into(), |f| f.name.clone()),
-                gpu::bold(13.5 * z),
-                What::Menu(1),
-            ));
+            left.push((self.title(sh.cfg.bar.lowercase), gpu::bold(13.5 * z), What::Menu(1)));
         }
         let (b, s) = (&sh.cfg.bar, &sh.snap.status);
         let mut right = vec![(clock.to_string(), gpu::font(13.5 * z), What::Clock)];
@@ -1133,7 +1155,7 @@ impl Bar {
                 // The space beside it stays the same.
                 34.0 + LOGO * (logo_size(sh) - 1.0)
             } else {
-                size(&text, &font) + 20.0
+                letters(&ctx, &text, &font).1 + 2.0 * SIDES
             };
             // The right half belongs to the clock and the icons.
             if x + cw > w * 0.62 {
@@ -1614,6 +1636,8 @@ impl Bar {
                 tint,
             );
         };
+        let names = self.cells.iter().filter(|c| matches!(c.what, What::Menu(_)));
+        let small = all_small(names.map(|c| c.text.as_str()));
         let out = gpu::paint_frame(&self.ctx, self.surface.size(), self.scale, |p| {
             if solid {
                 p.rect_filled(
@@ -1739,8 +1763,18 @@ impl Bar {
                         p.circle_filled(k, 3.0 * z, ink);
                     }
                 } else {
-                    let write = |at, color| {
-                        if glyph::width(&c.text).is_some() {
+                    let write = |at: egui::Pos2, color| {
+                        if matches!(c.what, What::Menu(_)) {
+                            let s = self.scale;
+                            let up = if small {
+                                (0.07 * c.font.size * s).round() / s
+                            } else {
+                                0.0
+                            };
+                            let g = p.layout_no_wrap(c.text.clone(), c.font.clone(), color);
+                            let x = ((rect.left() + SIDES) * s).round() / s - letters(&self.ctx, &c.text, &c.font).0;
+                            p.galley(pos2(x, at.y - g.size().y / 2.0 - up), g, color)
+                        } else if glyph::width(&c.text).is_some() {
                             glyph::icon(p, at, &c.text, c.font.size, color)
                         } else {
                             p.text(at, Align2::CENTER_CENTER, &c.text, c.font.clone(), color);
@@ -1796,6 +1830,18 @@ impl Bar {
     pub fn look(&self) -> (f32, bool, (i32, i32, i32, i32)) {
         (self.hidden, self.visible, self.rect)
     }
+    /// Where the letters of each name on the left side begin and end, in pixels.
+    pub fn names_at(&self) -> Vec<(f32, f32)> {
+        let names = self.cells.iter().filter(|c| matches!(c.what, What::Menu(1..)));
+        let at = |c: &Cell| {
+            let x = c.rect.left() + SIDES;
+            (
+                x * self.scale,
+                (x + letters(&self.ctx, &c.text, &c.font).1) * self.scale,
+            )
+        };
+        names.map(at).collect()
+    }
     /// What is on it, and the middle of each on the screen.
     pub fn titles(&self) -> Vec<String> {
         if self.named {
@@ -1849,6 +1895,24 @@ impl Bar {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_small_letters_are_moved_up() {
+        let is = |t: &[&str]| all_small(t.iter().copied());
+        assert!(is(&["", "google chrome", "essentials", "\u{BB}"]) && is(&["\u{E9}t\u{E9}"]));
+        assert!(!is(&["google chrome", "Essentials"]) && !is(&["7-zip"]) && !is(&["\u{BB}"]) && !is(&[]));
+        // Neither small nor capital.
+        assert!(!is(&["\u{8A2D}\u{5B9A}"]));
+    }
+    #[test]
+    fn a_name_is_as_wide_as_its_letters() {
+        let ctx = gpu::mac_context();
+        ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
+        for t in ["google chrome", "essentials", "Websites", "jf"] {
+            let (font, wide) = (gpu::font(13.5), letters(&ctx, t, &gpu::font(13.5)).1);
+            let all = ctx.fonts_mut(|f| f.layout_no_wrap(t.into(), font, Color32::WHITE).size().x);
+            assert!(wide.fract() == 0.0 && (wide - all).abs() < 4.0, "{t}: {wide} of {all}");
+        }
+    }
     #[test]
     fn long_names_end_after_a_letter() {
         let cut = |name: &str, room: usize| super::cut(name, room as f32, |t| t.chars().count() as f32);

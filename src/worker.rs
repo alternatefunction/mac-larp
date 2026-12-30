@@ -265,8 +265,6 @@ pub enum Event {
     Links(crate::links::Links),
     /// The tray icons there are now.
     Tray(Vec<crate::tray::Icon>),
-    /// A program has put a badge on a window's button in the taskbar, or taken it away: the window, the program, the badge.
-    Badge(isize, String, Option<Arc<egui::ColorImage>>),
     OpenSettings,
     /// The volume or the brightness is another one.
     Level(crate::level::Level),

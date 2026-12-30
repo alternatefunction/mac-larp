@@ -30,7 +30,6 @@ pub struct Shared {
     pub links: std::sync::mpsc::Sender<crate::links::Ask>,
     pub wallpaper: Option<Arc<image::RgbaImage>>,
     pub tray: Vec<crate::tray::Icon>,
-    pub badges: Vec<Badge>,
     pub song: Option<Song>,
     /// The Windows key has brought out the menu bar and the dock, and they stay until it is pressed again.
     pub pinned: bool,
@@ -48,12 +47,6 @@ pub struct Shared {
 pub struct Song {
     pub text: String,
     pub playing: bool,
-}
-/// What a program shows on its button in the taskbar, such as the number of unread messages.
-pub struct Badge {
-    pub window: isize,
-    pub app: String,
-    pub art: Arc<egui::ColorImage>,
 }
 impl Shared {
     /// A full-screen app has the screen for itself.
@@ -214,8 +207,6 @@ pub struct Dock {
     bar: GlassId,
     tip: Option<(GlassId, String)>,
     textures: HashMap<(String, usize), TextureHandle>,
-    /// The pictures of the badges that are up.
-    badges: Vec<(Arc<egui::ColorImage>, bool, egui::TextureHandle)>,
     /// Shapes of the glass under clear icons that have a background.
     shapes: HashMap<(String, usize), Option<wgpu::BindGroup>>,
     items: Vec<Item>,
@@ -340,7 +331,6 @@ impl Dock {
             bar,
             tip: None,
             textures: HashMap::new(),
-            badges: vec![],
             shapes: HashMap::new(),
             items: vec![],
             led: false,
@@ -402,10 +392,6 @@ impl Dock {
         let s = win::screen();
         let d = &self.fit(&sh.cfg.dock, s.right - s.left);
         let on = d.enabled && !sh.cleared();
-        if d.enabled {
-            // The badges come from there.
-            sh.worker.tray();
-        }
         let bottom = if d.enabled && d.hide == Hide::Never {
             self.thick = self.thickness(d);
             win::reserve(self.hwnd, win::Edge::Bottom, self.thick, &mut self.reserved).bottom
@@ -1164,32 +1150,6 @@ impl Dock {
             .find(|w| w.hwnd == sh.snap.foreground)
             .map(|w| w.app.as_str());
         let away = self.away(sh);
-        self.badges
-            .retain(|b| sh.badges.iter().any(|n| Arc::ptr_eq(&n.art, &b.0)));
-        let mut badges = vec![];
-        for (i, item) in self.items.iter().enumerate() {
-            let Some(b) = sh.badges.iter().rev().find(|b| b.app == item.key()) else {
-                continue;
-            };
-            let t = match self.badges.iter().find(|t| Arc::ptr_eq(&t.0, &b.art) && t.1 == clear) {
-                Some(t) => t.2.id(),
-                None => {
-                    let t = self.ctx.load_texture(
-                        "badge",
-                        if clear {
-                            Arc::new(plain_badge(&b.art))
-                        } else {
-                            b.art.clone()
-                        },
-                        egui::TextureOptions::LINEAR,
-                    );
-                    let id = t.id();
-                    self.badges.push((b.art.clone(), clear, t));
-                    id
-                }
-            };
-            badges.push((i, t));
-        }
         let ink = if skin.dark {
             Color32::WHITE
         } else {
@@ -1236,19 +1196,6 @@ impl Dock {
                     None => {
                         p.rect_filled(r.shrink(sw * 0.03), sw * 0.23, ink.gamma_multiply(0.18));
                     }
-                }
-                if let Some((_, t)) = badges.iter().find(|b| b.0 == *i) {
-                    // On the corner, as large as one can read.
-                    let size = (r.width() * 0.4).max(16.0);
-                    p.image(
-                        *t,
-                        egui::Rect::from_center_size(
-                            r.right_top() + vec2(-r.width() * 0.1, r.width() * 0.1),
-                            vec2(size, size),
-                        ),
-                        egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                        if clear { d.colour() } else { Color32::WHITE },
-                    );
                 }
                 if dragging && away {
                     p.text(
@@ -1319,29 +1266,6 @@ impl Dock {
     }
 }
 
-/// A badge for icons in one colour: what is coloured in it is solid, and the white around it or the number in it lets
-/// the icon through. Without any colour it goes by how bright it is.
-fn plain_badge(i: &egui::ColorImage) -> egui::ColorImage {
-    let seen = |p: &&Color32| p.a() > 40;
-    let of = |p: &Color32| {
-        let (hi, lo) = (p.r().max(p.g()).max(p.b()) as f32, p.r().min(p.g()).min(p.b()) as f32);
-        ((hi - lo) / hi.max(1.0), hi / p.a().max(1) as f32)
-    };
-    let (all, coloured) = i
-        .pixels()
-        .iter()
-        .filter(seen)
-        .fold((0, 0), |(n, c), p| (n + 1, c + (of(p).0 > 0.4) as usize));
-    let colour = coloured * 10 > all;
-    let mut out = i.clone();
-    for p in out.pixels_mut() {
-        let (full, bright) = of(p);
-        let k = if colour { (full / 0.5).min(1.0) } else { bright.min(1.0) };
-        *p = Color32::from_white_alpha((p.a() as f32 * (0.15 + 0.85 * k)).round() as u8);
-    }
-    out
-}
-
 /// The part of the dock's window that its glass can show: from side to side of the dock and `more` beyond, in
 /// large steps, so it stays the same while the dock changes a little.
 fn around(all: (i32, i32, i32, i32), (left, right): (i32, i32), more: i32) -> (i32, i32, i32, i32) {
@@ -1389,22 +1313,7 @@ impl Dock {
 
 #[cfg(test)]
 mod tests {
-    use super::{HOP, around, landing, layout, plain_badge, shifts};
-    use egui::Color32;
-    #[test]
-    fn a_badge_becomes_one_colour() {
-        let of = |c: &[Color32]| {
-            let i = egui::ColorImage::new([c.len(), 1], c.to_vec());
-            plain_badge(&i).pixels().to_vec()
-        };
-        // A red dot with a white ring, and nothing around it.
-        let v = of(&[Color32::from_rgb(240, 40, 50), Color32::WHITE, Color32::TRANSPARENT]);
-        assert!(v[0].a() > 240 && (20..90).contains(&v[1].a()) && v[2].a() == 0, "{v:?}");
-        assert!(v.iter().all(|p| p.r() == p.g() && p.g() == p.b()));
-        // Black and white alone.
-        let v = of(&[Color32::WHITE, Color32::BLACK]);
-        assert!(v[0].a() == 255 && v[1].a() < 60, "{v:?}");
-    }
+    use super::{HOP, around, landing, layout, shifts};
     #[test]
     fn only_what_the_glass_can_show_is_looked_at() {
         let all = (1920, 958, 1920, 122);

@@ -983,13 +983,9 @@ fn listen(send: Box<dyn Fn(Vec<Icon>)>, announce: bool) -> windows::core::Result
     }
 }
 
-/// Badges travel in this message: the window, and the picture or nothing.
-const BADGE: u32 = WM_USER + 0x4F;
-type Badges = Box<dyn Fn(isize, String, Option<Arc<ColorImage>>)>;
-thread_local! { static BADGES: RefCell<Option<Badges>> = const { RefCell::new(None) }; }
-
-/// Programs ask the taskbar's window for the one with the buttons, and send that their badges. Ours has one too.
-fn buttons(tray: HWND, send: Badges) -> windows::core::Result<()> {
+/// Programs ask the taskbar's window for the one with the buttons, and send that
+/// what their button is to show. Ours has one too, which hands it on.
+fn buttons(tray: HWND) -> windows::core::Result<()> {
     unsafe {
         RegisterClassW(&WNDCLASSW {
             lpfnWndProc: Some(on_button),
@@ -1010,7 +1006,6 @@ fn buttons(tray: HWND, send: Badges) -> windows::core::Result<()> {
             None,
             None,
         )?;
-        BADGES.set(Some(send));
         SetPropW(tray, w!("TaskbandHWND"), Some(HANDLE(h.0)))
     }
 }
@@ -1026,15 +1021,6 @@ fn passes(m: u32, b: isize) -> bool {
 }
 unsafe extern "system" fn on_button(h: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRESULT {
     unsafe {
-        if m == BADGE {
-            let window = a.0 as isize;
-            let art = draw(b.0 as u32);
-            BADGES.with_borrow(|f| {
-                if let Some(f) = f {
-                    f(window, win::program_of(window), art);
-                }
-            });
-        }
         if passes(m, b.0) {
             let mut r = 0usize;
             if let Some(t) = win::taskbar() {
@@ -1055,7 +1041,6 @@ pub fn start(proxy: EventLoopProxy<Event>) {
     if ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
-    let badges = proxy.clone();
     crate::worker::lasting("tray", move || {
         match listen(
             Box::new(move |v| {
@@ -1064,11 +1049,8 @@ pub fn start(proxy: EventLoopProxy<Event>) {
             true,
         ) {
             Ok(h) => {
-                let send = move |w, exe, art| {
-                    let _ = badges.send_event(Event::Badge(w, exe, art));
-                };
-                if let Err(e) = buttons(h, Box::new(send)) {
-                    crate::config::log(&format!("no badges: {e}"));
+                if let Err(e) = buttons(h) {
+                    crate::config::log(&format!("the taskbar hears nothing about its buttons: {e}"));
                 }
                 let h = h.0 as isize;
                 crate::worker::lasting("tray check", move || compare(h));
@@ -1526,19 +1508,14 @@ mod tests {
         assert_eq!((v.len(), v[0].guid), (1, Some([8; 16])));
     }
     /// For real: a program takes its icon away and puts it back, but only the taskbar hears the second half.
-    /// Asks and sends as other programs do. Nothing of it can be seen.
+    /// Asks as other programs do, and puts something on a button of the taskbar. Nothing of it can be seen.
     #[test]
     #[ignore = "stands in for the taskbar for a moment"]
-    fn questions_are_answered_and_badges_arrive() {
+    fn questions_are_answered() {
         use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
         use windows::Win32::UI::Shell::{ITaskbarList3, SHQueryUserNotificationState, TaskbarList};
-        let (tx, rx) = std::sync::mpsc::channel();
         let h = listen(Box::new(|_| {}), false).unwrap();
-        buttons(
-            h,
-            Box::new(move |w, exe, art| tx.send((w, exe, art.is_some())).unwrap()),
-        )
-        .unwrap();
+        buttons(h).unwrap();
         let ours = h.0 as isize;
         let other = std::thread::spawn(move || unsafe {
             win::com_init();
@@ -1563,13 +1540,7 @@ mod tests {
         }
         let state = other.join().unwrap();
         unsafe { DestroyWindow(h).unwrap() };
-        let got: Vec<_> = rx.try_iter().collect();
-        println!("state {state}, badges {got:?}");
         assert!((1..=7).contains(&state), "no answer: {state}");
-        assert_eq!(
-            got.iter().map(|g| (g.0, g.2)).collect::<Vec<_>>(),
-            [(ours, true), (ours, false)]
-        );
     }
     #[test]
     #[ignore]

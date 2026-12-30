@@ -157,6 +157,17 @@ impl List {
     fn code(&self) -> bool {
         self.kind == Kind::Bluetooth && matches!(self.links.note, Some((_, Note::Code)))
     }
+    #[cfg(feature = "offscreen")]
+    pub fn one_with_password() -> Self {
+        let mut l = Self::new(Kind::Wifi);
+        l.links.nets = vec![crate::links::test_net("New", Lock::Wpa2, false, false)];
+        l.pick(Some(l.links.nets[0].key()));
+        l
+    }
+    #[cfg(feature = "offscreen")]
+    pub fn typed(&self) -> &str {
+        &self.typed
+    }
     /// Whether there is something to type into.
     pub fn typing(&self) -> bool {
         self.wants().is_some() || self.code()

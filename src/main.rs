@@ -319,24 +319,66 @@ impl Main {
         let Some(u) = &mut self.ui else { return };
         // The search closes with Esc or a click; what it finds isn't written into.
         u.popup.close();
-        u.control.close(&self.shared);
+        // A password may be pasted, so what it is typed into stays.
+        if !u.control.takes_text() {
+            u.control.close(&self.shared);
+        }
         u.notes.close();
         u.places.close();
         u.mission.close();
         u.picker.toggle(&u.gpu, &self.shared, kind);
     }
+    /// Hands what was chosen in the panel to whatever is typed into.
     fn asked(&mut self, ask: Option<picker::Ask>) {
         let Some(u) = &mut self.ui else { return };
+        let Some(ask) = ask else { return };
+        if matches!(ask, picker::Ask::Paste(_)) {
+            u.picker.close();
+        }
+        let h = win::foreground();
+        let at = |own: isize| own != 0 && (h == own || win::AWAY != 0);
+        let password = u.control.takes_text() && at(handle(&u.control.window));
+        let search = !password && u.search.open && at(handle(&u.search.window));
+        let settings = u.settings.as_mut().filter(|_| at(self.shared.settings));
+        // Our own text fields get it without the detour over the keyboard.
+        if password || search || settings.is_some() {
+            let text = match ask {
+                picker::Ask::Type(t) => t,
+                picker::Ask::Paste(id) => {
+                    clips::paste(id, None);
+                    // What was copied isn't put into the search, only on the clipboard.
+                    if search {
+                        return;
+                    }
+                    clips::text_of(id).unwrap_or_default()
+                }
+            };
+            if password {
+                u.control.insert(&text);
+            } else if search {
+                u.search.insert(text);
+            } else if let Some(s) = settings {
+                s.takes().egui_input_mut().events.push(egui::Event::Paste(text));
+            }
+            return;
+        }
+        // The bar may have the keyboard, such as after the Windows key: then it is for the app used last.
+        let front = match h {
+            h if win::is_ours(h) => Some(u.bar.latest(&self.shared)).filter(|l| *l != 0).unwrap_or(h),
+            h => h,
+        };
+        // Windows keeps it from a program with more rights than ours, without a word.
+        if win::AWAY == 0 && win::above_us(front) {
+            let app = self.shared.snap.windows.iter().find(|w| w.hwnd == front);
+            let note = app.map(|w| admin::note_keys(&w.app, &w.name));
+            u.picker.close();
+            return u.popups.add(&u.gpu, &self.shared, note.into_iter().collect());
+        }
         match ask {
-            None => {}
-            Some(picker::Ask::Type(t)) => {
-                let front = win::foreground();
-                // Windows keeps it from a program with more rights than ours, without a word.
-                if win::AWAY == 0 && win::above_us(front) {
-                    let app = self.shared.snap.windows.iter().find(|w| w.hwnd == front);
-                    let note = app.map(|w| admin::note_keys(&w.app, &w.name));
-                    u.picker.close();
-                    return u.popups.add(&u.gpu, &self.shared, note.into_iter().collect());
+            picker::Ask::Paste(id) => clips::paste(id, Some(front)),
+            picker::Ask::Type(t) => {
+                if front != 0 {
+                    win::bring_front(front);
                 }
                 win::type_text(&t);
             }
@@ -922,6 +964,7 @@ impl ApplicationHandler<Event> for Main {
         let (w, h) = chrome(el, "mac larp Window Switcher", false);
         let switch = switch::Switcher::new(&gpu, w, h);
         let (w, h) = chrome(el, "mac larp Emoji and Clipboard", false);
+        win::leave_keyboard(h);
         let picker = picker::Picker::new(&gpu, w, h);
         let (w, h) = chrome(el, "mac larp Places", false);
         let places = places::Places::new(&gpu, w, h);
@@ -1032,7 +1075,6 @@ impl ApplicationHandler<Event> for Main {
                     self.walls.retain(|w| sh.snap.displays.iter().any(|d| d.rect == w.0));
                 }
                 self.homes.retain(|h, _| sh.snap.windows.iter().any(|w| w.hwnd == *h));
-                sh.badges.retain(|b| win::exists(b.window));
                 for w in &sh.snap.windows {
                     if let Some(f) = w.frame {
                         self.homes.insert(w.hwnd, sh.snap.home(f));
@@ -1212,19 +1254,6 @@ impl ApplicationHandler<Event> for Main {
                     e.bar.mark();
                 }
             }
-            Event::Badge(window, exe, art) => {
-                sh.badges.retain(|b| b.window != window && win::exists(b.window));
-                if let Some(art) = art {
-                    // A window in the tray isn't in the list.
-                    let app = sh.snap.windows.iter().find(|w| w.hwnd == window).map(|w| w.app.clone());
-                    let app = app.unwrap_or_else(|| win::resolve(None, &exe, &sh.apps).id);
-                    sh.badges.push(dock::Badge { window, app, art });
-                }
-                u.dock.mark();
-                for e in &mut u.extras {
-                    e.dock.mark();
-                }
-            }
             Event::Beside(h, s) => {
                 let free = fill::free_beside(h, s);
                 if free.is_some() {
@@ -1313,6 +1342,13 @@ impl ApplicationHandler<Event> for Main {
             }
             Event::Switch(s) if self.lead.is_some() && !win::alt_held() => self.led(el, s),
             Event::Switch(s) if u.places.float.open && !win::alt_held() => u.places.key(s),
+            // Nothing is left that could be cancelled: typing on closed it a moment ago, and the search stays.
+            Event::Switch(keys::Switch::Cancel)
+                if !(u.switch.on
+                    || u.switch.float.open
+                    || u.mission.on
+                    || u.picker.float.open
+                    || u.places.float.open) => {}
             Event::Switch(s) => {
                 u.mission.close();
                 u.places.close();
@@ -1821,6 +1857,7 @@ impl Main {
         };
         busy |= {
             let _t = clock::timed("control step");
+            u.control.covered = u.picker.float.open;
             u.control.tick(&u.gpu, &mut self.shared, dt, c)
         };
         let (moves, found) = {
@@ -2281,7 +2318,6 @@ fn main() {
             links,
             wallpaper: None,
             tray: vec![],
-            badges: vec![],
             song: None,
             pinned: false,
             leaves: None,

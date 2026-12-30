@@ -1061,6 +1061,11 @@ impl Search {
                 .material(self.skin.panel(&sh.cfg.glass)),
         )
     }
+    /// Puts text where the cursor is, such as an emoji.
+    pub fn insert(&mut self, text: String) {
+        self.state.egui_input_mut().events.push(egui::Event::Paste(text));
+        self.next = Instant::now();
+    }
     /// What opens it next is a key, not the click that just closed it.
     pub fn elsewhere(&mut self) {
         self.closed = None;
@@ -1707,6 +1712,9 @@ impl Search {
     pub fn write(&mut self, t: &str) {
         self.text = t.into();
         self.next = Instant::now();
+    }
+    pub fn typed(&self) -> &str {
+        &self.text
     }
     pub fn found(&self) -> Vec<String> {
         self.hits

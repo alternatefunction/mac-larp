@@ -87,7 +87,8 @@ static ON: AtomicBool = AtomicBool::new(false);
 /// Whether pinned ones are saved.
 static KEEP: AtomicBool = AtomicBool::new(false);
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
-static PASTE: Mutex<Option<Arc<Whole>>> = Mutex::new(None);
+/// What is to be pasted, and the window it goes to; without one it is only put on the clipboard.
+static PASTE: Mutex<Option<(Arc<Whole>, Option<isize>)>> = Mutex::new(None);
 static TELL: OnceLock<EventLoopProxy<Event>> = OnceLock::new();
 
 /// Begins or ends remembering, as the settings say.
@@ -169,15 +170,50 @@ pub fn clear() {
         }
     });
 }
-/// Puts it on the clipboard again and pastes it into the program in front.
-pub fn paste(id: u64) {
+/// Puts it on the clipboard again and pastes it into this window, if there is one.
+pub fn paste(id: u64, to: Option<isize>) {
     let found = ALL.lock().unwrap().iter().find(|c| c.id == id).map(|c| c.whole.clone());
     let h = WINDOW.load(Relaxed);
     if h == 0 {
+        #[cfg(feature = "offscreen")]
+        PASTED.store(id, Relaxed);
         return println!("would paste one");
     }
-    *PASTE.lock().unwrap() = found;
+    *PASTE.lock().unwrap() = found.map(|w| (w, to));
     let _ = unsafe { PostMessageW(Some(HWND(h as _)), WM_APP, WPARAM(0), LPARAM(0)) };
+}
+
+/// All of a text, for our own windows.
+pub fn text_of(id: u64) -> Option<String> {
+    let all = ALL.lock().unwrap();
+    all.iter().find(|c| c.id == id).map(|c| c.whole.text.clone())
+}
+/// Puts it on the clipboard and has the app paste it.
+fn send(h: HWND, what: &Arc<Whole>, to: Option<isize>) {
+    if !write(h, what) {
+        return crate::config::log("nothing was pasted: another program has the clipboard");
+    }
+    used(what);
+    let Some(to) = to else { return };
+    win::ready_for_keys(to);
+    // Others look at whatever is new on the clipboard, such as the history of Windows. An app that is told to paste
+    // meanwhile finds it taken, and many then paste nothing at all.
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    drop(Open::new(h));
+    win::send_keys(&[0x11, 0x56]);
+    crate::config::detail(|| format!("pasted into {}", win::program_of(win::foreground())));
+}
+/// What was pasted is the newest again.
+fn used(what: &Arc<Whole>) {
+    let mut all = ALL.lock().unwrap();
+    if let Some(i) = all.iter().position(|c| Arc::ptr_eq(&c.whole, what)) {
+        let c = all.remove(i);
+        all.insert(0, c);
+    }
+    drop(all);
+    if let Some(t) = TELL.get() {
+        let _ = t.send_event(Event::Clips);
+    }
 }
 
 fn remember(whole: Whole) {
@@ -221,14 +257,18 @@ fn listen() {
                 }
                 WM_TIMER => {
                     let _ = KillTimer(Some(h), 1);
+                    // What was put there from here is known already.
+                    if GetClipboardOwner().is_ok_and(|o| o == h) {
+                        return LRESULT(0);
+                    }
                     if let Some(w) = read(h) {
                         remember(w);
                     }
                 }
                 WM_APP => {
                     let what = PASTE.lock().unwrap().take();
-                    if what.is_some_and(|w| write(h, &w)) {
-                        win::send_keys(&[0x11, 0x56]);
+                    if let Some((what, to)) = what {
+                        send(h, &what, to);
                     }
                 }
                 WM_DESTROY => {
@@ -485,6 +525,9 @@ fn unpacked(mut v: &[u8]) -> Vec<Whole> {
     .collect()
 }
 
+/// For the full test: the one that was pasted last.
+#[cfg(feature = "offscreen")]
+pub static PASTED: AtomicU64 = AtomicU64::new(0);
 /// For the full test.
 #[cfg(feature = "offscreen")]
 pub fn as_if_new() {

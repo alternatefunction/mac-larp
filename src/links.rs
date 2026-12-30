@@ -969,7 +969,7 @@ fn sample(proxy: EventLoopProxy<Event>, rx: Receiver<Ask>) {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "offscreen"))]
 pub fn test_net(name: &str, lock: Lock, saved: bool, here: bool) -> Net {
     Net {
         name: name.into(),

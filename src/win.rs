@@ -1444,6 +1444,18 @@ pub fn force_quit(windows: &[isize]) {
     }
 }
 
+/// Waits until keys can be sent to a window: it is in front, and neither a mouse button nor a key that would turn them
+/// into another shortcut is held.
+pub fn ready_for_keys(to: isize) {
+    if to != 0 {
+        bring_front(to);
+    }
+    let held = [VK_LBUTTON, VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN];
+    let t = std::time::Instant::now();
+    while held.iter().any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } < 0) && t.elapsed().as_millis() < 500 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
 /// Presses a shortcut in whatever app has the keyboard.
 pub fn send_keys(keys: &[u16]) {
     if only_says(format_args!("press {keys:X?}")) {
@@ -1453,7 +1465,7 @@ pub fn send_keys(keys: &[u16]) {
     stop_fading(None);
     let down = keys.iter().map(|&k| (k, true));
     let up = keys.iter().rev().map(|&k| (k, false));
-    press(&down.chain(up).collect::<Vec<_>>());
+    press_as(&down.chain(up).collect::<Vec<_>>(), true);
 }
 /// Types this into whatever app has the keyboard, on any keyboard and without the clipboard.
 pub fn type_text(text: &str) {
@@ -1485,6 +1497,10 @@ pub fn type_text(text: &str) {
 }
 /// Keys going down (true) and up, with nothing in between.
 pub fn press(keys: &[(u16, bool)]) {
+    press_as(keys, false)
+}
+/// `real` ones also say where on the keyboard they are, as those of a keyboard do: some apps only go by that.
+fn press_as(keys: &[(u16, bool)], real: bool) {
     let key = |&(k, down): &(u16, bool)| {
         let extended = matches!(k, 0x5B | 0x5C | 0x2D | 0x2E | 0x21..=0x28 | 0xB0..=0xB3);
         let mut f = KEYBD_EVENT_FLAGS(0);
@@ -1499,6 +1515,11 @@ pub fn press(keys: &[(u16, bool)]) {
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: VIRTUAL_KEY(k),
+                    wScan: if real {
+                        unsafe { MapVirtualKeyW(k as u32, MAPVK_VK_TO_VSC) as u16 }
+                    } else {
+                        0
+                    },
                     dwFlags: f,
                     ..Default::default()
                 },
@@ -2668,6 +2689,29 @@ pub fn take_drops(h: isize, tell: impl Fn(PathBuf) + 'static) {
         }
         DragAcceptFiles(hwnd(h), true);
     }
+}
+/// A click on this window leaves the keyboard where it is. Windows sees to that by itself only as long as another
+/// program has it: from one of our own windows a click would take it.
+pub fn leave_keyboard(h: isize) {
+    unsafe extern "system" fn hear(h: HWND, m: u32, a: WPARAM, b: LPARAM, _: usize, _: usize) -> LRESULT {
+        unsafe {
+            match m {
+                WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+                WM_NCDESTROY => {
+                    let _ = RemoveWindowSubclass(h, Some(hear), 3);
+                }
+                _ => {}
+            }
+            DefSubclassProc(h, m, a, b)
+        }
+    }
+    let _ = unsafe { SetWindowSubclass(hwnd(h), Some(hear), 3, 0) };
+}
+/// Whether that is so.
+#[cfg(feature = "offscreen")]
+pub fn leaves_keyboard(h: isize) -> bool {
+    let r = unsafe { SendMessageW(hwnd(h), WM_MOUSEACTIVATE, None, None) };
+    r.0 == MA_NOACTIVATE as isize
 }
 /// A window that is nothing but black, on no monitor yet; clicks pass through it.
 pub fn solid(name: &str) -> isize {

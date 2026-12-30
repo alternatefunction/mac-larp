@@ -527,6 +527,8 @@ pub struct Panel {
     /// Glass of the page, and whether the panel has the keyboard for a password.
     card: egui::Rect,
     typing: bool,
+    /// What was copied is being chosen from, for that password: a click there or Esc is not for this panel.
+    pub covered: bool,
     over: Option<Part>,
     pressed: Option<Part>,
     /// Where the timeline is being dragged to, `0..=1`.
@@ -688,6 +690,7 @@ impl Panel {
             lamps: lamps(&[]),
             card: egui::Rect::NOTHING,
             typing: false,
+            covered: false,
             over: None,
             pressed: None,
             pull: None,
@@ -1080,6 +1083,16 @@ impl Panel {
             }
         } else {
             win::set_chrome(self.hwnd, false);
+        }
+    }
+    /// Whether a password is typed here.
+    pub fn takes_text(&self) -> bool {
+        self.open && self.typing
+    }
+    pub fn insert(&mut self, text: &str) {
+        if let Some(l) = self.list.as_mut().filter(|l| l.typing()) {
+            l.insert(text);
+            self.dirty = true;
         }
     }
     pub fn key(&mut self, sh: &Shared, e: &winit::event::KeyEvent) -> Option<Act> {
@@ -1541,7 +1554,8 @@ impl Panel {
             )
         }
         .contains(p);
-        if (down && !self.buttons && !inside) || win::escape_down() || sh.full() {
+        let left = (down && !self.buttons && !inside) || win::escape_down();
+        if left && !self.covered || sh.full() {
             self.close(sh);
             return false;
         }
@@ -2221,6 +2235,14 @@ fn text(p: &Painter, at: egui::Pos2, s: &str, font: FontId, c: Color32, width: f
 /// For the full test.
 #[cfg(feature = "offscreen")]
 impl Panel {
+    /// As if a network that wants a password was clicked.
+    pub fn wants_password(&mut self) {
+        self.list = Some(List::one_with_password());
+        self.dirty = true;
+    }
+    pub fn password(&self) -> Option<&str> {
+        self.list.as_ref().map(|l| l.typed())
+    }
     pub fn spots(&self) -> Vec<(Control, (i32, i32))> {
         self.tiles
             .iter()
