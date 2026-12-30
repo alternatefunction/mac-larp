@@ -184,6 +184,7 @@ impl Settings {
                 r.kind = Kind::Item(Deed::Open(path));
                 self.menus.keep(before, false);
             }
+            Ask::Shots => sh.cfg.shots.folder = Some(path),
             Ask::Import => {
                 let small = std::fs::metadata(&path).is_ok_and(|m| m.len() < 4_000_000);
                 let text = std::fs::read_to_string(&path).ok().filter(|_| small);

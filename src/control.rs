@@ -361,6 +361,14 @@ fn app(sh: &Shared, id: &str) -> Option<(String, String, Option<isize>)> {
         .find(|a| same(a.0))
         .map(|a| (a.0.clone(), a.1.clone(), a.2))
 }
+/// The player whose sound the little bars follow.
+fn who(sh: &Shared, id: &str) -> crate::beat::Who {
+    let app = app(sh, id).and_then(|a| sh.apps.iter().find(|s| s.id.eq_ignore_ascii_case(&a.0)));
+    crate::beat::Who {
+        player: id.into(),
+        app: app.cloned(),
+    }
+}
 /// The name of a player's app, or the best guess from its id.
 pub fn app_name(sh: &Shared, id: &str) -> String {
     app(sh, id).map_or_else(
@@ -1527,7 +1535,7 @@ impl Panel {
                 win::let_through(self.hwnd, false);
                 return false;
             }
-            gpu::flow(&mut self.scene, dt);
+            gpu::fade_away(&mut self.scene, dt, out());
             self.draw(gpu, sh);
             return true;
         }
@@ -1631,8 +1639,9 @@ impl Panel {
             }
         }
         if self.player && self.open {
-            let plays = self.state.media.as_ref().is_some_and(|m| m.playing);
-            flowing |= self.beat.step(plays, sh.cfg.reduce_motion, Instant::now());
+            let media = self.state.media.as_ref().filter(|m| m.playing);
+            let who = || media.map(|m| who(sh, &m.id));
+            flowing |= self.beat.step(who, sh.cfg.reduce_motion, Instant::now());
         }
         let moving = gpu::flow(&mut self.scene, dt) || flowing || self.opened.elapsed().as_secs_f32() < 0.2;
         if moving || self.dirty {

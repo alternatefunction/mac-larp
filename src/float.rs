@@ -344,6 +344,13 @@ impl Float {
                 .set_backdrop(gpu, &crate::worker::readable(px, self.skin.dark));
         }
     }
+    /// Moves it so that its corner is here, over this picture of the screen; see `place` for how large that is.
+    pub fn slide_to(&mut self, gpu: &Gpu, (x, y): (i32, i32), px: &[u8]) {
+        (self.rect.0, self.rect.1) = (x, y);
+        self.backdrop(gpu, px);
+        win::place(self.hwnd, x, y, self.rect.2, self.rect.3);
+        self.dirty = true;
+    }
     /// The same right below a window of another program, so above all others.
     pub fn appear_below(&mut self, h: isize) {
         self.opened = Instant::now();
@@ -450,7 +457,7 @@ impl Float {
     }
     /// Moves the glass on; true while it isn't at rest.
     pub fn step(&mut self, dt: f32) -> bool {
-        let going = self.any_leaving() || self.fading();
+        let going = self.any_leaving();
         if let Some(t) = &mut self.fading {
             *t += dt;
             if *t >= out() {
@@ -458,6 +465,8 @@ impl Float {
                 win::set_visible(self.hwnd, false);
                 return false;
             }
+            gpu::fade_away(&mut self.scene, dt, out());
+            return true;
         }
         for l in &mut self.leaving {
             l.t += dt;
@@ -481,6 +490,11 @@ impl Float {
         flows || self.opened.elapsed().as_secs_f32() < 0.2 || going
     }
     pub fn paint(&mut self, gpu: &Gpu, draw: impl FnMut(&egui::Painter)) {
+        // Gone or just going, it would be there in full once more: Windows takes a moment to hide it.
+        if !self.open && !self.fading() {
+            self.dirty = false;
+            return;
+        }
         let out = gpu::paint_frame(&self.ctx, self.surface.size(), self.scale, draw);
         let f = self
             .panel
@@ -517,6 +531,19 @@ mod tests {
             }
             assert!(at.windows(2).all(|w| w[1] <= w[0]), "it goes back at {hz} Hz: {at:?}");
             assert_eq!(at.last(), Some(&100.0));
+        }
+    }
+    #[test]
+    fn a_closing_pane_is_gone_when_its_window_is() {
+        for hz in [60.0, 144.0, 240.0] {
+            for out in [0.09_f32, 0.13, 0.26] {
+                let mut scene = Scene::new();
+                let g = scene.add(Glass::new(Rect::new(0.0, 0.0, 160.0, 90.0)));
+                while scene.update(0.1) {}
+                scene.remove(g);
+                (0..(out * hz).ceil() as usize).for_each(|_| gpu::fade_away(&mut scene, 1.0 / hz, out));
+                assert!(scene.current_frame(g).is_none(), "still there after {out} s at {hz} Hz");
+            }
         }
     }
     #[test]

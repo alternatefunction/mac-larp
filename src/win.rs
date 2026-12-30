@@ -1027,7 +1027,9 @@ pub fn fullscreen(h: isize) -> bool {
 pub fn fills(h: isize, m: (i32, i32, i32, i32)) -> bool {
     unsafe {
         let h = hwnd(h);
+        // What we put over a screenshot is no app.
         if h.is_invalid()
+            || is_ours(h.0 as isize)
             || matches!(
                 class(h).as_str(),
                 "Progman"
@@ -2707,6 +2709,50 @@ pub fn leave_keyboard(h: isize) {
     }
     let _ = unsafe { SetWindowSubclass(hwnd(h), Some(hear), 3, 0) };
 }
+/// Alt by itself opens the menu of a window, which would then get the next key.
+pub fn no_menu(h: isize) {
+    unsafe extern "system" fn hear(h: HWND, m: u32, a: WPARAM, b: LPARAM, _: usize, _: usize) -> LRESULT {
+        unsafe {
+            match m {
+                WM_SYSCOMMAND if a.0 as u32 & 0xFFF0 == SC_KEYMENU => return LRESULT(0),
+                WM_NCDESTROY => {
+                    let _ = RemoveWindowSubclass(h, Some(hear), 4);
+                }
+                _ => {}
+            }
+            DefSubclassProc(h, m, a, b)
+        }
+    }
+    let _ = unsafe { SetWindowSubclass(hwnd(h), Some(hear), 4, 0) };
+}
+/// Leaves this window out of every picture of the screen.
+pub fn not_in_pictures(h: isize) {
+    if let Err(e) = unsafe { SetWindowDisplayAffinity(hwnd(h), WDA_EXCLUDEFROMCAPTURE) } {
+        crate::config::log(&format!("a window can't be left out of pictures: {e}"));
+    }
+}
+/// Lets the user drop a file somewhere, for as long as the mouse is held; `h` is the window it is dragged from. Whether
+/// somebody took it.
+pub fn drag_file(h: isize, file: &Path) -> bool {
+    use windows::Win32::System::Com::IDataObject;
+    use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_NONE};
+    if AWAY != 0 {
+        println!("would drag a file");
+        return true;
+    }
+    let done = unsafe {
+        SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(file), None)
+            .and_then(|i| i.BindToHandler::<_, IDataObject>(None, &BHID_DataObject))
+            .and_then(|d| SHDoDragDrop(Some(hwnd(h)), &d, None, DROPEFFECT_COPY))
+    };
+    match done {
+        Ok(effect) => effect != DROPEFFECT_NONE,
+        Err(e) => {
+            crate::config::log(&format!("nothing can be dragged: {e}"));
+            false
+        }
+    }
+}
 /// Whether that is so.
 #[cfg(feature = "offscreen")]
 pub fn leaves_keyboard(h: isize) -> bool {
@@ -2778,6 +2824,10 @@ pub const AWAY: i32 = if cfg!(any(feature = "drive", feature = "offscreen")) {
 };
 pub fn place(h: isize, x: i32, y: i32, w: i32, ht: i32) {
     place_at(HWND_TOPMOST, h, x, y, w, ht)
+}
+/// Another place and size for one of our own windows, wherever it is among the others.
+pub fn reshape(h: isize, (x, y, w, ht): (i32, i32, i32, i32)) {
+    let _ = unsafe { SetWindowPos(hwnd(h), None, x, y, w, ht, SWP_NOZORDER | SWP_NOACTIVATE) };
 }
 /// Puts one of our own windows right below another one, whether it is shown or not.
 /// Below everything else of ours there, too, such as a notification that is just showing.
@@ -4148,6 +4198,8 @@ pub fn pick_picture(owner: isize) -> Option<String> {
 pub enum Ask {
     File,
     Folder,
+    /// The folder for screenshots.
+    Shots,
     /// Menus from somebody else.
     Import,
     /// Where to put a preset, under this name.
@@ -4182,7 +4234,7 @@ pub fn ask_file(owner: isize, ask: &Ask) -> Option<String> {
         match ask {
             // A shortcut stands for itself, with all that is set in it.
             Ask::File => d.SetOptions(d.GetOptions().ok()? | FOS_NODEREFERENCELINKS).ok()?,
-            Ask::Folder => d.SetOptions(d.GetOptions().ok()? | FOS_PICKFOLDERS).ok()?,
+            Ask::Folder | Ask::Shots => d.SetOptions(d.GetOptions().ok()? | FOS_PICKFOLDERS).ok()?,
             Ask::Import | Ask::Export(_) => d.SetFileTypes(&kind).ok()?,
         }
         d.Show(Some(hwnd(owner))).ok()?;

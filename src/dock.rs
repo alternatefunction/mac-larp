@@ -23,6 +23,9 @@ pub struct Shared {
     pub worker: worker::Worker,
     /// Our settings window, or 0.
     pub settings: isize,
+    /// All of ours that are windows like those of apps, this one too: glass shows them, though Windows' list of apps
+    /// doesn't have them.
+    pub windows: Vec<isize>,
     /// Other monitors whose menu bar names the app in front when it is there.
     pub bars: Vec<worker::Area>,
     /// Switches things for the Control Center.
@@ -74,7 +77,7 @@ impl Shared {
             Live::Windows(r, w)
         }
     }
-    /// The windows glass here (left, top, right, bottom) shows, from the back to the front: those of the apps and our own settings.
+    /// The windows glass here (left, top, right, bottom) shows, from the back to the front: those of the apps and our own.
     pub fn through(&self, a: worker::Area) -> Vec<worker::Place> {
         if self.overview {
             return vec![];
@@ -86,13 +89,13 @@ impl Shared {
             let whole = |f: &worker::Area| f.0 <= a.0 && f.1 <= a.1 && f.2 >= a.2 && f.3 >= a.3;
             w.extend(win::frame(h).filter(whole).map(|f| (h, f)));
         }
-        let Some(f) = Some(self.settings).filter(|&h| h != 0).and_then(win::frame) else {
-            return w;
-        };
-        if f.0 >= a.2 || f.2 <= a.0 || f.1 >= a.3 || f.3 <= a.1 {
-            return w;
+        for &h in &self.windows {
+            let here = |f: &worker::Area| f.0 < a.2 && f.2 > a.0 && f.1 < a.3 && f.3 > a.1;
+            if let Some(f) = win::frame(h).filter(here) {
+                w = worker::among(w, (h, f), &win::above(h), a);
+            }
         }
-        worker::among(w, (self.settings, f), &win::above(self.settings), a)
+        w
     }
     pub fn dark(&self) -> bool {
         match self.cfg.theme {
@@ -595,6 +598,12 @@ impl Dock {
     pub fn above(&self, (x, _): (i32, i32)) -> (i32, i32) {
         let top = self.scene.current_frame(self.bar).map_or(0.0, |r| r.y) - 4.0;
         (x, self.rect.1 + (top * self.scale) as i32)
+    }
+
+    /// The upper left corner of the strip it lies in once it is out, however the icons grow.
+    pub fn top(&self, sh: &Shared) -> (i32, i32) {
+        let thick = self.thickness(&self.fit(&sh.cfg.dock, self.rect.2));
+        (self.rect.0, self.rect.1 + self.rect.3 - thick)
     }
 
     /// The app with this number from the left, starting with 0.

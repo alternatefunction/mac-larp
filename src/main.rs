@@ -21,6 +21,7 @@ mod fade;
 mod fill;
 mod float;
 mod glyph;
+mod going;
 mod gpu;
 mod guard;
 mod icons;
@@ -46,6 +47,7 @@ mod run;
 mod screens;
 mod search;
 mod settings;
+mod shot;
 mod skin;
 mod stage;
 mod start;
@@ -78,6 +80,7 @@ use winit::window::{Window, WindowId};
 use worker::{Event, Worker};
 
 struct Ui {
+    going: going::Going,
     gpu: gpu::Gpu,
     dock: Dock,
     bar: bar::Bar,
@@ -96,6 +99,7 @@ struct Ui {
     level: level::Popup,
     sure: sure::Sure,
     tile: tile::Preview,
+    shots: shot::Shots,
     settings: Option<settings::Settings>,
     extras: Vec<screens::Extra>,
 }
@@ -144,6 +148,7 @@ impl Ui {
         self.control.rest(&self.gpu, after);
         self.search.rest(&self.gpu, after);
         self.mission.rest(&self.gpu, after);
+        self.shots.rest(&self.gpu, after);
         for f in [
             &mut self.peek.float,
             &mut self.switch.float,
@@ -166,6 +171,7 @@ impl Ui {
         {
             win::stay_on_top(h);
         }
+        self.shots.stay_above();
         for b in std::iter::once(&self.bar).chain(self.extras.iter().map(|e| &e.bar)) {
             b.fade.follow();
         }
@@ -207,6 +213,8 @@ struct Main {
     homes: std::collections::HashMap<isize, worker::Area>,
     /// Of the Windows key.
     taps: keys::Taps,
+    /// When the screenshot toolbar opens: once the panel it was asked for from is gone.
+    shot_at: Option<Instant>,
 }
 
 fn handle(w: &Window) -> isize {
@@ -311,6 +319,24 @@ impl Main {
             keys::Does::Tray => self.take_lead(lead::Lead::Tray(0)),
             keys::Does::Logo => self.take_lead(lead::Lead::Menu),
             keys::Does::Peek => {}
+            keys::Does::Shot(kind) => self.shoot(el, kind),
+        }
+    }
+    /// A screenshot, of the screen as it is this moment.
+    fn shoot(&mut self, el: &ActiveEventLoop, kind: shot::Kind) {
+        let Some(u) = &mut self.ui else { return };
+        u.shots
+            .begin(el, &u.gpu, &self.shared, kind, &mut |title| chrome(el, title, false));
+        if !u.shots.choosing() {
+            return;
+        }
+        // It is all in the picture, but the keys belong to the choosing now.
+        self.end_lead();
+        self.close_all();
+        if let Some(u) = &mut self.ui {
+            u.search.close();
+            u.places.close();
+            u.picker.close();
         }
     }
     /// Opens the panel for emoji, or the one for what was copied.
@@ -484,6 +510,11 @@ impl Main {
             a => format!("does: {a:?}"),
         });
         match act {
+            // Windows' own screenshots, from the Control Center or a menu of the user's.
+            Act::Open(t) if t == "ms-screenclip:" && self.shared.cfg.shots.enabled => {
+                self.close_all();
+                self.shot_at = Some(Instant::now() + Duration::from_millis(250));
+            }
             Act::Open(t) => win::open(&t),
             Act::Verb(t, v) => win::verb(&t, v),
             Act::Copy(t) => win::copy_text(&t),
@@ -979,8 +1010,11 @@ impl ApplicationHandler<Event> for Main {
         let (w, h) = chrome(el, "mac larp Tile", false);
         let tile = tile::Preview::new(&gpu, w, h);
         tile::tell(self.shared.worker.proxy());
+        let shots = shot::Shots::new(&gpu, &mut |title| chrome(el, title, false));
+        shot::tidy_up();
         stage::start();
         self.ui = Some(Ui {
+            going: Default::default(),
             gpu,
             dock,
             bar,
@@ -998,6 +1032,7 @@ impl ApplicationHandler<Event> for Main {
             level,
             sure,
             tile,
+            shots,
             settings: None,
             extras: vec![],
         });
@@ -1214,9 +1249,11 @@ impl ApplicationHandler<Event> for Main {
                     worker::Glass::Tile => u.tile.float.live(&u.gpu, now, r),
                     worker::Glass::Level => u.level.float.live(&u.gpu, now, r),
                     worker::Glass::Sure => u.sure.float.live(&u.gpu, now, r),
+                    worker::Glass::Shot => u.shots.preview.float.live(&u.gpu, now, r),
                 }
             }
             Event::Logo(p) => sh.cfg.bar.logo = Some(p),
+            Event::Shot(n) => u.shots.news(sh, n),
             Event::Picked(what, path) => {
                 if let Some(s) = &mut u.settings {
                     s.picked(sh, what, path);
@@ -1431,6 +1468,14 @@ impl Main {
                 u.search.close();
             }
             return;
+        }
+        if u.shots.owns(id) {
+            let c = if matches!(e, WindowEvent::MouseInput { .. }) {
+                win::clicked_at()
+            } else {
+                win::cursor()
+            };
+            return u.shots.input(el, &u.gpu, &mut self.shared, id, e, c);
         }
         // The mouse may have moved on since the click.
         let c = if matches!(e, WindowEvent::MouseInput { .. }) {
@@ -1805,6 +1850,17 @@ impl Main {
         if self.shared.pinned && !choosing && search::went_back() {
             self.summon();
         }
+        if self.shot_at.take_if(|t| *t <= Instant::now()).is_some() {
+            self.shoot(el, shot::Kind::Tools);
+        }
+        if self.ui.as_ref().is_some_and(|u| u.shots.wants_bars(&self.shared)) {
+            self.summon();
+        }
+        if !self.shared.pinned
+            && let Some(u) = &mut self.ui
+        {
+            u.shots.ignored(&self.shared);
+        }
         if self.ui.is_none() {
             return;
         }
@@ -1821,9 +1877,28 @@ impl Main {
             }
             return el.set_control_flow(ControlFlow::WaitUntil(self.clock.wake()));
         };
-        let c = win::cursor();
+        let mouse = win::cursor();
+        // While a screenshot is chosen nothing else is pointed at.
+        let choosing = self.ui.as_ref().is_some_and(|u| u.shots.choosing());
+        let c = if choosing { (i32::MIN / 2, i32::MIN / 2) } else { mouse };
         let [on_dock, on_bar] = self.led_to(c);
         let Some(u) = &mut self.ui else { return };
+        let mut busy = {
+            let _t = clock::timed("screenshot step");
+            let docks = [&u.dock].into_iter().chain(u.extras.iter().map(|e| &e.dock));
+            let bars = [&u.bar].into_iter().chain(u.extras.iter().map(|e| &e.bar));
+            u.shots.bars.clear();
+            for b in bars {
+                let shade = b.fade.place().map(|p| (p.0, None));
+                u.shots.bars.extend([(b.hwnd, b.seen())].into_iter().chain(shade));
+            }
+            // Those on their way out count already.
+            let tops: Vec<_> = docks
+                .filter(|d| self.shared.cfg.dock.enabled && (self.shared.pinned || !d.unseen(&self.shared)))
+                .map(|d| d.top(&self.shared))
+                .collect();
+            u.shots.tick(&u.gpu, &self.shared, dt, mouse, &tops)
+        };
         // Window previews come from the dock the pointer is at.
         if u.popup.owner.is_none()
             && !(u.control.open || u.search.open || u.notes.float.open || u.peek.float.open || u.switch.on)
@@ -1851,7 +1926,7 @@ impl Main {
                 u.popup.close();
             }
         }
-        let mut busy = {
+        busy |= {
             let _t = clock::timed("popup step");
             u.menus(el, &self.shared, dt, c)
         };
@@ -1978,7 +2053,21 @@ impl Main {
             (keys::Does::Tray, own.bar.enabled && own.bar.keys),
             (keys::Does::Logo, own.bar.enabled && own.bar.logo_key),
             (keys::Does::Peek, own.no_peek),
+            (keys::Does::Shot(shot::Kind::Area), own.shots.enabled && own.shots.area),
+            (
+                keys::Does::Shot(shot::Kind::Tools),
+                own.shots.enabled && own.shots.tools,
+            ),
+            (
+                keys::Does::Shot(shot::Kind::Front),
+                own.shots.enabled && own.shots.front,
+            ),
+            (
+                keys::Does::Shot(shot::Kind::Screen),
+                own.shots.enabled && own.shots.screen,
+            ),
         ];
+        shot::theirs::keep_off(own.shots.enabled && own.shots.tools);
         keys::ours(self.shared.worker.proxy(), &which);
         clips::follow(self.shared.worker.proxy(), own.clips.enabled, own.clips.keep);
         // Before anything of it is given back.
@@ -2024,10 +2113,15 @@ impl Main {
                 b.tick(&u.gpu, sh, dt, c, own.clone()) | moves
             });
         }
-        if u.settings.as_ref().is_some_and(|s| s.closed) {
-            u.settings = None;
+        u.going.tick();
+        if let Some(s) = u.settings.take_if(|s| s.closed) {
+            u.going.add(handle(&s.window), s);
         }
         self.shared.settings = u.settings.as_ref().map_or(0, |s| handle(&s.window));
+        self.shared.windows.clear();
+        let drawing = u.shots.edit.as_ref().map(|e| &e.window);
+        let all = u.settings.iter().map(|s| &s.window).chain(drawing);
+        self.shared.windows.extend(all.map(|w| handle(w)));
         let open = if u.picker.float.open {
             Some(u.picker.float.place())
         } else if u.places.float.open {
@@ -2066,6 +2160,8 @@ impl Main {
         let notes = u.popups.float.open.then(|| u.popups.float.place());
         let level = (u.level.float.open || u.level.float.fading()).then(|| u.level.float.place());
         let tile = u.tile.float.open.then(|| u.tile.float.place());
+        let shot = &u.shots.preview.float;
+        let shot = (shot.open || shot.fading()).then(|| shot.place());
         let sure = (u.sure.float.open || u.sure.float.fading()).then(|| u.sure.float.place());
         let (x, y, w, h) = u.search.place();
         let searching = (u.search.hwnd, (x, y, x + w, y + h));
@@ -2082,6 +2178,7 @@ impl Main {
             (worker::Glass::Level, level),
             (worker::Glass::Tile, tile),
             (worker::Glass::Sure, sure),
+            (worker::Glass::Shot, shot),
         ]) {
             self.shared.worker.watch(
                 glass,
@@ -2144,7 +2241,7 @@ impl Main {
                 self.ask_at = now + Duration::from_secs(24 * 3600);
                 update::check(self.shared.worker.proxy(), false);
             }
-            if self.shared.pinned {
+            if self.shared.pinned && !choosing {
                 u.stay_above();
             }
             let shell = guard::shell();
@@ -2195,7 +2292,10 @@ impl Main {
             self.unsaved = None;
             self.shared.cfg.save();
         }
-        if let Some(t) = u.search.wake() {
+        for t in [u.search.wake(), u.shots.next(), u.going.next(), self.shot_at]
+            .into_iter()
+            .flatten()
+        {
             wake = wake.min(t);
         }
         el.set_control_flow(ControlFlow::WaitUntil(wake));
@@ -2220,6 +2320,7 @@ fn give_windows_back() {
 fn give_settings_back(by: Option<u32>) {
     banners::on(by);
     system::end_quiet();
+    shot::theirs::give_back(by);
 }
 /// Everything at once, for the uninstaller and for signing out: nobody else may be left to do it.
 fn give_all_back() {
@@ -2314,6 +2415,7 @@ fn main() {
             icons: Default::default(),
             worker,
             settings: 0,
+            windows: vec![],
             system,
             links,
             wallpaper: None,
@@ -2341,6 +2443,7 @@ fn main() {
         walls: vec![],
         homes: Default::default(),
         taps: Default::default(),
+        shot_at: None,
         follows: false,
         front: String::new(),
         lead: None,

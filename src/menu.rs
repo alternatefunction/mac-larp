@@ -474,7 +474,7 @@ impl Popup {
                 win::let_through(self.hwnd, false);
                 return false;
             }
-            gpu::flow(&mut self.scene, dt);
+            gpu::fade_away(&mut self.scene, dt, out());
             self.draw(gpu);
             return true;
         }

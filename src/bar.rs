@@ -638,6 +638,11 @@ impl Bar {
             self.glare = self.glare_to;
         }
     }
+    /// Where it is on the desktop, while all of it is out.
+    pub fn seen(&self) -> Option<crate::worker::Area> {
+        let r = self.rect;
+        (self.visible && self.hidden == 0.0).then_some((r.0, r.1, r.0 + r.2, r.1 + r.3))
+    }
     /// Where the darker top is.
     pub fn strip(&self) -> (i32, i32, i32, i32) {
         let r = self.rect;

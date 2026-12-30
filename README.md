@@ -10,7 +10,7 @@ mac larp replaces the Windows taskbar while it runs. Everything is drawn as live
 
 ## Install
 
-1. Download `mac-larp-setup-0.9.5.exe` from the [latest release](https://github.com/alternatefunction/mac-larp/releases/latest).
+1. Download `mac-larp-setup-0.9.6.exe` from the [latest release](https://github.com/alternatefunction/mac-larp/releases/latest).
 2. Run it and press **Install**.
 
 It installs for your user only and needs no administrator rights. To start right when you sign in, turn on **Open at login** in the settings; Windows asks for permission once. The installer isn't signed, so Windows may warn about an unknown publisher: choose **More info**, then **Run anyway**. The release also has a `.sha256` file to check the download with.
@@ -36,6 +36,7 @@ From 0.8 on, mac larp **updates** itself: a dot on the settings means there is a
 | **All windows at once** | Win + Tab lays every open window out side by side, live, on each monitor its own. |
 | **Clipboard history** | What you copied lately, in a glass panel at your pointer, with a pin for what you need again. It is mac larp's own and stays in memory; only pinned items are saved, encrypted. |
 | **Emoji** | All emoji of Windows in a panel of their own, with a search and your skin color. |
+| **Screenshots** | In place of Windows' Snipping Tool: take an area, a window or the whole screen. A preview in the corner opens it to crop, draw, write and blur, or drag it into an app. It is only copied unless you choose to save it too. |
 | **Full-screen apps and games** | The Windows key brings out the menu bar and the dock over them, and puts them away again. |
 | **Other monitors** | Each can have its own dock and menu bar. |
 
@@ -53,6 +54,10 @@ Open the settings with **mac larp settings** in the first menu of the menu bar, 
 | Win + an arrow key | Puts the window in a half or a corner. Win + Up maximizes it, Win + Down minimizes it into the dock. |
 | Win + Z | Shows all places for the window in front: the whole screen, halves and quarters. |
 | Win + V | Shows what you copied lately. Enter pastes it, Tab pins it, Delete forgets it. |
+| Win + Shift + S | Takes the part of the screen you drag over. Press Space to take a window instead, Esc to cancel. |
+| Print Screen | Opens the screenshot toolbar: whole screen, window or area, with a timer if you like. |
+| Alt + Print Screen | Takes the window in front. |
+| Win + Print Screen | Takes the whole screen the mouse is on. |
 | Win + . or ; | Shows the emoji. Type to search. |
 | Win + T | The arrow keys go through the dock. Enter opens, Up shows the menu. |
 | Win + B | The arrow keys go through the tray icons. Enter clicks one, Down opens its menu. |
@@ -84,6 +89,7 @@ Open the settings with **mac larp settings** in the first menu of the menu bar, 
 - **Font**: the menu bar uses SF Pro if it is installed in Windows, and Inter or Segoe UI if not.
 - **Search** keeps the names of your files in memory, about 55 MB per million files. They never leave your PC. It also runs commands as Windows' own Run does; they aren't saved. Choosing the web result opens a Google search in your browser; Settings > Search turns it off.
 - **Clipboard history**: the last 25 things you copied, in memory only. Pinned items are saved encrypted by Windows for your account, so no other account or PC can read them; a program that already runs as you could. What password managers mark as secret is left out. Settings > Clipboard turns off the saving or all of it.
+- **Screenshots**: Settings > Screenshots turns off single shortcuts or all of it, and Windows' own are back. While Print Screen is mac larp's, the Windows setting that opens the Snipping Tool with it is off; you get it back after that. mac larp doesn't record the screen: Win + Shift + R is still Windows' own.
 
 Settings are stored in `%USERPROFILE%\.maclarp`. If something goes wrong, the settings can copy the log for you to send.
 

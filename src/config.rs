@@ -701,6 +701,42 @@ impl Default for ClipsCfg {
         }
     }
 }
+/// Screenshots, in the place of Windows' Snipping Tool.
+#[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
+#[serde(default)]
+pub struct ShotsCfg {
+    pub enabled: bool,
+    /// Its shortcuts: Win + Shift + S, Print Screen, Alt + Print Screen and Win + Print Screen.
+    pub area: bool,
+    pub tools: bool,
+    pub front: bool,
+    pub screen: bool,
+    /// Saved as a file too, instead of only copied.
+    pub save: bool,
+    /// Where files go; None is Windows' own folder for them.
+    pub folder: Option<String>,
+    pub preview: bool,
+    /// After so many seconds the preview goes away by itself; 0 is not before a click, wherever that is.
+    pub seconds: u8,
+    /// A picture of a window has a shadow.
+    pub shadow: bool,
+}
+impl Default for ShotsCfg {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            area: true,
+            tools: true,
+            front: true,
+            screen: true,
+            save: false,
+            folder: None,
+            preview: true,
+            seconds: 0,
+            shadow: true,
+        }
+    }
+}
 /// Where to push the pointer.
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize, Debug)]
 pub enum Corner {
@@ -933,6 +969,7 @@ pub struct Config {
     pub no_peek: bool,
     pub clips: ClipsCfg,
     pub emoji: EmojiCfg,
+    pub shots: ShotsCfg,
     pub notes: NotesCfg,
     pub level: LevelCfg,
     pub monitors: MonitorsCfg,
@@ -1011,6 +1048,7 @@ impl Default for Config {
             no_peek: true,
             clips: Default::default(),
             emoji: Default::default(),
+            shots: Default::default(),
             notes: Default::default(),
             level: Default::default(),
             monitors: Default::default(),

@@ -1074,7 +1074,7 @@ fn playing() -> Result<Vec<(String, bool)>> {
     Ok(all)
 }
 /// Whether an app is the one behind a player. Players give the id of their app or just its file.
-fn is_of(app: &str, player: &str) -> bool {
+pub fn is_of(app: &str, player: &str) -> bool {
     let name = |s: &str| {
         let s = s.rsplit(['\\', '/']).next().unwrap_or(s).to_lowercase();
         s.strip_suffix(".exe").map(String::from).unwrap_or(s)

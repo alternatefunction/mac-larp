@@ -197,6 +197,8 @@ pub enum Glass {
     Tile,
     /// The question before the computer shuts down.
     Sure,
+    /// The preview of a screenshot.
+    Shot,
 }
 
 /// One icon at 64, 128 and 256 px, so it stays sharp at every magnification.
@@ -288,6 +290,8 @@ pub enum Event {
     Does(crate::keys::Does),
     /// Win + A, Windows' shortcut for its quick settings, or one of those for a page of them.
     Control(Option<crate::control::Page>),
+    /// Something about a screenshot.
+    Shot(crate::shot::News),
     /// Alt + Tab.
     Switch(crate::keys::Switch),
     Notes(crate::notes::Notes),
@@ -554,7 +558,7 @@ fn watch(proxy: EventLoopProxy<Event>, instance: isize) {
         let s = win::screen();
         let screen = (s.left, s.top, s.right, s.bottom);
         #[allow(unused_mut)]
-        let mut foreground = win::foreground();
+        let mut foreground = crate::shot::behind(win::foreground());
         // For a moment between two windows nothing is in front; the one before counts until the next is there.
         if foreground != 0 {
             (front, nothing) = (foreground, None);

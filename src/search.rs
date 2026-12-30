@@ -343,7 +343,7 @@ pub fn giving_back() -> bool {
 }
 /// The window that is really in front: a game under the search still counts, until it has the keyboard back.
 pub fn in_front(foreground: isize) -> isize {
-    let foreground = past_shell(win::before_opener(foreground));
+    let foreground = past_shell(win::before_opener(crate::shot::behind(foreground)));
     let (ours, game, _) = *HELD.lock().unwrap();
     if ours != 0 && foreground == ours {
         return game;
@@ -1242,7 +1242,7 @@ impl Search {
                 win::set_visible(self.hwnd, false);
                 return (false, None);
             }
-            gpu::flow(&mut self.scene, dt * PACE);
+            gpu::fade_away(&mut self.scene, dt, out());
             self.draw(gpu, sh);
             return (true, None);
         }

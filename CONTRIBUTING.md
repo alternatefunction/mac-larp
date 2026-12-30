@@ -15,6 +15,8 @@ One loop in `src/main.rs` owns every window and draws them. Whatever may take lo
 | `own.rs` | The menus people make for themselves |
 | `control.rs`, `system.rs`, `links.rs`, `nearby.rs`, `power.rs` | Control Center, and what it switches |
 | `sure.rs` | The question before shutting down or restarting |
+| `shot/` | Screenshots: choosing, the toolbar, the preview, the window for drawing |
+| `going.rs` | Ordinary windows that are being closed |
 | `search.rs`, `start.rs`, `index.rs` | The search, the list of apps in Start, the names of files |
 | `keys.rs`, `switch.rs` | The Windows key and Alt + Tab |
 | `notes.rs`, `popups.rs`, `banners.rs`, `toast.rs` | Notifications |

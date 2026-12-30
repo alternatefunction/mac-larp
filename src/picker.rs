@@ -716,6 +716,7 @@ pub mod tests {
             icons: Default::default(),
             worker: crate::worker::Worker::quiet(proxy),
             settings: 0,
+            windows: vec![],
             system: std::sync::mpsc::channel().0,
             links: std::sync::mpsc::channel().0,
             wallpaper: None,

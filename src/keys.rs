@@ -1,6 +1,7 @@
 // Copyright (c) 2026 alternatefunction. All rights reserved. See LICENSE.
 //! The Windows key and Alt + Tab, caught before Windows sees them, for our own Start menu and window switcher.
 use crate::control::Page;
+use crate::shot::Kind;
 use crate::win;
 use crate::worker::Event;
 use std::cell::{Cell, RefCell};
@@ -53,6 +54,8 @@ pub enum Does {
     Logo,
     /// Win + comma, Windows' look at the desktop: nothing happens.
     Peek,
+    /// Win + Shift + S and the shortcuts with Print Screen.
+    Shot(crate::shot::Kind),
 }
 impl Does {
     /// The bit that says whether it is ours.
@@ -67,6 +70,10 @@ impl Does {
             Self::Tray => 64,
             Self::Logo => 128,
             Self::Peek => 256,
+            Self::Shot(Kind::Area) => 512,
+            Self::Shot(Kind::Tools) => 1024,
+            Self::Shot(Kind::Front) => 2048,
+            Self::Shot(Kind::Screen) => 4096,
         }
     }
     /// What the Windows key and this one do.
@@ -76,6 +83,7 @@ impl Does {
         }
         Some(match VIRTUAL_KEY(k) {
             VK_0 => Self::App(9, shift),
+            VK_S if shift => Self::Shot(Kind::Area),
             _ if shift => return None,
             VK_TAB => Self::Windows,
             VK_Z => Self::Places,
@@ -87,6 +95,18 @@ impl Does {
             VK_OEM_COMMA => Self::Peek,
             _ => return None,
         })
+    }
+    /// What Print Screen does with these.
+    fn print(w: &With) -> Option<Self> {
+        if w.ctrl || w.shift {
+            return None;
+        }
+        Some(Self::Shot(match (w.alt, w.win) {
+            (false, false) => Kind::Tools,
+            (true, false) => Kind::Front,
+            (false, true) => Kind::Screen,
+            (true, true) => return None,
+        }))
     }
 }
 
@@ -234,6 +254,16 @@ impl Keys {
             }
             self.eaten.push(k);
             return Out::CtrlEsc;
+        }
+        if k == VK_SNAPSHOT.0
+            && let Some(d) = Does::print(&w).filter(|d| w.ours & d.bit() != 0)
+        {
+            // Held down it repeats.
+            if self.eaten.contains(&k) {
+                return Out::Swallow;
+            }
+            self.eaten.push(k);
+            return Out::Does(d);
         }
         let instead = match VIRTUAL_KEY(k) {
             VK_V if w.control && w.ctrl => Some(Out::Page(Page::Sound)),
@@ -595,8 +625,11 @@ unsafe fn answer(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     return LRESULT(1);
                 }
                 Out::Notes | Out::Control | Out::Page(_) | Out::Search | Out::Does(_) => {
-                    // Windows never sees the letter, so it must not take the Windows key for a tap.
-                    press_soon(BETWEEN);
+                    // Windows never sees the letter, so it must not take the Windows key for a tap; and letting go of Alt
+                    // would open the menu of the app in front.
+                    if with.win || with.alt {
+                        press_soon(BETWEEN);
+                    }
                     match out {
                         Out::Notes => tell(Event::Center),
                         Out::Does(d) => {
@@ -965,7 +998,12 @@ mod tests {
         }
         assert_eq!(k.look(win, false, ON), Out::Pass);
         // Win + Shift + S takes a picture of the screen, and typing is typing.
-        for w in [ON, With { shift: true, ..held }, With { search: false, ..held }] {
+        let theirs = With {
+            shift: true,
+            ours: 0,
+            ..held
+        };
+        for w in [ON, theirs, With { search: false, ..held }] {
             assert_eq!(k.look(VK_S.0, true, w), Out::Pass);
         }
     }
@@ -1012,6 +1050,33 @@ mod tests {
     }
 
     #[test]
+    fn print_screen_takes_what_goes_with_it() {
+        let all = [Kind::Tools, Kind::Front, Kind::Screen].map(Does::Shot);
+        let ours = all.iter().map(|d| d.bit()).sum();
+        let of = |alt, win| With {
+            alt,
+            win,
+            ours,
+            ..With::default()
+        };
+        for (w, does) in [of(false, false), of(true, false), of(false, true)]
+            .into_iter()
+            .zip(all)
+        {
+            let mut k = Keys::default();
+            assert_eq!(k.look(VK_SNAPSHOT.0, true, w), Out::Does(does));
+            assert_eq!(k.look(VK_SNAPSHOT.0, true, w), Out::Swallow);
+            assert_eq!(k.look(VK_SNAPSHOT.0, false, w), Out::Swallow);
+            let theirs = With {
+                ours: ours & !does.bit(),
+                ..w
+            };
+            assert_eq!(k.look(VK_SNAPSHOT.0, true, theirs), Out::Pass, "{does:?} is off");
+        }
+        // Game Bar's stays its own.
+        assert_eq!(Keys::default().look(VK_SNAPSHOT.0, true, of(true, true)), Out::Pass);
+    }
+    #[test]
     fn our_shortcuts_go_back_to_windows_when_they_are_off() {
         let held = With { win: true, ..ON };
         let shift = With { shift: true, ..held };
@@ -1027,6 +1092,7 @@ mod tests {
             (VK_B, held, Does::Tray),
             (VK_X, held, Does::Logo),
             (VK_OEM_COMMA, held, Does::Peek),
+            (VK_S, shift, Does::Shot(Kind::Area)),
         ] {
             let mut k = Keys::default();
             // Held down it counts once.

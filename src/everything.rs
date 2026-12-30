@@ -90,6 +90,7 @@ impl Rig {
                 icons: Default::default(),
                 worker: Worker::quiet(el.create_proxy()),
                 settings: 0,
+                windows: vec![],
                 system: system::start(el.create_proxy()),
                 links: links::start(el.create_proxy()),
                 wallpaper: None,
@@ -122,6 +123,7 @@ impl Rig {
             ask_at: Instant::now() + Duration::from_secs(3600),
             sides: Default::default(),
             taps: Default::default(),
+            shot_at: None,
         };
         let mut r = Self {
             el,
@@ -233,6 +235,7 @@ impl Rig {
         u.mission.close();
         u.places.close();
         u.picker.close();
+        u.shots.preview.close();
         self.app.lead = None;
         self.app.shared.cfg = self.base.clone();
     }
@@ -1068,6 +1071,514 @@ fn keyboard() {
         clipboard(r);
         leads(r);
     });
+}
+/// Screenshots from the shortcut to the drawing on them.
+#[test]
+#[ignore]
+fn screenshots() {
+    part("screenshots", |r| {
+        an_area(r);
+        the_preview(r);
+        no_flash(r);
+        the_toolbar(r);
+        drawing(r);
+        over_a_game(r);
+    });
+}
+/// The screen is always this in tests.
+fn as_on_screen(i: &RgbaImage, (x, y): (i32, i32)) -> usize {
+    let want = win::checks(x, y, i.width() as i32, i.height() as i32);
+    let same = |(a, b): (&[u8], &[u8])| a[..3] == b[..3];
+    i.as_raw()
+        .chunks_exact(4)
+        .zip(want.chunks_exact(4))
+        .filter(|p| !same(*p))
+        .count()
+}
+impl Rig {
+    fn taken(&mut self) -> Option<Arc<shot::Taken>> {
+        self.until(3.0, |a| a.ui.as_ref().unwrap().shots.preview.float.open);
+        self.run(400);
+        self.look().shots.preview.taken()
+    }
+}
+fn an_area(r: &mut Rig) {
+    use shot::{Kind, pick::Key};
+    r.reset();
+    *POINTER.lock().unwrap() = (900, 500);
+    r.does(keys::Does::Shot(Kind::Area));
+    let over = r.look().shots.covering();
+    r.check(
+        over.len() == 1 && r.look().shots.choosing(),
+        "Win + Shift + S covers the screen",
+    );
+    let i = r.shot(over[0]);
+    save(&[i.clone()], &r.out.join("Choosing.png"));
+    let off = as_on_screen(&i, (0, 0));
+    r.check(
+        i.dimensions() == (1920, 1080) && off < 900,
+        format!("{off} pixels look different"),
+    );
+    r.drag(over[0], (300, 200), (700, 450));
+    r.check(!r.look().shots.choosing(), "letting go doesn't take it");
+    let Some(t) = r.taken() else {
+        return r.check(false, "there is no preview");
+    };
+    let i = t.picture();
+    let off = as_on_screen(&i, (300, 200));
+    r.check(
+        (i.dimensions(), off) == ((400, 250), 0),
+        format!("{:?}, {off} pixels are wrong", i.dimensions()),
+    );
+    r.check(!t.is_saved(), "it is saved, though it should only be copied");
+    // The menu bar can be chosen, the shade behind it can't.
+    let u = r.look();
+    let (bar, shade) = (u.bar.hwnd, u.bar.fade.place().map(|p| p.0));
+    let all = &u.shots.bars;
+    let of = |h| all.iter().find(|b| b.0 == h).map(|b| b.1);
+    r.check(
+        of(bar) == Some(Some((0, 0, 1920, u.bar.look().2.3))) && shade.is_some_and(|h| of(h) == Some(None)),
+        format!("what can be chosen of the bar: {all:?}"),
+    );
+    // Esc leaves everything as it was, the last preview too.
+    r.does(keys::Does::Shot(Kind::Area));
+    let (u, sh) = r.ui();
+    u.shots.key(&u.gpu, sh, Key::Escape);
+    r.run(200);
+    let s = &r.look().shots;
+    r.check(
+        !s.choosing() && s.covering().is_empty() && s.preview.float.open,
+        "Esc doesn't cancel it",
+    );
+    // All of the screen at once, and saved if it is to be.
+    r.app.shared.cfg.shots.save = true;
+    r.does(keys::Does::Shot(Kind::Screen));
+    let t = r.taken().unwrap();
+    let i = t.picture();
+    r.check(
+        i.dimensions() == (1920, 1080) && as_on_screen(&i, (0, 0)) == 0,
+        "the whole screen is another picture",
+    );
+    r.check(t.is_saved(), "it isn't saved");
+}
+fn the_preview(r: &mut Rig) {
+    use shot::Kind;
+    r.reset();
+    r.run(300);
+    r.app.shared.cfg.shots.preview = false;
+    r.does(keys::Does::Shot(Kind::Screen));
+    r.check(
+        !r.look().shots.preview.float.open,
+        "there is a preview, though it is off",
+    );
+    r.app.shared.cfg.shots.preview = true;
+    *POINTER.lock().unwrap() = (900, 300);
+    r.does(keys::Does::Shot(Kind::Screen));
+    r.taken();
+    let (h, at) = (r.look().shots.preview.float.hwnd, r.look().shots.preview.place());
+    save(&[r.shot(h)], &r.out.join("Preview.png"));
+    let dock = r.look().dock.top(&r.app.shared).1;
+    r.check(
+        at.2 > 1880 && at.2 < 1920 && at.3 < dock && at.3 > dock - 40,
+        format!("it is at {at:?}, the dock begins at {dock}"),
+    );
+    r.run(2500);
+    r.check(r.look().shots.preview.float.open, "it doesn't stay");
+    let cross = r.look().shots.preview.cross_at();
+    *POINTER.lock().unwrap() = cross;
+    r.run(300);
+    save(&[r.shot(h)], &r.out.join("Preview pointed at.png"));
+    r.click(h, cross);
+    r.run(400);
+    let s = &r.look().shots;
+    r.check(!s.preview.float.open && s.edit.is_none(), "the cross doesn't close it");
+    // Without a time it goes with a click on anything else, but not with one on itself.
+    for (seconds, on_it, stays) in [(0, false, false), (0, true, true), (30, false, true)] {
+        r.app.shared.cfg.shots.seconds = seconds;
+        *POINTER.lock().unwrap() = (900, 300);
+        r.does(keys::Does::Shot(Kind::Screen));
+        r.taken();
+        let p = r.look().shots.preview.place();
+        let at = if on_it {
+            ((p.0 + p.2) / 2, (p.1 + p.3) / 2)
+        } else {
+            (500, 500)
+        };
+        r.send(Event::Shot(shot::News::Clicked(at)));
+        r.run(400);
+        r.check(
+            r.look().shots.preview.float.open == stays,
+            format!("with {seconds} seconds and a click at {at:?} the preview is in the wrong state"),
+        );
+    }
+    r.app.shared.cfg.shots.seconds = 1;
+    *POINTER.lock().unwrap() = (900, 300);
+    r.does(keys::Does::Shot(Kind::Screen));
+    let there = r.taken().is_some();
+    r.run(1600);
+    r.check(
+        there && !r.look().shots.preview.float.open,
+        "it stays longer than it should",
+    );
+}
+/// Closing, a window only ever gets fainter, however often what is behind it changes, and is never there in full again.
+fn no_flash(r: &mut Rig) {
+    for name in ["preview", "level", "sure"] {
+        r.reset();
+        r.run(300);
+        match name {
+            "preview" => {
+                r.does(keys::Does::Shot(shot::Kind::Screen));
+                r.taken();
+            }
+            "level" => r.send(Event::Level(level::Level {
+                device: None,
+                value: 0.7,
+                muted: false,
+                end: false,
+            })),
+            _ => {
+                let (u, sh) = r.ui();
+                u.sure.ask(&u.gpu, sh, crate::sure::What::Restart);
+            }
+        }
+        r.run(600);
+        let float = |r: &mut Rig| {
+            let u = r.app.ui.as_mut().unwrap();
+            let (f, g) = match name {
+                "preview" => (&mut u.shots.preview.float, Glass::Shot),
+                "level" => (&mut u.level.float, Glass::Level),
+                _ => (&mut u.sure.float, Glass::Sure),
+            };
+            (f.hwnd, f.place(), f.open, f.fading(), g)
+        };
+        let (h, at, open, ..) = float(r);
+        r.check(open, format!("{name} doesn't open"));
+        let full = |r: &Rig| r.shot(h).pixels().map(|p| p.0[3] as u64).sum::<u64>();
+        let before = full(r);
+        // How bright all of it is with a grey of 120 behind it, in tenths.
+        let light = |r: &Rig| {
+            let p = r.shot(h);
+            let one = |p: &image::Rgba<u8>| {
+                let c = p.0[..3].iter().map(|c| *c as u32).sum::<u32>() / 3;
+                (c + 120 * (255 - p.0[3] as u32) / 255).min(255)
+            };
+            p.pixels().map(one).sum::<u32>() * 10 / (p.width() * p.height())
+        };
+        let mut lit = vec![];
+        let u = r.ui().0;
+        match name {
+            "preview" => u.shots.preview.close(),
+            "level" => u.level.float.fade_out(),
+            _ => u.sure.float.fade_out(),
+        }
+        let (mut seen, mut film) = (vec![], vec![r.shot(h)]);
+        for _ in 0..120 {
+            let g = float(r).4;
+            let px = [120, 120, 120, 0].repeat((at.2 * at.3) as usize);
+            r.send(Event::Live(g, Some(Arc::new(px)), at));
+            r.run(5);
+            film.push(r.shot(h));
+            lit.push(light(r));
+            seen.push(full(r) * 100 / before.max(1));
+        }
+        let most = lit[0].max(1200) + 10;
+        r.check(
+            lit.iter().all(|l| *l <= most),
+            format!("{name} gets brighter than it was while it closes: {:?}", &lit[..40]),
+        );
+        film.truncate(26);
+        save(&film, &r.out.join(format!("Closing {name}.png")));
+        let gone = !float(r).3;
+        let last = *seen.last().unwrap();
+        r.check(
+            // On a busy PC the last picture is from a while before the end.
+            gone && last < 12 && seen.windows(2).all(|w| w[1] <= w[0] + 3),
+            format!("{name} flashes while it closes; how much of it there is: {seen:?}"),
+        );
+    }
+}
+fn the_toolbar(r: &mut Rig) {
+    use shot::{Kind, pick::Mode, tools::Hit};
+    r.reset();
+    r.run(300);
+    // The button in the Control Center opens it as well.
+    r.send(Event::Do(Act::Open("ms-screenclip:".into())));
+    r.run(1000);
+    let h = r.look().shots.tools.float.hwnd;
+    r.check(
+        r.look().shots.choosing() && r.look().shots.tools.float.open,
+        "the toolbar doesn't open",
+    );
+    let first = r.shot(h);
+    save(&[first.clone()], &r.out.join("Toolbar.png"));
+    let at = |r: &Rig, hit| r.look().shots.tools.middle(hit);
+    // It can be dragged, also by a button, which isn't pressed then, and never leaves the screen.
+    let from = at(r, Hit::Save);
+    r.drag(h, from, (from.0 - 300, from.1 - 400));
+    let now = at(r, Hit::Save);
+    r.check(
+        now == (from.0 - 300, from.1 - 400) && !r.app.shared.cfg.shots.save,
+        format!("dragged from {from:?} it is at {now:?}"),
+    );
+    let moved = r.shot(h);
+    save(&[moved.clone()], &r.out.join("Toolbar, moved.png"));
+    let solid = |i: &RgbaImage| i.pixels().map(|p| p.0[3] as i64).sum::<i64>();
+    r.check(
+        (solid(&moved) - solid(&first)).abs() * 50 < solid(&first),
+        "once moved, more of its window can be seen than the bar",
+    );
+    r.drag(h, now, (5000, 5000));
+    let end = at(r, Hit::Save);
+    r.check(
+        end.0 < 1920 && end.1 < 1080 && end.1 > 1000,
+        format!("it can be lost at {end:?}"),
+    );
+    r.drag(h, end, now);
+    let to = at(r, Hit::Save);
+    r.click(h, to);
+    r.check(r.app.shared.cfg.shots.save, "saving can't be turned on there");
+    let to = at(r, Hit::Mode(Mode::Screen));
+    r.click(h, to);
+    let over = r.look().shots.covering();
+    *POINTER.lock().unwrap() = (800, 400);
+    r.run(100);
+    r.click(over[0], (800, 400));
+    let t = r.taken();
+    r.check(
+        t.is_some_and(|t| t.is_saved() && t.picture().dimensions() == (1920, 1080)),
+        "a click doesn't take the screen",
+    );
+    // With a timer it is only taken later.
+    r.ui().0.shots.preview.close();
+    r.run(400);
+    r.does(keys::Does::Shot(Kind::Tools));
+    let to = at(r, Hit::Mode(Mode::Area));
+    r.click(h, to);
+    let to = at(r, Hit::Wait);
+    r.click(h, to);
+    let over = r.look().shots.covering();
+    r.drag(over[0], (100, 100), (300, 260));
+    r.run(500);
+    let s = &r.look().shots;
+    r.check(
+        s.counts_down() && s.covering().is_empty() && s.tools.float.open && !s.preview.float.open,
+        "it doesn't count down",
+    );
+    save(&[r.shot(h)], &r.out.join("Counting.png"));
+    r.until(6.0, |a| !a.ui.as_ref().unwrap().shots.counts_down());
+    let t = r.taken();
+    r.check(
+        t.is_some_and(|t| as_on_screen(&t.picture(), (100, 100)) == 0),
+        "what it takes after the wait is wrong",
+    );
+    r.check(!r.look().shots.tools.float.open, "the seconds stay");
+    r.does(keys::Does::Shot(Kind::Tools));
+    let to = at(r, Hit::Close);
+    r.click(h, to);
+    r.check(!r.look().shots.choosing(), "the cross doesn't close the toolbar");
+    r.ui().0.shots.tools.wait = 0;
+}
+/// Drags something in the window for drawing.
+fn hold(r: &mut Rig, from: (i32, i32), to: (i32, i32)) {
+    use winit::event::{DeviceId, ElementState, MouseButton, WindowEvent};
+    let send = |r: &mut Rig, press: Option<ElementState>| {
+        let device_id = DeviceId::dummy();
+        let c = *POINTER.lock().unwrap();
+        let e = r.ui().0.shots.edit.as_mut().unwrap();
+        let at = e.at();
+        let position = winit::dpi::PhysicalPosition::new((c.0 + win::AWAY - at.0) as f64, (c.1 - at.1) as f64);
+        e.event(&WindowEvent::CursorMoved { device_id, position });
+        if let Some(state) = press {
+            let button = MouseButton::Left;
+            e.event(&WindowEvent::MouseInput {
+                device_id,
+                state,
+                button,
+            });
+        }
+        r.run(80);
+    };
+    *POINTER.lock().unwrap() = from;
+    send(r, None);
+    send(r, Some(ElementState::Pressed));
+    for k in 1..=5 {
+        *POINTER.lock().unwrap() = (from.0 + (to.0 - from.0) * k / 5, from.1 + (to.1 - from.1) * k / 5);
+        send(r, None);
+    }
+    send(r, Some(ElementState::Released));
+    r.run(200);
+}
+fn drawing(r: &mut Rig) {
+    use egui::pos2;
+    use shot::{
+        Kind,
+        edit::{End, Tool},
+    };
+    r.reset();
+    r.run(300);
+    *POINTER.lock().unwrap() = (900, 300);
+    r.does(keys::Does::Shot(Kind::Screen));
+    r.taken();
+    let (h, at) = (r.look().shots.preview.float.hwnd, r.look().shots.preview.place());
+    r.click(h, ((at.0 + at.2) / 2, (at.1 + at.3) / 2));
+    r.run(400);
+    let Some(e) = &mut r.ui().0.shots.edit else {
+        return r.check(false, "a click on the preview opens nothing");
+    };
+    let window = handle(&e.window);
+    e.draw_with(Tool::Arrow, &[pos2(300.0, 300.0), pos2(700.0, 500.0)], "");
+    e.draw_with(Tool::Box, &[pos2(800.0, 200.0), pos2(1200.0, 450.0)], "");
+    let wave: Vec<_> = (0..60)
+        .map(|i| pos2(300.0 + 8.0 * i as f32, 800.0 + 50.0 * (i as f32 * 0.3).sin()))
+        .collect();
+    e.draw_with(Tool::Pen, &wave, "");
+    e.draw_with(Tool::Blur, &[pos2(1000.0, 600.0), pos2(1500.0, 850.0)], "");
+    e.draw_with(Tool::Text, &[pos2(400.0, 150.0)], "Look here");
+    let all = e.count().0;
+    e.back();
+    e.back();
+    let less = e.count().0;
+    e.forth();
+    e.forth();
+    let again = e.count().0;
+    // Nothing comes of a mere click.
+    e.draw_with(Tool::Box, &[pos2(50.0, 50.0)], "");
+    let same = e.count().0;
+    r.check(
+        (all, less, again, same) == (5, 3, 5, 5),
+        format!("undo and redo: {all}, {less}, {again}, {same}"),
+    );
+    r.run(400);
+    save(&[r.shot(window)], &r.out.join("Drawing.png"));
+    // Its edges can be dragged, as far as the tools allow.
+    let was = r.look().shots.edit.as_ref().unwrap().at();
+    let middle = was.1 + was.3 / 2;
+    let small = [(-160, -160), (-3000, -(was.2 - 970))];
+    for (by, moved) in small {
+        let e = r.look().shots.edit.as_ref().unwrap().at();
+        let from = (e.0 - win::AWAY + e.2 - 2, middle);
+        hold(r, from, (from.0 + by, middle));
+        let now = r.look().shots.edit.as_ref().unwrap().at();
+        r.check(
+            now == (was.0, was.1, was.2 + moved, was.3),
+            format!("dragged by {by} the window goes from {was:?} to {now:?}"),
+        );
+    }
+    save(&[r.shot(window)], &r.out.join("Drawing, small.png"));
+    let e = r.look().shots.edit.as_ref().unwrap().at();
+    let from = (e.0 - win::AWAY + 2, middle);
+    hold(r, from, (from.0 - (was.2 - 970), middle));
+    let now = r.look().shots.edit.as_ref().unwrap().at();
+    r.check(
+        now.2 == was.2 && now.0 + now.2 == e.0 + e.2,
+        format!("from the left it goes to {now:?}"),
+    );
+    // The slider in the corner: the right end is the closest, and a click on the number shows all of it again.
+    let e = r.look().shots.edit.as_ref().unwrap().at();
+    let (right, low) = (e.0 - win::AWAY + e.2, e.1 + e.3 - 20);
+    for (x, much) in [(right - 72, 8.0), (right - 42, 0.0), (right - 140, 1.0)] {
+        hold(r, (x, low), (x, low));
+        let k = r.look().shots.edit.as_ref().unwrap().shows_at();
+        r.check(
+            if much == 8.0 {
+                k > 7.99
+            } else {
+                k < 7.9 && (much == 0.0) == (k < 1.0)
+            },
+            format!("a click at {x} on the zoom of a window up to {right} gives {k}"),
+        );
+        save(&[r.shot(window)], &r.out.join(format!("Zoom {much}.png")));
+    }
+    hold(r, (right - 42, low), (right - 42, low));
+    // Glass over it shows it, like the windows of apps.
+    let e = r.look().shots.edit.as_ref().unwrap().at();
+    let seen = r
+        .app
+        .shared
+        .through((e.0 - win::AWAY + 50, e.1 + 50, e.0 - win::AWAY + 350, e.1 + 450));
+    r.check(
+        seen.iter().any(|w| w.0 == window),
+        format!("glass over the window shows only {seen:?}"),
+    );
+    // Copy leaves the window open, with the drawing in it.
+    let e = r.look().shots.edit.as_ref().unwrap().at();
+    let copy = (e.0 - win::AWAY + e.2 - 14 - 76 - 46, e.1 + 28);
+    hold(r, copy, copy);
+    let e = r.look().shots.edit.as_ref();
+    r.check(
+        e.is_some_and(|e| e.has_copied() && e.count().0 == 5),
+        "Copy doesn't copy, or something is lost",
+    );
+    save(&[r.shot(window)], &r.out.join("Copied.png"));
+    let e = r.ui().0.shots.edit.as_mut().unwrap();
+    e.draw_with(Tool::Crop, &[pos2(200.0, 100.0), pos2(1600.0, 900.0)], "");
+    r.run(400);
+    save(&[r.shot(window)], &r.out.join("Cropping.png"));
+    let u = r.ui().0;
+    let e = u.shots.edit.as_mut().unwrap();
+    let Some(done) = e.result(&u.gpu) else {
+        return r.check(false, "nothing comes of the drawing");
+    };
+    let (w, h) = done.size();
+    let px = done.px.chunks_exact(4).flat_map(|c| [c[2], c[1], c[0], c[3]]).collect();
+    let i = RgbaImage::from_raw(w, h, px).unwrap();
+    let its = handle(&e.window);
+    e.end = Some(End::Done { save: false });
+    save(&[i.clone()], &r.out.join("Drawn.png"));
+    let near = |p: &image::Rgba<u8>, c: [u8; 3]| (0..3).all(|k| p[k].abs_diff(c[k]) < 12);
+    r.check((w, h) == (1400, 800), format!("cropped to {w} x {h}"));
+    r.check(
+        near(i.get_pixel(800, 100), [240, 60, 50]),
+        "the box isn't where it was drawn",
+    );
+    let whole = win::checks(200, 100, 100, 60);
+    r.check(
+        i.get_pixel(20, 20).0[..3] == whole[(20 * 100 + 20) * 4..][..3],
+        "beside the drawing it changed",
+    );
+    r.run(300);
+    r.check(r.look().shots.edit.is_none(), "the window stays after Done");
+    // Windows still shows it fading: without anything in it, it would turn white.
+    let there = |h: isize| unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(win::hwnd(h))).as_bool() };
+    r.check(
+        there(its) && !win::is_shown(its),
+        "what was drawn is gone before the window is",
+    );
+    std::thread::sleep(Duration::from_millis(700));
+    r.run(50);
+    r.check(!there(its), "the closed window is kept for good");
+}
+fn over_a_game(r: &mut Rig) {
+    use shot::Kind;
+    r.reset();
+    r.run(300);
+    let mut game = r.snap.clone();
+    (game.fullscreen, game.foreground) = (true, 900_001);
+    game.windows[0].frame = Some((0, 0, 1920, 1080));
+    r.send(Event::Snapshot(game));
+    r.run(900);
+    let hidden = r.look().bar.look().0;
+    r.does(keys::Does::Shot(Kind::Front));
+    r.taken();
+    r.run(600);
+    let (out, dock) = (r.look().bar.look().0, r.look().dock.top(&r.app.shared).1);
+    let at = r.look().shots.preview.place();
+    r.check(
+        hidden == 1.0 && out == 0.0 && r.app.shared.pinned,
+        format!("the bar doesn't come out over a full-screen app: {hidden}, {out}"),
+    );
+    r.check(
+        r.look().shots.preview.float.open && at.3 < dock,
+        format!("the preview is at {at:?}, the dock at {dock}"),
+    );
+    // Back in the game, all of it leaves.
+    r.app.summon();
+    r.run(900);
+    r.check(!r.look().shots.preview.float.open, "the preview stays over the game");
+    let s = r.snap.clone();
+    r.send(Event::Snapshot(s));
+    r.run(900);
 }
 fn emoji_panel(r: &mut Rig) {
     use keys::{Does::Emoji, Switch::*};
@@ -6004,9 +6515,9 @@ fn settings_window(r: &mut Rig) {
         .cloned()
         .collect();
     println!("  settings no control changed: {missing:?}\n  controls that changed none: {idle:#?}");
-    // Chosen on the menu bar itself, or where there are several presets, which has a test of its own; or what was said
+    // Chosen on the menu bar itself, in a dialog of Windows, or where there are several presets, which has a test of its own; or what was said
     // already.
-    let elsewhere = ["bar.tray_hidden", "bar.tray_order", "own.on", "told"];
+    let elsewhere = ["bar.tray_hidden", "bar.tray_order", "own.on", "shots.folder", "told"];
     // One good value for everybody. They are only in the file, for those who want to go that far.
     let fixed = [
         "control.dim_in",

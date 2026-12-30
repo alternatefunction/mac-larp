@@ -526,6 +526,14 @@ pub fn flow(scene: &mut Scene, mut dt: f32) -> bool {
     scene.update(dt)
 }
 
+/// The same for a window that fades out within `out` seconds. Left to itself its glass takes longer than that: a good
+/// part of it would still be there without anything on it, and then go all at once.
+pub fn fade_away(scene: &mut Scene, dt: f32, out: f32) {
+    // By then less than a hundredth is left.
+    const TAKES: f32 = 0.34;
+    flow(scene, dt * TAKES / out);
+}
+
 /// What is under a window's drawing when nothing is: it starts out clear.
 pub fn nothing(enc: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
     drop(pass(enc, view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)));
@@ -1185,6 +1193,81 @@ pub fn paint_frame(
         .or_default()
         .native_pixels_per_point = Some(scale);
     ctx.run_ui(input, |ui| draw(ui.painter()))
+}
+
+/// Draws on nothing, without a window, and gives the picture: blue, green, red and alpha, the colours multiplied by it.
+/// None if the graphics card can't make one this large.
+pub fn layer(gpu: &Gpu, (w, h): (u32, u32), draw: impl FnMut(&egui::Painter)) -> Option<Vec<u8>> {
+    let most = gpu.device.limits().max_texture_dimension_2d;
+    if w == 0 || h == 0 || w > most || h > most {
+        return None;
+    }
+    let ctx = context();
+    let mut egui = egui_wgpu::Renderer::new(&gpu.device, SURFACE_FORMAT, egui_wgpu::RendererOptions::default());
+    let mut out = paint_frame(&ctx, (w, h), 1.0, draw);
+    for (id, deltas) in &out.textures_delta.set {
+        for d in deltas {
+            gpu.give(&mut egui, *id, d);
+        }
+    }
+    let size = wgpu::Extent3d {
+        width: w,
+        height: h,
+        depth_or_array_layers: 1,
+    };
+    let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: SURFACE_FORMAT,
+        usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&Default::default());
+    let row = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: row as u64 * h as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let jobs = ctx.tessellate(std::mem::take(&mut out.shapes), 1.0);
+    let screen = egui_wgpu::ScreenDescriptor {
+        size_in_pixels: [w, h],
+        pixels_per_point: 1.0,
+    };
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    let extra = egui.update_buffers(&gpu.device, &gpu.queue, &mut enc, &jobs, &screen);
+    {
+        let clear = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
+        let mut pass = pass(&mut enc, &view, clear).forget_lifetime();
+        egui.render(&mut pass, &jobs, &screen);
+    }
+    enc.copy_texture_to_buffer(
+        tex.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buf,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row),
+                rows_per_image: None,
+            },
+        },
+        size,
+    );
+    gpu.queue.submit(extra.into_iter().chain([enc.finish()]));
+    out.textures_delta.clear();
+    buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    gpu.device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
+    let data = buf.slice(..).get_mapped_range().ok()?;
+    Some(
+        data.chunks(row as usize)
+            .flat_map(|r| &r[..w as usize * 4])
+            .copied()
+            .collect(),
+    )
 }
 
 /// egui context with Segoe UI (regular as Proportional, semibold as "bold") and the Windows icon font as "icons".

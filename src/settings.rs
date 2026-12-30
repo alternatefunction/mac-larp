@@ -30,11 +30,12 @@ enum Page {
     Search,
     Clips,
     Emoji,
+    Shots,
     Start,
     Tiling,
     Monitors,
 }
-const PAGES: [(Page, &str, &str); 15] = [
+const PAGES: [(Page, &str, &str); 16] = [
     (Page::General, "General", "\u{E713}"),
     (Page::Start, "Replace Windows", "\u{ECA5}"),
     (Page::Looks, "Appearance", "\u{E771}"),
@@ -48,6 +49,7 @@ const PAGES: [(Page, &str, &str); 15] = [
     (Page::Search, "Search", "\u{E721}"),
     (Page::Clips, "Clipboard", "\u{E77F}"),
     (Page::Emoji, "Emoji", "\u{E76E}"),
+    (Page::Shots, "Screenshots", "\u{E722}"),
     (Page::Tiling, "App windows", "\u{E89F}"),
     (Page::Monitors, "Other monitors", "\u{E7F4}"),
 ];
@@ -147,6 +149,16 @@ const ALL: &[(&str, &str, Page)] = &[
     ("Clear the clipboard history", "\u{E74D}", Page::Clips),
     ("Replace Windows' emoji panel", "\u{E76E}", Page::Emoji),
     ("Skin color", "\u{E771}", Page::Emoji),
+    ("Replace Windows' Snipping Tool", "\u{E722}", Page::Shots),
+    ("Take part of the screen", "\u{E7A8}", Page::Shots),
+    ("Open the screenshot toolbar", "\u{E90F}", Page::Shots),
+    ("Take the window in front", "\u{E7C4}", Page::Shots),
+    ("Take the whole screen", "\u{E7F4}", Page::Shots),
+    ("After a screenshot", "\u{E8C8}", Page::Shots),
+    ("Folder for screenshots", "\u{E8B7}", Page::Shots),
+    ("Shadow around windows", "\u{E7C4}", Page::Shots),
+    ("Show a preview", "\u{E890}", Page::Shots),
+    ("Preview stays", "\u{E823}", Page::Shots),
     ("Windows key shows the bar and dock", crate::glyph::WINDOWS, Page::Start),
     ("Replace the volume and brightness popup", "\u{E995}", Page::Start),
     ("Replace Alt + Tab", "\u{E7C4}", Page::Start),
@@ -785,6 +797,7 @@ impl Settings {
                     Page::Search => search(ui, sh, look),
                     Page::Clips => clipboard(ui, sh, look),
                     Page::Emoji => emoji(ui, sh, look),
+                    Page::Shots => shots(ui, sh, look, crate::handle(&self.window)),
                     Page::Start => start(ui, sh, look),
                     Page::Tiling => tiling(ui, sh, look),
                     Page::Apps => self.apps(ui, sh, look),
@@ -2026,6 +2039,7 @@ fn start(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
                     &mut c.mission.enabled,
                     &mut c.clips.enabled,
                     &mut c.emoji.enabled,
+                    &mut c.shots.enabled,
                     &mut c.level.enabled,
                     &mut c.notes.hide,
                     &mut c.notes.center,
@@ -2261,6 +2275,95 @@ fn emoji(ui: &mut Ui, sh: &mut Shared, look: &Theming) {
             ];
             combo(ui, look, &mut c.tone, &TONES);
         });
+    });
+}
+
+fn shots(ui: &mut Ui, sh: &mut Shared, look: &Theming, window: isize) {
+    card(ui, look, "", |ui| {
+        toggle(
+            ui,
+            look,
+            "Replace Windows' Snipping Tool",
+            "Screenshots with mac larp. Off, all of the shortcuts below are Windows' own again.",
+            &mut sh.cfg.shots.enabled,
+        );
+    });
+    if !sh.cfg.shots.enabled {
+        return;
+    }
+    card(ui, look, "Shortcuts", |ui| {
+        let c = &mut sh.cfg.shots;
+        toggle(
+            ui,
+            look,
+            "Take part of the screen",
+            "Win + Shift + S. Drag over what you want, or press Space and click a window. Hold Space to move it, Shift for one direction, Alt to grow it from the middle. Esc cancels.",
+            &mut c.area,
+        );
+        toggle(
+            ui,
+            look,
+            "Open the screenshot toolbar",
+            "Print Screen. Whole screen, window or area, with a timer if you like.",
+            &mut c.tools,
+        );
+        toggle(ui, look, "Take the window in front", "Alt + Print Screen", &mut c.front);
+        toggle(
+            ui,
+            look,
+            "Take the whole screen",
+            "Win + Print Screen, the monitor the mouse is on",
+            &mut c.screen,
+        );
+        caption(ui, look, "A shortcut that is off does what it does in Windows.");
+    });
+    card(ui, look, "Pictures", |ui| {
+        row(ui, look, "After a screenshot", "", |ui| {
+            combo(
+                ui,
+                look,
+                &mut sh.cfg.shots.save,
+                &[(false, "Copy it"), (true, "Copy and save")],
+            );
+        });
+        row(
+            ui,
+            look,
+            "Folder for screenshots",
+            &crate::shot::folder(&sh.cfg.shots),
+            |ui| {
+                if button(ui, "Change") {
+                    sh.worker.ask(window, win::Ask::Shots);
+                }
+                if sh.cfg.shots.folder.is_some() && button(ui, "Default") {
+                    sh.cfg.shots.folder = None;
+                }
+            },
+        );
+        toggle(
+            ui,
+            look,
+            "Shadow around windows",
+            "In pictures of a single window. Alt while you click leaves it out.",
+            &mut sh.cfg.shots.shadow,
+        );
+    });
+    card(ui, look, "Preview", |ui| {
+        let c = &mut sh.cfg.shots;
+        toggle(
+            ui,
+            look,
+            "Show a preview",
+            "In the corner after a screenshot. Click it to crop or draw, or drag it into an app; a click anywhere else sends it away. Going back to a full-screen app saves the picture.",
+            &mut c.preview,
+        );
+        if c.preview {
+            row(ui, look, "Preview stays", "", |ui| {
+                const TIMES: [(u8, &str); 4] =
+                    [(0, "Not set"), (5, "5 seconds"), (10, "10 seconds"), (30, "30 seconds")];
+                combo(ui, look, &mut c.seconds, &TIMES);
+            });
+        }
     });
 }
 
